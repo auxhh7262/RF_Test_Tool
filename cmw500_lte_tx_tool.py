@@ -2,10 +2,10 @@
 # -*- coding: utf-8 -*-
 r"""CMW500 LTE 射频指标测试工具（信令模式，LAN Raw Socket 或 VISA/GPIB 控制）
 
-界面: 从上到下依次为终测仪设置行（仪表/接口/板号/地址/接收模式 + 初始化按钮）、
-      电源设置行（电源/接口/板号/地址/通道/电压/程控）、AT 控制行（行尾靠右为
-      参数配置/频段参数/开始测量 三个按钮）、频段/带宽勾选、指标勾选；
-      测完自动生成 Excel + TXT。
+界面: 从上到下依次为终测仪设置行（仪表/接口/板号/地址/接收模式/RF口）、
+      电源设置行（电源/接口/板号/地址/通道/电压/程控）、AT 控制行（AT口/检测/
+      指令/发送）+ 右侧 3 行×2 列操作按钮（参数配置|频段参数、初始化仪表|开始测量、
+      暂停|停止）、频段/带宽勾选、指标勾选；测完自动生成 Excel + TXT。
 
 连接方式: 每台设备先选【接口】LAN / GPIB：
       · LAN → 地址填 IPv4，走 Raw Socket，端口固定 5025（端口在 config.json 的
@@ -38,6 +38,7 @@ r"""CMW500 LTE 射频指标测试工具（信令模式，LAN Raw Socket 或 VISA
 """
 
 import argparse
+import atexit
 import ctypes
 import datetime
 import hashlib
@@ -172,6 +173,18 @@ class ScpiError(Exception):
     pass
 
 
+class ScpiDisconnected(ScpiError):
+    """链路已断（对端关闭 socket / 连续多次查询失败）。
+
+    与普通的「单点查询失败」区分开：单点失败可以降级成"该点无效"继续测，
+    链路断了再继续只会产出成片的空值组合、还会把只测了一半的组合当成
+    "已完成"写进断点（续测时不再重测）。所以凡是判定链路已断的异常都用
+    这个子类，恢复链路之外的兜底分支必须原样往上抛，让本轮正常终止、
+    由断点保住已完成的部分。
+    """
+    pass
+
+
 class LinkError(ValueError):
     """地址/接口填写错误（给用户看的业务错误，不甩堆栈）。
 
@@ -179,6 +192,20 @@ class LinkError(ValueError):
     真机 18:44 那次「GPIO0::20::INSTR」把一个「地址写错」的错误整段 traceback
     弹给用户看，排障价值为零。
     """
+
+
+class RunStopped(Exception):
+    """用户在测量中点了【暂停】/【停止】。
+
+    不是故障：worker 收到后按「中断收尾」处理（保存断点、必要时导出 partial），
+    绝不能走 except Exception 的 traceback 分支把用户吓一跳。内部长等待
+    （等 UE 注册、切频段重附着）也抛它，这样点【停止】不必等满 180s。
+    """
+
+    def __init__(self, mode="stop", detail=""):
+        self.mode = mode
+        super().__init__(detail or ("用户%s本轮测试" %
+                                    ("暂停" if mode == "pause" else "停止")))
 
 
 class ScpiTransport:
@@ -232,7 +259,13 @@ class ScpiTransport:
         while True:
             b = self.sock.recv(1)
             if not b:
-                break
+                # 对端关闭（仪表掉电 / 网线拔掉 / 对端重启）：旧实现静默返回空串，
+                # 上层把「连接已断」当成「查询返回空」，于是一路判无效点继续空跑
+                # ——最坏要跑完几百个组合、全是橙色空格才被发现。改为显式抛错，
+                # 由 query_soft() 的连续失败计数判定通信中断并终止本轮。
+                raise ScpiDisconnected(
+                    "CMW500 已断开连接（socket 被对端关闭）。请检查网线/仪表电源后"
+                    "重新开始测量（已完成的组合保存在断点里，可续测）。")
             if b in (b"\n", b"\r"):
                 if not buf:
                     continue
@@ -2088,11 +2121,15 @@ PSU_VOLT_RANGES = {
         "OUT1": (0.0, 15.0, "0 ~ 15 V / 3A（主输出）"),
         "OUT2": (0.0, 12.0, "0 ~ 12 V / 1.5A（辅助输出，仅 66319/66309 双路机）"),
     },
-    # E3631A 手册 E3631-90002 p.84/97：CH1 0~6V/5A，CH2 0~+25V/1A，CH3 0~-25V/1A
+    # E3631A 手册 E3631-90002 Table 4-1（p.91）/ 规格表（p.137）：
+    #   额定 0~6V/5A、0~+25V/1A、0~-25V/1A；
+    #   编程上限 MAX = 6.18 / +25.75 / -25.75 V（额定值 +3% 余量）。
+    # 上限按「编程范围」而非额定值，与 E36312A 口径一致（超额定 3% 仪器仍接受）。
+    # N25V 填幅值，下发取负；CH3 是真正的负电压输出（手册示例 APPL N25V,-10.0,0.8）。
     "E3631A": {
-        "P6V": (0.0, 6.00, "0 ~ 6 V"),
-        "P25V": (0.0, 25.00, "0 ~ +25 V"),
-        "N25V": (0.0, 25.00, "0 ~ -25 V（填幅值，实际下发负值）"),
+        "P6V": (0.0, 6.18, "0 ~ 6 V（编程上限 6.18 V）"),
+        "P25V": (0.0, 25.75, "0 ~ +25 V（编程上限 25.75 V）"),
+        "N25V": (0.0, 25.75, "0 ~ -25 V（填幅值，下发取负；编程上限 25.75 V）"),
     },
 }
 PSU_VOLT_RANGE = PSU_VOLT_RANGES["E36312A"]   # 兼容旧引用
@@ -2117,18 +2154,27 @@ PSU_LINK_MODES = {
     "E3631A":    ("GPIB",),
     "66300系列": ("GPIB",),
 }
-CMW_LINK_MODES = ("LAN", "GPIB")   # CMW500：LAN 标配，GPIB 为选件
+# 仪表型号：下拉候选 + 每型号接口能力。后续支持其他仪器时，在这里加一行
+# （型号名 + 接口能力），界面下拉与启动校验自动跟着走，不必改界面代码。
+INSTRUMENT_MODELS = ("CMW500",)
+INSTRUMENT_LINK_MODES = {
+    "CMW500": ("LAN", "GPIB"),   # LAN 标配，GPIB 为选件 CMW-B612A/B612B
+}
+CMW_LINK_MODES = INSTRUMENT_LINK_MODES["CMW500"]   # 兼容旧引用
 
 
 def link_modes_for(device, model=None):
     """返回设备/型号支持的接口列表；界面下拉与配置校验都调用它。
 
-    device = "psu" 时按电源型号取能力表；未知型号保守地保留 LAN+GPIB。
-    device = "cmw" 及其余设备返回对应能力表，保证新仪器同样按规则限制。
+    device = "psu" 按电源型号取能力表；device = "cmw" 按仪表型号取能力表。
+    未知型号保守地保留 LAN+GPIB（即 LINK_MODES），保证新型号登记前也能用。
     """
-    if str(device).strip().lower() == "psu":
+    _dev = str(device).strip().lower()
+    if _dev == "psu":
         return PSU_LINK_MODES.get(str(model or "").strip(), LINK_MODES)
-    return CMW_LINK_MODES
+    if _dev == "cmw":
+        return INSTRUMENT_LINK_MODES.get(str(model or "").strip(), CMW_LINK_MODES)
+    return LINK_MODES
 
 
 PSU_DEFAULT_SAMPLES = 3
@@ -2143,7 +2189,10 @@ CHECKPOINT_PATH = os.path.join(STATE_DIR, "checkpoint.json")
 CHECKPOINT_VERSION = 1
 
 CONFIG_DEFAULTS = {
-    "instrument": "CMW500", "psu_model": "E36312A",  # 仪表/电源型号；电源可选 E36312A / E3631A
+    # 仪表型号：下拉候选由 INSTRUMENT_MODELS 决定（目前 CMW500，后续可扩展新型号）；
+    # 接口能力由 INSTRUMENT_LINK_MODES 按型号约束，界面下拉与校验自动同步。
+    "instrument": "CMW500",
+    "psu_model": "E36312A",  # 电源型号；可选 E36312A / E3631A / 66300系列
     # *_ip 只存 LAN 地址（IPv4/主机名，配合 *_port）；*_gpib_addr 只存 GPIB 主地址数字，
     # 板号放在 *_gpib_board（0 = 第 1 块 GPIB 卡）。两个槽互不覆盖：
     # 接口下拉在 LAN / GPIB 间切换时自动回填各自上次用过的地址，不用重新输入。
@@ -2168,11 +2217,13 @@ CONFIG_DEFAULTS = {
     #   off     = 运行期完全不采（仍保留开跑前那一次待机快照）
     "psu_read_mode": "tx_only",
     # 断点续测（state\checkpoint.json）：每测完一个组合就落一次断点，
-    # 工具启动时若发现未完成断点且配置一致 → 倒计时结束后自动初始化并接着测。
-    # auto_resume=0 则只在点【开始测量】时询问，不自动开跑；
+    # 工具启动时若发现未完成断点且配置一致 → 弹窗让用户选
+    # 「继续续测 / 从头重新测 / 稍后再说」，**不再倒计时自动开跑**。
+    # auto_resume=0 则连弹窗都不给，只保留点【开始测量】时的手动询问；
     # auto_resume_max_hours 限制断点最长自动续测时长（0 = 不限制）。
+    # auto_resume_delay 已于 2026-12-01 从配置里删除（倒计时自动续测早已取消，
+    # 断点弹窗改为必须由用户点【继续续测】/【从头重新测】/【稍后再说】）。
     "auto_resume": True,
-    "auto_resume_delay": "10",
     "auto_resume_max_hours": "72",
     # 过程中同步保存：每测完一个组合就把已完成结果刷到
     # result\LTE_<stamp>_partial.txt（<10ms），xlsx 按 partial_every 个
@@ -2182,6 +2233,14 @@ CONFIG_DEFAULTS = {
     "partial_save": True,
     "partial_every": "50",      # 每 N 个组合刷一次 xlsx（1 = 每组合都刷，很慢）
     "partial_interval": "600",  # 或距上次刷新满 N 秒（与 N 个组合先到为准）
+    # 快照 txt 的刷新粒度：全量重写一次约 10ms，但 7096 组合累计要写 7GB 左右。
+    # 默认每 5 个组合或每 120s 写一次（最长落后 5 个组合 ≈ 2 分钟），
+    # 停止/暂停/崩溃时的 *_partial 由 _export_partial 直接落盘，不受此限制。
+    "partial_txt_every": "5",
+    "partial_txt_interval": "120",
+    # 快照 xlsx 里是否生成「结果图示」：开着才能在异常关闭后立刻看曲线；
+    # 关掉可省 0.3~0.5s/次（12 张图重建），不影响第一次正式导出。
+    "partial_charts": True,
     "psu_channel": "P6V", "psu_voltage": "3.800", "psu_readv": True,
     "freq": "1850", "enp": "23", "eatt": "0", "umar": "3",
     # 每个频段独立选择的带宽 {band: [bw, ...]}；bws 仅作兼容/汇总字段
@@ -2220,11 +2279,10 @@ CONFIG_DEFAULTS = {
     # （2026-11-25 实测核对：参考工具数据表 TPut 与响应 idx1 完全吻合；
     # 旧取 idx4 是另一个略偏乐观的量，已修正）。
     "sens_throughput": "95",
-    # （遗留键，语义已废弃：REL? idx1 实为吞吐量而非 TotalBlocks 百分比，
-    # 按 idx1<50% 判"统计不足"的旧机制 2026-11-25 移除，统计有效性改由
-    # BLER 值是否存在判定。键保留仅为 config.json 向后兼容。）
-    "sens_min_total": "50",
-    "sens_min_total_low": "20",
+    # 注：sens_min_total / sens_min_total_low 已于 2026-12-01 删除——REL? idx1
+    # 实为吞吐量而非 TotalBlocks 百分比，按百分比判"统计不足"的机制
+    # 2026-11-25 已移除，统计有效性改由 BLER 值是否存在判定；两个键从此
+    # 不再参与任何逻辑，留着只会让人误以为能调。
     # UE 掉线特征门限：TPut(%) 低于该值时才触发注册态确认。注意 TPut 低
     # 本身不等于掉线（极弱信号下 UE 仍在网也收不到 PDCCH，真机 145949.log 有
     # TPut=0~0.17% 但 PSW=ATT 的点），必须再查 PSW:STAT=ON 才判掉线并停止二分。
@@ -2257,7 +2315,7 @@ CONFIG_DEFAULTS = {
     # TPC 换挡后 UE 升/降功率需要稳定。历史：2s 时偶发 Rel=3 Overdriven 无效测量，
     # 曾加到 4s；现取 2.5s（真机实测 2.5s 已稳定），无效测量仍由 3 次重试兜底。
     # 每组合两个功率档，2.5s 比 4s 省 3s（约 11% 总时长）。
-    "tpc_settle": "2.5", "stats": "20",
+    "tpc_settle": "2.5",
     # 切信道重同步/测量重试（手册 p.1681：切信道使连接进入 Signaling in Progress，
     # UE 需重新同步才可能被调度上行发射）。仅走配置默认值，不在界面显示。
     "chan_settle": "1.5", "mev_retry": "2", "mev_retry_gap": "1.0",
@@ -2267,6 +2325,11 @@ CONFIG_DEFAULTS = {
     "attach_settle": "2",
     # 初始化完成提示框自动关闭时间（毫秒）：无需人工点击确认，避免阻塞后续操作
     "init_popup_ms": "3000",
+    # 开测前等待 UE 注册的最长秒数（PSW:STAT? 到 ATT/CEST）。
+    # 初始化只负责「把小区建起来」（ON,ADJ），UE 注册由 DUT 自己完成：板子冷启动
+    # 慢时几十秒才注册上是常态，旧流程把它当初始化失败、逼用户重初始化，反而
+    # 重建小区让板子重新搜网。现在注册失败不再影响初始化，只在开测前等这么久。
+    "ue_reg_wait": "180",
     # AT 控制串口（USB 口接 DUT 模组 AT 口）：空/"auto" = 启动时自动识别（AT 握手探测）
     "at_port": "",
     # AT 指令输入框内容：关闭工具时保存，下次启动恢复（多条用 ; 分隔依次执行）
@@ -2284,6 +2347,11 @@ CONFIG_DEFAULTS = {
     "at_auto_recover": "1",
     # CFUN=1 后等待 UE 回网的最长秒数（超时回退重建小区；ASR cat.1 实测 5~20s）
     "at_recover_wait": "60",
+    # 切到 TDD 频段前下发的模组 AT 序列（多条用 ; 分隔，留空=不下发）。
+    # ASR cat.1：AT*BAND=5 表示让 UE 工作在 LTE 模式；不发时模组可能停留在
+    # 上一次制式，TDD 小区 ON,ADJ 后一直 PSW=ON 注册不上（2026-11-30 17:18
+    # B8→B34 实测，手动补发后才 ATT）。与 at_auto_recover 开关无关。
+    "at_tdd_cmds": "AT*BAND=5",
     "evm_lim": "17.5", "aclr_lim": "30", "freq_lim": "100", "sens_lim": "",
     # 测试场景（TX/RX 公用）：high=Pmax / low=Pmin / both=Pmax+Pmin（两档都测，双列结果）
     # 旧配置键 sens_power_mode 保留为兼容别名，load_config / _read_cfg 会双向同步。
@@ -2315,6 +2383,20 @@ def normalize_cfg(data):
         m = dict(CONFIG_DEFAULTS["metrics"])
         m.update(data.get("metrics") or {})
         out["metrics"] = m
+    # 废弃键清理（2026-12-01）：stats 曾出现在界面配置与报告「测试配置」页，
+    # 但源码里从未参与任何 SCPI 命令（改了完全不起作用）。旧 config.json 里
+    # 残留的键在此丢弃，保证后续保存/写报告不再带着它。
+    out.pop("stats", None)
+    # instrument 保留：仪表型号下拉，INSTRUMENT_MODELS 后续会扩展新型号；
+    # 非法值统一回落默认（与 psu_model 的归一化口径一致）
+    if str(out.get("instrument") or "").strip() not in INSTRUMENT_MODELS:
+        out["instrument"] = CONFIG_DEFAULTS["instrument"]
+    # 灵敏度块数门限：2026-11-25 已改为按 REL? 是否含 BLER 值判有效，
+    # 这两个键不再参与判定，旧配置残留直接丢弃
+    out.pop("sens_min_total", None)
+    out.pop("sens_min_total_low", None)
+    # 倒计时自动续测早已取消，此键不再被读取
+    out.pop("auto_resume_delay", None)
     # 接收路径模式：非法/缺失值归一化为 prx（旧配置文件无此键时保持原行为）
     out["rx_path"] = norm_rx_path(rx_path_from_ui(out.get("rx_path")))
     # RF 口组合：写了 rf_port_combo 就按「主集/分集」两行展开（覆盖 rx_path_ports）；
@@ -2476,6 +2558,93 @@ def checkpoint_items_path():
     return checkpoint_path() + ".items.jsonl"
 
 
+def checkpoint_combos_path():
+    """本轮组合表（静态，只在开跑时写一次）。
+
+    为什么拆出来：combos 是整轮里唯一「全程不变」的大块数据（7096 组合约
+    300KB）。旧实现每次组合都把它塞进 meta 整写一遍 → 7096 次 × ~400KB
+    ≈ 2~3GB 的重复写盘，白磨 SSD 还带来周期性 IO 抖动。拆到独立文件后
+    meta 只剩进度/指纹/热点等小字段（1~2KB），每次写盘量降两个数量级。
+    """
+    return checkpoint_path() + ".combos.json"
+
+
+def _combos_key(combos):
+    """组合表内容摘要：meta 用它校验「combos 文件是否还是本轮那一份」。"""
+    raw = json.dumps([list(c) for c in (combos or [])], ensure_ascii=False,
+                     default=str)
+    return hashlib.sha1(raw.encode("utf-8")).hexdigest()
+
+
+_COMBOS_CACHE = {}   # combos 文件路径 -> 本进程已确认写好的内容摘要
+
+
+def write_checkpoint_combos(combos, key=None):
+    """把本轮组合表落到独立文件，返回内容摘要（失败返回 ""）。
+
+    幂等：文件已存在且摘要一致就直接返回，**不重写**——所以每组合调用一次
+    也只产生一次实际写盘（内容不变时连 mtime 都不动）。
+
+    key 由调用方缓存后传入（_save_run_checkpoint 每组合调一次）：metadata
+    侧的热点路径只做一次 stat 就返回，既不重建 7096 元素的列表、不算 300KB
+    的 json+sha1、也不读回整份文件——否则每组合 10~15ms 的校验开销会把
+    「组合表拆出 meta」省下的写盘时间又赔进去（7096 组合约 1.5~2 分钟）。
+    """
+    path = checkpoint_combos_path()
+    # 热点路径：本进程写过同一份内容、且文件还在 → 零解析返回
+    # （文件被外部删掉时缓存不可信，退回下面完整写入流程）
+    if key and _COMBOS_CACHE.get(path) == key and os.path.isfile(path):
+        return key
+    combos = [list(c) for c in (combos or [])]
+    key = key or _combos_key(combos)
+    try:
+        if os.path.isfile(path):
+            try:
+                with open(path, "r", encoding="utf-8") as f:
+                    old = json.load(f)
+                if isinstance(old, dict) and old.get("key") == key:
+                    _COMBOS_CACHE[path] = key
+                    return key
+            except Exception:
+                pass    # 文件坏了：下面重写一份
+        d = os.path.dirname(path)
+        if d:
+            os.makedirs(d, exist_ok=True)
+        tmp = path + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump({"version": 1, "key": key, "total": len(combos),
+                       "combos": combos}, f, ensure_ascii=False, default=str)
+        os.replace(tmp, path)
+        _COMBOS_CACHE[path] = key
+        return key
+    except Exception:
+        return ""
+
+
+def read_checkpoint_combos(expected_key=""):
+    """读回组合表；文件缺失/损坏/摘要不符一律返回 None。
+
+    expected_key 非空时做一致性校验：配置文件被改过（combos 变了）就不认这份
+    断点，避免把两套组合的进度拼在一起。
+    """
+    path = checkpoint_combos_path()
+    try:
+        if not os.path.isfile(path):
+            return None
+        with open(path, "r", encoding="utf-8") as f:
+            data = json.load(f)
+        if not isinstance(data, dict):
+            return None
+        combos = data.get("combos")
+        if not isinstance(combos, list) or not combos:
+            return None
+        if expected_key and data.get("key") != expected_key:
+            return None
+        return combos
+    except Exception:
+        return None
+
+
 def read_checkpoint():
     """读断点；不存在 / 损坏 / 版本不符 / 无有效进度一律返回 None。
 
@@ -2491,9 +2660,15 @@ def read_checkpoint():
             return None
         if int(st.get("version") or 0) != CHECKPOINT_VERSION:
             return None
-        if not st.get("combos"):
-            return None
-        st["total"] = int(st.get("total") or len(st["combos"]))
+        # 组合表来源：新格式在独立 combos 文件（meta 只存 combos_key 摘要）；
+        # 旧断点把 combos 内嵌在 meta 里，保持兼容直接沿用。
+        combos = st.get("combos")
+        if not combos:
+            combos = read_checkpoint_combos(str(st.get("combos_key") or ""))
+            if not combos:
+                return None
+            st["combos"] = combos
+        st["total"] = int(st.get("total") or len(combos))
         st["done"] = int(st.get("done") or 0)
         # done=0（一个都没测完）与 done>total（文件被手改）都没有续测价值
         if st["done"] <= 0 or st["done"] > st["total"]:
@@ -2509,7 +2684,12 @@ def read_checkpoint():
                     line = line.strip()
                     if not line:
                         continue
-                    items.append(json.loads(line))
+                    try:
+                        items.append(json.loads(line))
+                    except Exception:
+                        # 断电/被杀时最后一行可能只写了半截：坏行直接停下，
+                        # 已完整写入的前面所有组合照样可续测（不能整份断点作废）
+                        break
                     if len(items) >= st["done"]:
                         break
         if len(items) < st["done"]:
@@ -2564,8 +2744,13 @@ def append_checkpoint_items(items, reset=False):
 
 def clear_checkpoint():
     """删除断点（测试完整跑完 / 用户选择从头测 / 配置已变更时调用）。"""
+    try:
+        _COMBOS_CACHE.pop(checkpoint_combos_path(), None)
+    except Exception:
+        pass
     for p in (checkpoint_path(), checkpoint_path() + ".tmp",
-              checkpoint_items_path()):
+              checkpoint_items_path(), checkpoint_combos_path(),
+              checkpoint_combos_path() + ".tmp"):
         try:
             if os.path.isfile(p):
                 os.remove(p)
@@ -2991,7 +3176,7 @@ def build_force_maxpower_cmd(cfg):
     p = "LTE:SIGN"
     return {
         "set_max": "CONF:%s:UL:TPC:SET MAXPower" % p,
-        "settle": max(0.0, float(cfg.get("tpc_settle", 4) or 4)),
+        "settle": max(0.0, float(cfg.get("tpc_settle", 2.5) or 2.5)),
     }
 
 
@@ -3050,7 +3235,7 @@ def set_sens_power(scpi, cfg, mode, log=None):
     if log:
         log("[灵敏度功率] UE 上行发射功率档：%s" % desc)
     try:
-        settle = max(0.0, float(cfg.get("tpc_settle", 4) or 4))
+        settle = max(0.0, float(cfg.get("tpc_settle", 2.5) or 2.5))
     except (TypeError, ValueError):
         settle = 4.0
     if settle:
@@ -3402,7 +3587,10 @@ def read_psu_snapshot(psu, cfg, log=None):
         v = parse_scalar(resp)
         if v is not None:
             currents.append(v)
-        if cfg.get("psu_read_voltage", True):
+        # 是否同时回读电压：统一用 psu_readv（配置/默认值都用这个键名）。
+        # 旧版本读的是 psu_read_voltage —— 那个键从来没人写，等于开关永远 True；
+        # 这里保留它作为兼容回退，两条老配置都能正常工作。
+        if cfg.get("psu_readv", cfg.get("psu_read_voltage", True)):
             try:
                 r2 = psu.query(volt_cmd)
             except Exception as e:
@@ -3431,29 +3619,122 @@ def read_psu_snapshot(psu, cfg, log=None):
     return out
 
 
+# --- 单点查询容错（长跑健壮性）-----------------------------------------------
+# 背景：measure_tx / measure_sensitivity 里的 FETC 查询原来是裸调用，一旦
+# scpi.query 的 1 次内建重试也失败（或 socket 被对端关闭），异常会穿透到
+# _measure_worker 的 except Exception → **整轮终止**。7096 组合 / 50 小时的长跑
+# 里，一次仪表卡顿就前功尽弃（2026-11-26 那轮 13.4 小时的事故同源）。
+# 现在的口径：单次失败 → 该点按无效处理（Excel 橙色格），继续测后面的；
+# 连续 SCPI_SOFT_FAIL_LIMIT 次失败才判「通信真的断了」，抛 ScpiError 终止本轮
+# （已完成组合仍在断点里，重启可续测）。
+SCPI_SOFT_FAIL_LIMIT = 3
+_SCPI_SOFT_FAILS = {"n": 0, "last": ""}
+
+
+def scpi_soft_reset():
+    """清零连续失败计数（开跑前 / 手工重连成功后调用）。"""
+    _SCPI_SOFT_FAILS["n"] = 0
+    _SCPI_SOFT_FAILS["last"] = ""
+
+
+def scpi_soft_fails():
+    """当前连续失败次数（自检与日志用）。"""
+    return int(_SCPI_SOFT_FAILS["n"])
+
+
+def query_soft(scpi, cmd, timeout=None, expect=None, log=None, ctx=""):
+    """容错查询：失败返回 ""（该点当无效值处理），连续失败达阈值才抛 ScpiError。
+
+    与 scpi.query 的区别只在异常处理：query 内部已对 socket.timeout 重试 1 次
+    并做响应语义校验，这里再兜一层「真的拿不到」的场景，把致命错误降级成单点
+    无效，避免一次抖动终止整轮长跑。
+    """
+    try:
+        resp = scpi.query(cmd, timeout=timeout, expect=expect)
+    except Exception as exc:
+        _SCPI_SOFT_FAILS["n"] += 1
+        _SCPI_SOFT_FAILS["last"] = "%s: %s" % (type(exc).__name__, exc)
+        _n = int(_SCPI_SOFT_FAILS["n"])
+        if log:
+            log("[通信容错] %s%s 查询失败（连续第 %d/%d 次）：%s%s"
+                % (("[%s] " % ctx) if ctx else "", cmd, _n, SCPI_SOFT_FAIL_LIMIT,
+                   type(exc).__name__,
+                   "（该点按无效处理，继续测量）" if _n < SCPI_SOFT_FAIL_LIMIT
+                   else "（判定通信中断，终止本轮）"))
+        if _n >= SCPI_SOFT_FAIL_LIMIT:
+            _last = _SCPI_SOFT_FAILS["last"]
+            scpi_soft_reset()
+            raise ScpiDisconnected(
+                "与 CMW500 的通信连续 %d 次失败（最后一次：%s）。\n"
+                "单点故障本应按无效值跳过，连续失败说明链路真的断了"
+                "（网线/仪表电源/对端重启）。\n"
+                "已完成的组合保存在断点里，排除故障后重启工具可续测。"
+                % (_n, _last))
+        return ""
+    if _SCPI_SOFT_FAILS["n"]:
+        if log:
+            log("[通信容错] 通信已恢复（此前连续失败 %d 次）"
+                % int(_SCPI_SOFT_FAILS["n"]))
+        scpi_soft_reset()
+    return resp
+
+
 def wait_for(scpi, query_cmd, predicate, timeout, interval=0.3, log=None,
-             query_timeout=None, expect=None):
+             query_timeout=None, expect=None, log_repeat=False):
     """轮询状态查询直到 predicate 为真或超时；返回 (ok, last_resp)。
 
     query_timeout: 单次查询 socket 超时。仪表切频段重建小区期间会忙数秒，
     若沿用默认 10s，一次卡住的查询就吃掉整个轮询预算；短超时可在忙期继续重试。
     expect: 响应正则，透传 scpi.query 做语义校验（防流错位，见 RE_PSW 等）。
+    log_repeat: 是否逐次记录每轮响应。默认 False —— 只在响应**变化**时写一行，
+    相同响应累计到本次轮询结束时写一条「连续 N 次相同，耗时」。灵敏度探底每个
+    电平点要轮询几十次 `EBLer:STAT? -> RUN`，逐次记录会让日志 40% 是重复行
+    （2026-12-01 实测：35 万行日志里 14.5 万行是这一行，22MB 里约 9MB 是噪音）。
+    需要逐次追踪的场景（如排查模组状态跳变）可显式传 True。
     """
     deadline = time.time() + max(0.1, timeout)
     last = ""
+    prev = None          # 上一次写进日志的响应值
+    same = 0             # 当前这条响应连续出现了多少次
+    t_prev = time.time()  # 当前这条响应第一次出现的时刻
+    ok = False
     while time.time() < deadline:
         try:
             last = scpi.query(query_cmd, timeout=query_timeout, expect=expect)
+        except ScpiDisconnected as exc:
+            # 链路真断（socket 被对端关闭）：继续轮询只是空转到超时
+            # （最长 180s），期间日志还全是"查询失败"。直接抛出，由 worker
+            # 按「连接中断」统一收尾——断点已落盘，修好网线可续测。
+            if log:
+                log("[轮询] 连接已断开，提前结束等待：%s" % exc)
+            raise
         except Exception as exc:
             if log:
                 log("[轮询错误] %s" % exc)
             last = ""
         if log:
-            log("[轮询] %s -> %s" % (query_cmd, last))
+            if log_repeat:
+                log("[轮询] %s -> %s" % (query_cmd, last))
+            elif last == prev:
+                same += 1
+            else:
+                if prev is not None and same > 1:
+                    log("[轮询] %s -> %s（连续 %d 次相同，%.1fs）"
+                        % (query_cmd, prev, same, time.time() - t_prev))
+                log("[轮询] %s -> %s" % (query_cmd, last))
+                prev = last
+                same = 1
+                t_prev = time.time()
         if predicate(last):
-            return True, last
+            ok = True
+            break
         time.sleep(interval)
-    return False, last
+    # 收尾：最后一段重复的响应补一条汇总，否则「一直 RUN 到超时」在日志里
+    # 只留一行，看不出等了多久
+    if log and not log_repeat and prev is not None and same > 1:
+        log("[轮询] %s -> %s（连续 %d 次相同，%.1fs）"
+            % (query_cmd, prev, same, time.time() - t_prev))
+    return ok, last
 
 
 # 手册 PDF p.1738~1739: FETC:LTE:SIGN:PSW:STAT? 返回值
@@ -3496,9 +3777,111 @@ RE_STAT = r"^(RUN|RDY)\s*$"
 # EBLer:REL? / MEV 数值查询：首字符必为数字或符号
 RE_VALUE = r"^[-+0-9]"
 
+# --- 长等待里的「暂停/停止」检查 ---------------------------------------------
+# 模块级测量函数（at_recover_ue / at_cfun_recover）拿不到 App 实例，却要在
+# 最长 60~120s 的等待里响应【暂停】/【停止】。GUI 启动时注册一个返回
+# ""/"pause"/"stop" 的探针，模块级函数轮询时调用即可立刻退出，不必等满窗口。
+_RUN_STOP_PROBE = None
+
+
+def set_run_stop_probe(fn):
+    """注册暂停/停止探针：fn() 返回 ""（继续）/ "pause" / "stop"（立即中断）。"""
+    global _RUN_STOP_PROBE
+    _RUN_STOP_PROBE = fn
+
+
+def run_stop_mode_now():
+    """当前是否有暂停/停止请求；返回 ""（继续）/ "pause" / "stop"。"""
+    fn = _RUN_STOP_PROBE
+    if fn is None:
+        return ""
+    try:
+        return str(fn() or "")
+    except Exception:
+        return ""
+
+
+def _raise_if_stopped():
+    """有暂停/停止请求就抛 RunStopped，让长等待立即退出（模块级函数用）。"""
+    _m = run_stop_mode_now()
+    if _m:
+        raise RunStopped(_m)
+
+
 # AT 自动恢复（掉线重注册加速）：与 GUI 手动 AT 发送共用同一把串口锁
 _AT_SER_LOCK = threading.Lock()
 AT_PORT_BAUD = 115200
+
+# --- AT 口熔断 ---------------------------------------------------------------
+# 真机 2026-11-30 18:46 那轮 AT 口被配成 COM1（17:18 / 17:44 两轮实跑都是
+# COM17）：8 条 AT 指令全部 8~10s 超时零回显，6 次 AT 恢复各硬等 20s，合计
+# 123s 纯浪费，且这几个脱网档指望 AT 救回来全部落空（最终仍要重建小区）。
+# 故：同一次运行内连续 AT_BREAKER_MISSES 次「整次下发零回显」即判定该口不可
+# 用，后续 AT 一律秒返回（直接走重建小区，不再白等），并通过回调在界面提示。
+# 任何一次有回显的会话、重新检测 AT 口、手动 AT 成功都会清零。
+AT_BREAKER_MISSES = 2
+_AT_BREAKER = {"misses": 0, "port": "", "open": False}
+_AT_BREAKER_LOCK = threading.Lock()
+_AT_BREAKER_NOTIFY = None    # fn(text)：GUI 注册后用于往消息队列推提示
+
+
+def set_at_breaker_notify(fn):
+    """注册熔断提示回调（GUI 启动时接上，转成消息队列里的 at_breaker 消息）。"""
+    global _AT_BREAKER_NOTIFY
+    _AT_BREAKER_NOTIFY = fn
+
+
+def at_breaker_open():
+    """AT 口是否已被熔断（熔断期间所有 AT 尝试立即返回失败，不做任何等待）。"""
+    with _AT_BREAKER_LOCK:
+        return bool(_AT_BREAKER["open"])
+
+
+def at_breaker_reset(log=None, reason=""):
+    """清零熔断状态：新一轮测量、重新检测 AT 口、手动 AT 成功时调用。"""
+    global _AT_BREAKER
+    with _AT_BREAKER_LOCK:
+        _was = bool(_AT_BREAKER["open"])
+        _AT_BREAKER = {"misses": 0, "port": "", "open": False}
+    if _was and log and reason:
+        log("[AT熔断] %s → 重新允许尝试 AT" % reason)
+
+
+def _at_note_result(port, responded, log=None):
+    """记录一次 AT 会话结果：有回显 → 清零；零回显 → 累计到阈值即熔断。
+
+    「零回显」= 整次会话所有命令都没读到任何一行（既无 OK 也无 ERROR），
+    是「口不对 / 线没接 / 模组没上电」的确定特征。返回 ERROR 说明口是通的，
+    不算 miss。
+    """
+    global _AT_BREAKER
+    if responded:
+        with _AT_BREAKER_LOCK:
+            _AT_BREAKER = {"misses": 0, "port": port, "open": False}
+        return
+    _opened = False
+    _n = 0
+    with _AT_BREAKER_LOCK:
+        if _AT_BREAKER["port"] != port:
+            _AT_BREAKER = {"misses": 0, "port": port, "open": False}
+        _AT_BREAKER["misses"] += 1
+        _n = _AT_BREAKER["misses"]
+        if _n >= AT_BREAKER_MISSES and not _AT_BREAKER["open"]:
+            _AT_BREAKER["open"] = True
+            _opened = True
+    if not _opened:
+        return
+    _msg = ("AT 口 %s 连续 %d 次下发零回显，判定该口不可用：本轮不再尝试 AT，"
+            "掉线直接重建小区。请检查 AT口 选择与串口线，点【检测】重选后再开测。"
+            % (port, _n))
+    if log:
+        log("[AT熔断] " + _msg)
+    _cb = _AT_BREAKER_NOTIFY
+    if _cb is not None:
+        try:
+            _cb(_msg)
+        except Exception:
+            pass
 
 
 def pick_at_port(ports):
@@ -3525,6 +3908,14 @@ def pick_at_port(ports):
     return sorted(ports, key=rank)[0][0]
 
 
+def _at_port_for(cfg):
+    """解析 AT 串口（不含 at_auto_recover 开关），显式配置优先、其次探测缓存。"""
+    port = str((cfg or {}).get("at_port") or "").strip()
+    if not port or port.lower() == "auto":
+        port = str((cfg or {}).get("at_port_detected") or "").strip()
+    return port or None
+
+
 def _at_recovery_port(cfg):
     """自动恢复可用的 AT 口：显式配置优先，其次 GUI 启动时探测到的口；无则 None。
 
@@ -3538,10 +3929,135 @@ def _at_recovery_port(cfg):
         flag = "1"
     if flag in ("0", "false", "off"):
         return None
-    port = str((cfg or {}).get("at_port") or "").strip()
-    if not port or port.lower() == "auto":
-        port = str((cfg or {}).get("at_port_detected") or "").strip()
-    return port or None
+    return _at_port_for(cfg)
+
+
+def _split_at_cmds(raw):
+    """把配置里的 AT 序列拆成列表：支持 ';'（中英文分号）分隔，空项丢弃。"""
+    txt = str(raw or "").replace("；", ";")
+    return [c.strip() for c in txt.split(";") if c.strip()]
+
+
+def at_send_sequence(port, cmds, log=None, tag="AT", wait_one=8.0):
+    """在同一串口会话内依次下发 AT 命令，单条失败不中断。
+
+    与 at_cfun_recover 的区别：这里命令序列完全由配置决定（切 TDD 前的
+    模组选 band/制式），不内置 CFUN 语义。返回最后一条是否收到 OK。
+    """
+    cmds = [str(c).strip() for c in (cmds or []) if str(c).strip()]
+    if not cmds:
+        return False
+    if not serial:
+        if log:
+            log("[%s] 缺少 pyserial 模块，无法下发 AT 序列" % tag)
+        return False
+    if at_breaker_open():
+        if log:
+            log("[%s] AT 口已熔断（连续零回显），跳过本次序列 %s" % (tag, "; ".join(cmds)))
+        return False
+    ser = None
+    ok_last = False
+    any_resp = False      # 整次会话是否读到过任何一行（熔断判据）
+    _skip_note = False    # 用户中断（暂停/停止）不代表该口不可用，不计数
+    try:
+        for attempt in range(2):
+            try:
+                ser = serial.Serial(port, AT_PORT_BAUD, timeout=1.0)
+                break
+            except Exception as e:
+                if log:
+                    log("[%s] %s 打不开: %s" % (tag, port, e))
+                if attempt == 1:
+                    # 不在这里记 miss：由 finally 统一记一次。
+                    # 两处都记会让「串口临时被占用打不开一次」直接凑满 2 次阈值
+                    # → 整轮 AT 恢复能力被误熔断（正是 18:46 那类问题的变种）。
+                    return False
+                time.sleep(0.8)
+        ser.dtr = True
+        ser.rts = True   # 部分模组 DTR 未置位不响应 AT
+        time.sleep(0.3)
+        for cmd in cmds:
+            ser.reset_input_buffer()
+            ser.write((cmd + "\r\n").encode())
+            if log:
+                log("[%s] %s > %s" % (tag, port, cmd))
+            t0 = time.time()
+            got = ""
+            while time.time() - t0 < wait_one:
+                # 暂停/停止请求：长 AT 序列（切 TDD 前）也立刻中断
+                _raise_if_stopped()
+                data = ser.readline()
+                if not data:
+                    continue
+                line = data.decode(errors="replace").strip()
+                if not line:
+                    continue
+                any_resp = True
+                if log:
+                    log("[%s] %s < %s" % (tag, port, line))
+                got += line
+                if line in ("OK", "ERROR") or line.startswith("+CME ERROR"):
+                    break
+            ok_last = "OK" in got
+            if not ok_last and log:
+                log("[%s] %s 未返回 OK（继续下发后续命令）" % (tag, cmd))
+        return ok_last
+    except RunStopped:
+        # 用户主动中断：不当成 AT 失败（下一轮开跑会 at_breaker_reset）。
+        # 也不参与熔断计数：刚下发就暂停时 any_resp 还是 False，连点两次
+        # 暂停就会把好口误判成"连续零回显"熔断掉。
+        _skip_note = True
+        raise
+    except Exception as e:
+        if log:
+            log("[%s] 异常: %s %s" % (tag, type(e).__name__, e))
+        return False
+    finally:
+        # 无论成功/异常都上报一次，供熔断计数（异常路径没读到回显按 miss 算）
+        if not _skip_note:
+            _at_note_result(port, any_resp, log)
+        if ser is not None:
+            try:
+                ser.close()
+            except Exception:
+                pass
+
+
+def at_tdd_prep(cfg, log=None):
+    """切到 TDD 频段前，用 AT 让模组回到 LTE 模式/选好 band。
+
+    配置 `at_tdd_cmds`（默认 "AT*BAND=5"）：ASR cat.1 上 AT*BAND=5 表示
+    「LTE 模式」，不发时模组可能停在上一次的制式，切 TDD 小区后一直
+    PSW=ON 注册不上（真机 2026-11-30 17:18 B34 实测，手动补发后才 ATT）。
+    多条用 ';' 分隔；留空则不下发。失败只记日志，绝不打断重建流程。
+    """
+    cmds = _split_at_cmds((cfg or {}).get("at_tdd_cmds", "AT*BAND=5"))
+    if not cmds:
+        return False
+    port = _at_port_for(cfg)
+    if not port:
+        if log:
+            log("[AT-TDD] 未配置/未探测到 AT 口，跳过 AT 序列 %s"
+                "（如模组需选 band，请先在 AT口 下拉选 COMx）" % "; ".join(cmds))
+        return False
+    if at_breaker_open():
+        if log:
+            log("[AT-TDD] AT 口已熔断（连续零回显），跳过切 TDD 前的 AT 序列")
+        return False
+    if log:
+        log("[AT-TDD] 切 TDD 前下发模组 AT：%s（口 %s）" % ("; ".join(cmds), port))
+    ok = False
+    if _AT_SER_LOCK.acquire(timeout=8):
+        try:
+            ok = at_send_sequence(port, cmds, log, tag="AT-TDD")
+        finally:
+            _AT_SER_LOCK.release()
+    elif log:
+        log("[AT-TDD] AT 口被占用超过 8s，跳过本次 AT 序列")
+    if log:
+        log("[AT-TDD] %s" % ("已送达 OK" if ok else "未确认成功（继续重建小区，"
+                             "若仍注册不上请检查该模组 AT*BAND 取值）"))
+    return ok
 
 
 def at_cfun_recover(port, log=None, settle=2.0):
@@ -3552,7 +4068,13 @@ def at_cfun_recover(port, log=None, settle=2.0):
     救活）。返回 True=CFUN=1 已送达（收到 OK），False=未生效。
     """
     ser = None
+    any_resp = [False]    # 用 list 让内层 one() 能写（熔断判据：整次会话有无回显）
+    _skip_note = False    # 用户中断不参与熔断计数
     try:
+        if at_breaker_open():
+            if log:
+                log("[AT恢复] AT 口已熔断（连续零回显），跳过 CFUN 恢复 → 直接重建小区")
+            return False
         for attempt in range(2):
             try:
                 ser = serial.Serial(port, AT_PORT_BAUD, timeout=1.0)
@@ -3561,6 +4083,8 @@ def at_cfun_recover(port, log=None, settle=2.0):
                 if log:
                     log("[AT恢复] %s 打不开: %s" % (port, e))
                 if attempt == 1:
+                    # 同 at_send_sequence：miss 只由 finally 记一次，否则一次
+                    # 打不开就双计、直接触发熔断
                     return False
                 time.sleep(0.8)
         ser.dtr = True
@@ -3573,11 +4097,15 @@ def at_cfun_recover(port, log=None, settle=2.0):
             t0 = time.time()
             got = ""
             while time.time() - t0 < wait:
+                # 用户点了【暂停】/【停止】：立刻中断串口等待（最多省 10s），
+                # RunStopped 原样往上抛，由 _measure_worker 走统一中断收尾。
+                _raise_if_stopped()
                 data = ser.readline()
                 if not data:
                     continue
                 line = data.decode(errors="replace").strip()
                 if line:
+                    any_resp[0] = True
                     if log:
                         log("[AT恢复] %s < %s" % (port, line))
                     got += line
@@ -3588,15 +4116,25 @@ def at_cfun_recover(port, log=None, settle=2.0):
         if log:
             log("[AT恢复] %s > AT+CFUN=0（关RF，UE 脱网）" % port)
         one("AT+CFUN=0")
+        _raise_if_stopped()
         time.sleep(settle)
+        _raise_if_stopped()
         if log:
             log("[AT恢复] %s > AT+CFUN=1（重启协议栈，重搜网注册仪表小区）" % port)
         return one("AT+CFUN=1", wait=10.0)
+    except RunStopped:
+        # 用户主动暂停/停止 ≠ AT 恢复失败：不能被下面的通用 except 吞成
+        # False（否则调用方会当成"AT 没救回来"继续重建小区，白跑 20s）。
+        # 同理不参与熔断计数（CFUN=0 之后、还没读到回显就暂停时 any_resp 仍是 False）
+        _skip_note = True
+        raise
     except Exception as e:
         if log:
             log("[AT恢复] 异常: %s %s" % (type(e).__name__, e))
         return False
     finally:
+        if not _skip_note:
+            _at_note_result(port, any_resp[0], log)
         if ser is not None:
             try:
                 ser.close()
@@ -3614,6 +4152,10 @@ def at_recover_ue(scpi, cfg, log=None):
     """
     port = _at_recovery_port(cfg)
     if not port:
+        return None
+    if at_breaker_open():
+        if log:
+            log("[AT恢复] AT 口已熔断（连续零回显），跳过 AT 恢复 → 回退重建小区")
         return None
     if log:
         log("[AT恢复] 用 AT 口 %s 强制 UE 重注册（CFUN=0→1，替代被动等待）" % port)
@@ -3640,8 +4182,16 @@ def at_recover_ue(scpi, cfg, log=None):
     _flaps = 0
     _seen_sign = False
     while time.time() < deadline:
+        # 等回网最长 60~120s（at_recover_wait）：点【暂停】/【停止】必须能立刻
+        # 退出，不必等满整个窗口——否则用户以为按钮失灵又会去强关工具。
+        _raise_if_stopped()
         try:
             st = scpi.query(CONN_RECHECK_QUERY, timeout=2.0, expect=RE_PSW) or ""
+        except ScpiDisconnected:
+            # 链路已断：再等下去只是把 60~120s 的窗口耗满，立刻上抛
+            if log:
+                log("[AT恢复] 连接已断开，停止等待回网")
+            raise
         except Exception:
             st = ""
         if log:
@@ -3711,6 +4261,69 @@ def ensure_registered(scpi, log=None, timeout=8.0, interval=0.5):
             "③ 必要时每个频点单独重新初始化。" % st)
     if log:
         log("[注册复查] %s：UE 已重新注册" % st)
+    return st
+
+
+def ensure_connected(scpi, log=None, timeout=8.0, level=None):
+    """把已附着(ATT)的 UE 提升到连接态(CEST)，供 EBLer/灵敏度统计使用。
+
+    背景：PSW=ATT 只代表 EPS 已附着，RRC 未必处于连接态；此时 UE 没有活动
+    上行，EBLer 会返回 "19,INV,..."（整窗无块计数）。真机 2026-11-30 18:46
+    那轮 B38/B39/B40/B41 共 6 档属此类 —— UE 一直在网（PSW=ATT），却在 EBLer
+    拿不到块；同一信道切到 Pmin（重设 TPC 功率档）后立刻正常，说明差的只是
+    「连接态 / 上行激活」这一环，而不是链路或仪表坏了。
+
+    ATT 时补发 CALL:PSW:ACT CONN 触发 RRC 建立并等到 CEST；已是 CEST 则零
+    开销返回；CONNecting/SIGNaling 属过渡态，只等不重发；未注册（ON/OFF/DISC）
+    直接返回原状态由调用方另行处理。
+    level 非空时先把 RS EPRE 拉到该电平：弱信号（灵敏度拐点附近）下随机接入
+    容易失败，调用方需要重试用强信号时可传 sens_start。
+    返回最终 PSW 状态字符串（查询失败返回 ""）。
+    """
+    if level is not None:
+        cmd = "CONF:LTE:SIGN:DL:RSEPre:LEVel %.1f" % float(level)
+        scpi.write(cmd)
+        if log:
+            log("[SCPI] " + cmd)
+            log("[连接态] 升级连接态前先把 RS EPRE 拉回 %.1f dBm（弱信号下"
+                "随机接入易失败）" % float(level))
+    try:
+        st = scpi.query(CONN_RECHECK_QUERY, timeout=2.0, expect=RE_PSW) or ""
+    except Exception:
+        st = ""
+    _su = str(st).strip().upper()
+    if "CEST" in _su:
+        if log:
+            log("[连接态] UE 已处于 %s，无需升级" % _su)
+        return st
+    if "CONN" in _su or "SIGN" in _su:
+        # CONNecting / SIGNaling 是「RRC 正在建立」的过渡态，不是已就绪：
+        # 旧实现把 CONN 也当成「已连接」直接返回，调用方再判 "CEST" in st 为假，
+        # 就记成「仍未进入连接态」并把整档灵敏度判空（其实再等 1~2s 就是 CEST）。
+        # 这里既不发多余的 ACT CONN，也不提前返回，只等它自己走到 CEST。
+        if log:
+            log("[连接态] UE 正在建立连接（%s），等它进入 CEST（最多 %.0fs）"
+                % (_su, timeout))
+        ok, st = wait_for(scpi, CONN_RECHECK_QUERY,
+                          lambda s: "CEST" in (s or "").upper(), timeout, 0.5, log,
+                          query_timeout=2.0, expect=RE_PSW)
+        if log:
+            log("[连接态] %s（%s）" % ("已进入连接态 CEST" if ok else "仍未进入连接态",
+                                      str(st).strip() or "无响应"))
+        return st
+    if not conn_ready(st):
+        if log:
+            log("[连接态] UE 未注册（%s），无法直接升级连接态" % (_su or "无响应"))
+        return st
+    scpi.write("CALL:LTE:SIGN:PSW:ACT CONN")
+    if log:
+        log("[SCPI] CALL:LTE:SIGN:PSW:ACT CONN（ATT→CEST 建立连接，供 EBLer 统计）")
+    ok, st = wait_for(scpi, CONN_RECHECK_QUERY,
+                      lambda s: "CEST" in (s or "").upper(), timeout, 0.5, log,
+                      query_timeout=2.0, expect=RE_PSW)
+    if log:
+        log("[连接态] %s（%s）" % ("已进入连接态 CEST" if ok else "仍未进入连接态",
+                                  str(st).strip() or "无响应"))
     return st
 
 
@@ -3968,10 +4581,34 @@ def try_fast_retune(scpi, cfg, band, bw, earfcn, log=None, last_cell=None):
         _target = -1
 
     try:
-        _fast = float((cfg or {}).get("fast_retune_timeout", 5) or 5)
+        _fast = float((cfg or {}).get("fast_retune_timeout", 8) or 8)
     except (TypeError, ValueError):
-        _fast = 5.0
+        _fast = 8.0
     _fast = max(1.0, min(_fast, 20.0))
+
+    # 上一组灵敏度若按表 7.3.5-2 走了 UDCH(RBstart>0，如 B5/B8 10MHz 的 25@25)，
+    # 纯灵敏度场景测完不会切回 RMC（见 measure_sensitivity 收尾），STYP 就停在
+    # UDCH(User Def)。此时连接态热写 RMC:DL/RMC:UL 对仪表无效：界面上 Sched 仍
+    # 是 User def、UL RB 还是上一组的 25@25，与「B34 10MHz 应为 RMC 50@0」矛盾。
+    # 只查一次 STYP（查询失败当未知、不动），确认 UDCH 才切回 RMC —— 切 STYP 会
+    # 让 UE 重连，不能盲目下发；切完等不回网就返回 False 交调用方重建兜底。
+    try:
+        _styp = str(scpi.query("CONF:%s:CONN:STYP?" % p, timeout=2.0) or "").strip().upper()
+    except Exception:
+        _styp = ""
+    if "UDCH" in _styp:
+        if log:
+            log("[频段快切] 检测到连接类型残留 STYP=UDCH（上一组灵敏度所致）→"
+                "先切回 RMC 再热切；UE 会重连，属预期")
+        w("CONF:%s:CONN:UET RMC" % p)
+        w("CONF:%s:CONN:STYP RMC" % p)
+        ok_s, st_s = wait_for(scpi, "FETC:%s:PSW:STAT?" % p, conn_ready,
+                              _fast, 0.5, log, query_timeout=2.0, expect=RE_PSW)
+        if not ok_s:
+            if log:
+                log("[频段快切] 切回 RMC 后 UE 未在 %.0fs 内回网（PSW=%s）→"
+                    "放弃热切，交由调用方重建小区" % (_fast, st_s or "忙"))
+            return False
 
     # 带宽增大方向（两段式，2026-11-25 用户方案）：先停靠中间信道（同带宽
     # 信道切换，实测干净 ~3-4s），等 UE 确认回网后再做「同中心纯带宽切换」
@@ -4117,6 +4754,13 @@ def retune_cell(scpi, cfg, band, bw, earfcn, log=None):
             "（关小区→重配→开小区→等 ON,ADJ→UE 重新附着）" %
             (band_label(band), bw_label(bw), earfcn))
 
+    # ⓪ 切 TDD 前先让模组回到 LTE 模式（配置 at_tdd_cmds，默认 AT*BAND=5）。
+    # 必须在关小区前下发：真机 2026-11-30 17:18 B8→B34 实测，模组停在上一次
+    # 制式时，小区 ON,ADJ 后 UE 一直 PSW=ON（2×20s + 15s 都不进 ATT），用户
+    # 手动补发 AT*BAND=5 后才搜网注册。AT 失败只记日志，不阻断重建。
+    if is_tdd_band(band):
+        at_tdd_prep(cfg, log)
+
     # ① 关小区：让 UE 明确去附着，并释放旧频段硬件资源
     w("SOUR:%s:CELL:STAT OFF" % p)
     time.sleep(0.3)  # 等小区真正释放，再改频段（避免仪表忙期写配置）
@@ -4129,6 +4773,18 @@ def retune_cell(scpi, cfg, band, bw, earfcn, log=None):
     else:
         for cmd in fdd_cell_commands():
             w(cmd)
+
+    # ②a 复位连接类型为 RMC：上一组灵敏度若按表 7.3.5-2 用了 UDCH(RBstart>0)，
+    # 小区重建后 STYP 仍停在 UDCH（仪表界面 Sched=User def），随后写的
+    # RMC:DL/RMC:UL 根本不生效 —— UL RB 显示的还是上一组残留的 25@25，而不是
+    # 本频段该有的 N50。真机 2026-11-30 17:18 实测：B8/10MHz 灵敏度 25@25(UDCH)
+    # → 切 B34/10MHz（表内 50@0，应走 RMC），仪表仍是 User def + 25 RB。
+    # 此时小区刚 OFF（②），切 STYP 不会额外掉线，正好顺手复位。
+    w("CONF:%s:CONN:UET RMC" % p)
+    w("CONF:%s:CONN:STYP RMC" % p)
+    if log:
+        log("[频段切换] 复位连接类型 UET/STYP RMC（清掉上一组灵敏度遗留的 "
+            "UDCH/User Def，保证新小区按 RMC 满 RB 调度）")
 
     # ②b 重配频段 / 带宽 / 信道 + 按新带宽重配 RMC RB（损耗由 FDC 表补偿）
     # （与 try_fast_retune 共用，避免两处带宽 RB 换算逻辑漂移）
@@ -4179,7 +4835,26 @@ def retune_cell(scpi, cfg, band, bw, earfcn, log=None):
                               15.0, 0.5, log, query_timeout=2.0, expect=RE_PSW)
             _last_st = st
         if not ok:
-            raise ScpiError("切换频段/带宽后 UE 未重新附着（PSW:STAT=%s）。" % _last_st)
+            # 最后一层兜底：跨双工（FDD↔TDD）重建是最容易掉线的路径，而这里
+            # 原来直接抛异常终止整轮 —— 用户只看到"工具报错停止"，实际手动发
+            # AT+CFUN=0→1（再 at*band 改模组频段）后十几秒 UE 就注册上了。
+            # 真机 2026-11-30 17:18：B8→B34(TDD) 两次 ACT CONN + 15s 全 ON，
+            # 用户 17:18:26 手动发 AT，17:18:37 UE 进 SIGN，工具 17:19:01 判死
+            # → 差十几秒。改为先走与「同频段热切失败」相同的 AT 强制重注册
+            # （CFUN=0→1 + 最多 at_recover_wait 秒等回网 + 补 ACT CONN）。
+            _st_at = at_recover_ue(scpi, cfg, log) if cfg else None
+            if _st_at:
+                if log:
+                    log("[频段切换] AT 强制重注册已恢复（%s），继续本组合测量"
+                        "（无需重建小区/重跑整轮）" % _st_at)
+                return _st_at
+            raise ScpiError(
+                "切换频段/带宽后 UE 未重新附着（PSW:STAT=%s）。\n"
+                "已尝试：2 次 CALL:PSW:ACT CONN + 15s 被动等待%s。\n"
+                "排查：DUT 是否支持该 TDD 频段（部分模组需先用 AT 选 band，"
+                "如 AT*BAND=5）、DL 功率是否足够、小区帧结构 ULDL/SSUB 是否匹配。"
+                % (_last_st,
+                   "＋AT CFUN=0→1 强制重注册" if _at_recovery_port(cfg) else ""))
 
     if log:
         log("[频段切换] %s/%s 小区 ON,ADJ，UE 已重新附着（%s）" %
@@ -4233,9 +4908,12 @@ def measure_tx(scpi, cfg, enabled, log=None, band="", power_mode="high"):
 
     def query(cmd, timeout=None):
         # 按命令语义选 expect：状态查询（STAT?）回 RDY/RUN 单 token，
-        # 其余为 MEV 数值/CSV——防止 SCPI 流错位后拿到错误响应当真值
+        # 其余为 MEV 数值/CSV——防止 SCPI 流错位后拿到错误响应当真值。
+        # 走 query_soft：单点查不到只让本点判无效（随后由 mev_retry 重测），
+        # 连续多次失败才判通信中断——不让一次抖动终止整轮长跑。
         exp = RE_STAT if cmd.endswith(":STAT?") else RE_VALUE
-        r = scpi.query(cmd, timeout=timeout, expect=exp)
+        r = query_soft(scpi, cmd, timeout=timeout, expect=exp, log=log,
+                       ctx="TX测量")
         if log:
             log("%s -> %s" % (cmd, r))
         return r
@@ -4346,22 +5024,10 @@ def measure_tx(scpi, cfg, enabled, log=None, band="", power_mode="high"):
     return d
 
 
-def sens_min_total_for(cfg, power_mode="high"):
-    """按功率档返回 EBLer TotalBlocks(%%) 有效性门限。
-
-    low 档 CLOop -20dBm 上行反馈弱，用 sens_min_total_low（默认 20%）避免
-    把真实有效点判为无效；high 档仍用 sens_min_total（默认 50%）。
-    """
-    low = (power_mode == "low")
-    key = "sens_min_total_low" if low else "sens_min_total"
-    default = 20.0 if low else 50.0
-    raw = cfg.get(key, default)
-    if raw is None or str(raw).strip() == "":
-        return default
-    try:
-        return max(0.0, min(100.0, float(raw)))
-    except (TypeError, ValueError):
-        return default
+# 注：sens_min_total_for() 已于 2026-12-01 删除（连同 sens_min_total /
+# sens_min_total_low 两个配置键）。它按 REL? idx1 的百分比判"统计是否足够"，
+# 但 idx1 实为吞吐量而非 TotalBlocks 百分比，语义错误；2026-11-25 起
+# 有效性改由「响应里有没有 BLER 值」判定，此函数只剩自检在调用。
 
 
 def measure_sensitivity(scpi, cfg, enabled=None, log=None, band="", bw="", hotspot=None,
@@ -4573,6 +5239,7 @@ def measure_sensitivity(scpi, cfg, enabled=None, log=None, band="", bw="", hotsp
     lo = hi = None           # 二分窗口：lo=FAIL/无效(弱侧), hi=PASS(强侧)
     weak_floor = None        # 无效点弱边界：精扫只在 >该电平一侧进行，绝不继续下探
     bisect_ok = not ascending  # 下降扫描启用二分精扫；上升扫描沿用原线性
+    _inv_recovered = False     # 首点无统计块时只尝试"恢复 UE + 重测"一次，防死循环
     guard = 0
     while guard < 200:
         guard += 1
@@ -4582,7 +5249,8 @@ def measure_sensitivity(scpi, cfg, enabled=None, log=None, band="", bw="", hotsp
                           lambda s: "RDY" in s.upper(),
                           float(cfg["bler_timeout"]) + 3.0, poll_gap, log,
                           expect=RE_STAT)
-        resp = scpi.query(cmds["fetch"], expect=RE_VALUE)
+        resp = query_soft(scpi, cmds["fetch"], expect=RE_VALUE, log=log,
+                          ctx="灵敏度取数")
         if log:
             log("[SCPI] %s -> %s" % (cmds["fetch"], resp))
         vals = parse_values(resp)
@@ -4604,7 +5272,8 @@ def measure_sensitivity(scpi, cfg, enabled=None, log=None, band="", bw="", hotsp
                               lambda s: "RDY" in s.upper(),
                               float(cfg["bler_timeout"]) + 3.0, poll_gap, log,
                               expect=RE_STAT)
-            resp = scpi.query(cmds["fetch"], expect=RE_VALUE)
+            resp = query_soft(scpi, cmds["fetch"], expect=RE_VALUE, log=log,
+                              ctx="灵敏度重测取数")
             if log:
                 log("[SCPI] %s -> %s" % (cmds["fetch"], resp))
             vals = parse_values(resp)
@@ -4684,6 +5353,61 @@ def measure_sensitivity(scpi, cfg, enabled=None, log=None, band="", bw="", hotsp
                         "上一有效电平 %s dBm）" %
                         (level, lo, hi, fmt(result, 1) or "--"))
             else:
+                # 【首点无统计块兜底】没有任何强边界可退：典型场景是组合的第一档
+                # （Pmax）首点 —— 切信道 + 切 TPC MAXPower 之后 UE 恰好掉网，EBLer
+                # INIT 时 UE 根本没有上行，REL? 整窗无有效块（"19,INV,..."）。
+                # 旧逻辑在这里直接 break，整档永久空值：真机 173610.log 组合
+                # 384/1792/3540/4712/4896/5374/5610/6262/6641/7068 共 10 例 +
+                # 175534.log 8 例，**全部落在 Pmax 档的第 1 个回读点**，Pmin 档
+                # 7096 次零发生。而收尾阶段能把 UE 救回来（AT CFUN=0→1 → CEST），
+                # 说明掉的只是 UE、仪表与走线都是好的 —— 该点本可重测。
+                # 故此处先查 PSW：确认脱网就先拉回强信号重注册，再重测同一电平。
+                if not _inv_recovered:
+                    _inv_recovered = True
+                    _psw_i = ""
+                    try:
+                        _psw_i = scpi.query(CONN_RECHECK_QUERY, timeout=2.0,
+                                            expect=RE_PSW)
+                    except Exception:
+                        _psw_i = ""
+                    if _psw_i and not conn_ready(_psw_i):
+                        if log:
+                            log("[灵敏度扫描] %.1f dBm 无统计块且 UE 已脱网（%s）"
+                                "→ 拉回强信号重注册后重测该点（不丢整档）" %
+                                (level, str(_psw_i).strip()))
+                        w("CONF:LTE:SIGN:DL:RSEPre:LEVel %.1f"
+                          % float(cfg["sens_start"]))
+                        _rec_ok = True
+                        try:
+                            ensure_registered(scpi, log)
+                        except ScpiError:
+                            _rec_ok = bool(at_recover_ue(scpi, cfg, log))
+                        if _rec_ok:
+                            # 丢弃这次无效点（重测会重新入表），电平不变继续
+                            table.pop()
+                            seen.discard(round(level, 3))
+                            continue
+                        if log:
+                            log("[灵敏度扫描] UE 未能恢复注册，停止本档扫描"
+                                "（该档保留空值，由上层重扫兜底）")
+                    elif _psw_i and "CEST" not in str(_psw_i).upper():
+                        # 【在网但未连接】PSW=ATT 只代表 EPS 附着，RRC 未必连接：
+                        # 此时 UE 没有活动上行，EBLer 整窗拿不到块（19,INV）。
+                        # 真机 18:46 那轮 6 例属此类（UE 一直 ATT，切到 Pmin 重设
+                        # TPC 后立刻正常）→ 先 ACT CONN 升 CEST，再原电平重测该点。
+                        if log:
+                            log("[灵敏度扫描] %.1f dBm 无统计块且 UE 仅在网未连接"
+                                "（%s）→ 触发 ACT CONN 升连接态后重测该点" %
+                                (level, str(_psw_i).strip()))
+                        _st_up = ensure_connected(scpi, log)
+                        if _st_up and "CEST" in str(_st_up).upper():
+                            table.pop()
+                            seen.discard(round(level, 3))
+                            continue
+                        if log:
+                            log("[灵敏度扫描] UE 仍未进入连接态（%s），停止本档扫描"
+                                "（该档保留空值，由上层重扫兜底）"
+                                % (str(_st_up).strip() or "无响应"))
                 if log:
                     log("[灵敏度扫描] %.1f dBm 统计无效（无块计数），"
                         "无有效强边界可定界，停止继续下探；保留上一有效电平 %s dBm" %
@@ -4944,11 +5668,13 @@ def _col_metric(key):
 
 
 def _build_fail_flags(wide_values, combo_label, cfg, headers=None):
-    """返回一个与 wide_values 等长的 bool 列表：True=该单元格 FAIL（需标红），False=正常。
+    """返回一个与 wide_values 等长的 bool 列表：True=该单元格需标红，False=正常。
 
     用每列独立 FAIL flag 代替 Treeview 的行级 tag，实现单元格级标红。
-    组合列（频段/带宽/信道[+/UL RB/sens_limit]）永远 False；
-    指标列按 active_columns 给的方向判定。
+    组合列（频段/带宽/信道）永远 False；
+    指标列两种情形标红：① 数值超限；② 无有效数据（空白/None）。
+    空白常见于灵敏度扫描时 BLER 统计无效（FETC=19,INV），此时该功率档
+    结果为空，必须一眼可见，否则用户会误以为该信道没测。
     """
     try:
         cols = active_columns(
@@ -4977,6 +5703,10 @@ def _build_fail_flags(wide_values, combo_label, cfg, headers=None):
             break
         col_key = col_def[0]
         val = wide_values[idx]
+        if val is None or (isinstance(val, str) and not val.strip()):
+            # 空值 = 无有效数据：同样标红（比超限值更需要在表格里被看见）
+            flags[idx] = True
+            continue
         try:
             fv = float(val)
         except (TypeError, ValueError):
@@ -5189,7 +5919,10 @@ def make_wide_row(combo_label, data, limits=None, metrics=None,
     vals = {
         "voltage": fmt((psu_hi or psu_lo or psu).get("voltage"), 3),
         "current_pmax": fmt((psu_hi or psu).get("current"), 1),
-        "current_pmin": fmt((psu_lo or psu).get("current"), 1),
+        # both 场景严格要求 Pmin 档的真实电流：没采到就留空（Excel 橙色），
+        # 绝不回退 Pmax 值——否则 @Pmin 列看起来有数、实际是 Pmax 的重复，
+        # 与 TX 指标「both 缺 Pmin 数据不回退」的口径保持一致
+        "current_pmin": fmt((psu_lo or (psu if mode != "both" else {})).get("current"), 1),
         # Current of PA = Current@Pmax - Current@Pmin（PA 自身静态工作电流，mA）
         "current_pa": fmt(((psu_hi or psu).get("current") - (psu_lo or psu).get("current"))
                            if ((psu_hi or psu).get("current") is not None and
@@ -5222,6 +5955,62 @@ def make_wide_row(combo_label, data, limits=None, metrics=None,
 # ----------------------------------------------------------------------------
 # 结果导出：Excel (xlsx) + TXT
 # ----------------------------------------------------------------------------
+
+# 「测试结果」页单元格高亮配色（主导出与旧报告增强共用，避免两处不一致）
+#   - 红：数值比 limit 差（EVM/频率误差超上限、ACLR 低于下限、灵敏度低于 refsens）
+#   - 橙：该单元格没有测到数据（灵敏度整档为空、both 模式缺 Pmin 档数据等）
+XLSX_FAIL_COLOR = "FFFF5252"      # 红
+XLSX_EMPTY_COLOR = "FFFFA000"     # 橙
+XLSX_COLOR_LEGEND = "红=数值比 limit 差；橙=未测到数据（空值，常见于 BLER 统计无效或整档失败）"
+
+
+def xlsx_highlight_kind(header, val, limits=None, sens_limit=None):
+    """判定结果表某个单元格的高亮类型：'fail'（红）/ 'empty'（橙）/ None。
+
+    主导出（export_results）与旧报告增强（enhance_existing_xlsx）共用，保证
+    两份代码的判定口径与配色永远一致。
+
+    表头是导出用的两行表头、并带 @Pmax/@Pmin 场景后缀（如
+    "E-UTRA1-L@Pmax\\n(dB)"），这里统一去掉换行/空格后再匹配：
+      - EVM RMS / Freq Error：越小越好，绝对值超上限即 fail（evm_lim/freq_lim）
+      - E-UTRA1-L / E-UTRA1-R：邻道泄漏比，越大越好，低于下限即 fail（aclr_lim）
+      - Sens@Pmax / Sens@Pmin：越小越好，高于该组合的 3GPP REFSENS 即 fail
+        （限值取「Sens limit」列；没有限值就不判）
+      - 其余列（功率/电压/电流/UTRA ACLR/Desense 等）没有配置限值，只判空值
+    """
+    h = str(header or "").replace("\n", "").replace(" ", "")
+    if val is None or (isinstance(val, str) and not val.strip()):
+        return "empty"
+    try:
+        v = float(val)
+    except (TypeError, ValueError):
+        return None
+    _limits = limits or {}
+
+    def _lim(key):
+        raw = _limits.get(key)
+        try:
+            return float(raw) if str(raw).strip() not in ("", "None") else None
+        except (TypeError, ValueError):
+            return None
+
+    if h.startswith("EVM") or h.startswith("FreqError") or h.startswith("频率误差"):
+        lim = _lim("evm_lim") if "EVM" in h else _lim("freq_lim")
+        if lim is not None and abs(v) > lim:
+            return "fail"
+    elif h.startswith("E-UTRA1-"):
+        lim = _lim("aclr_lim")
+        if lim is not None and v < lim:
+            return "fail"
+    elif (h.startswith("Sens@") or h.startswith("灵敏度FullBW") or
+          h.startswith("大功率灵敏度") or h.startswith("小功率灵敏度")):
+        try:
+            lim = float(sens_limit) if sens_limit not in (None, "") else None
+        except (TypeError, ValueError):
+            lim = None
+        if lim is not None and v > lim:
+            return "fail"
+    return None
 
 
 def _fmt_elapsed(secs):
@@ -5348,16 +6137,259 @@ def xlsx_polish(ws, center=True, min_width=6, max_width=40):
         ws.row_dimensions[1].height = 15 * lines + 2
 
 
-def export_results(result, path_xlsx, path_txt, detail=True):
+RESULT_SHEET_ORDER = ("测试配置", "灵敏度探底", "测试结果", "结果图示")
+
+
+def _apply_sheet_order(wb):
+    """把页签固定成：测试配置 / 灵敏度探底 / 测试结果 / 结果图示。
+
+    其余页签（正常情况下没有）按原顺序排在后面，保证任何情况下不丢 sheet。
+    """
+    by_name = {ws.title: ws for ws in wb.worksheets}
+    head = [by_name[n] for n in RESULT_SHEET_ORDER if n in by_name]
+    rest = [ws for ws in wb.worksheets if ws.title not in RESULT_SHEET_ORDER]
+    wb._sheets = head + rest
+    if wb.worksheets:
+        # 打开文件默认停在「测试结果」：这张表才是用户真正要看的，
+        # 「测试配置」只是留档。找不到该页（如快照只出两页）时退回第一页。
+        try:
+            wb.active = wb.sheetnames.index("测试结果")
+        except ValueError:
+            wb.active = 0
+
+
+CHART_LABEL_SHEET = "图示标签"      # 隐藏辅助页：只存「要显示的横轴标签」
+
+
+def _chart_label_positions(n, intervals=12):
+    """返回横轴上要显示标签的位置（0 基下标）：首尾必含，中间等分。
+
+    Excel 的类别轴只能按固定步长抽稀（tickLblSkip），步长又被 (n-1) 的
+    因数卡死——587 个信道只有 1/2/293/586 四种选法，不是密成黑条就是只剩
+    3 个；237 个信道步长只能取 4 → 60 个标签糊在一起。所以干脆不用
+    tickLblSkip：改成自己排 13 个位置（首、尾 + 11 个等分点），写进隐藏
+    辅助页，其余格子填空格 → Excel 只在这些位置画标签。
+    """
+    n = max(1, int(n))
+    if n == 1:
+        return [0]
+    k = min(max(1, int(intervals)), n - 1)
+    pos = sorted({0, n - 1} | {int(round(i * (n - 1) / float(k)))
+                               for i in range(1, k)})
+    # 信道少（间隔平均不到 1.5 个类别）时，四舍五入会造出「相邻两个标签」，
+    # 文字直接粘在一起（CH37CH38）。这里强制最小间隔，宁可少一个标签。
+    gap = 2 if (n - 1) / float(k) >= 1.5 else 1
+    if gap > 1:
+        keep = [pos[0]]
+        for p in pos[1:-1]:
+            if p - keep[-1] >= gap and (n - 1) - p >= gap:
+                keep.append(p)
+        keep.append(n - 1)
+        return keep
+    return pos
+
+
+def _add_sensitivity_charts(wb, ws=None, exp_headers=None):
+    """新增「结果图示」页：每个 (Band, BW) 一张折线图。
+
+    数据直接引用「测试结果」页（不再另建整页辅助数据）：纵轴是灵敏度
+    dBm，图上同时画 limit 参考线；标题就是 "B1 5MHz" 这种 Band+带宽。
+    纵轴按本组数据范围收紧、主刻度 1~2 dB，并去掉网格线，让相邻信道的
+    小幅起伏也能看清。
+
+    横轴标签另存一列在隐藏页「图示标签」里（每张图一列，没选中的位置填
+    空格）：Excel 的类别轴抽稀步长只能取固定值，做不到「首尾都有、中间
+    不糊」，只能自己指定哪几个位置显示标签。
+    """
+    from openpyxl.chart import LineChart, Reference, Series
+    from openpyxl.chart.shapes import GraphicalProperties
+    from openpyxl.chart.text import RichText
+    from openpyxl.drawing.line import LineProperties
+    from openpyxl.drawing.text import (Paragraph, ParagraphProperties,
+                                       CharacterProperties, RichTextProperties)
+    from openpyxl.utils import get_column_letter
+    import math
+
+    for _old in ("结果图示", "灵敏度图表", "灵敏度图表数据", CHART_LABEL_SHEET):
+        if _old in wb.sheetnames:   # 旧版增强文件重新增强时先清掉旧图表页
+            del wb[_old]
+    if ws is None:
+        ws = wb["测试结果"] if "测试结果" in wb.sheetnames else None
+    if ws is None or ws.max_row < 2:
+        return
+    headers = exp_headers or [c.value for c in ws[1]]
+
+    def header_idx(*names):
+        for i, h in enumerate(headers, 1):
+            n = str(h or "").replace("\n", "").replace(" ", "")
+            for name in names:
+                if n.startswith(name):
+                    return i
+        return None
+
+    lim_i = header_idx("Senslimit", "灵敏度FullBW", "大功率灵敏度")
+    pmax_i = header_idx("Sens@Pmax")
+    pmin_i = header_idx("Sens@Pmin")
+    sens_i = header_idx("Sens(dBm)")
+    ch_i = header_idx("DLChannel", "信道") or 3
+    series_cols = [(i, name, color) for i, name, color in (
+        (lim_i, "limit", "00B050"),  # limit 用绿线，与限值余量区分开
+        (pmax_i, "Sens@Pmax", "C00000"),
+        (pmin_i, "Sens@Pmin", "1F77B4"),
+        (sens_i, "Sens", "2CA02C")) if i]
+    if not series_cols:
+        return
+
+    # 结果表按频段/带宽顺序写入：同一 (Band,BW) 是连续行段，直接按段引用。
+    groups = []
+    cur_key, first = None, None
+    for r in range(2, ws.max_row + 1):
+        key = (str(ws.cell(row=r, column=1).value or "").strip(),
+               str(ws.cell(row=r, column=2).value or "").strip())
+        if key != cur_key:
+            if cur_key is not None:
+                groups.append((cur_key, first, r - 1))
+            cur_key, first = key, r
+    if cur_key is not None:
+        groups.append((cur_key, first, ws.max_row))
+
+    ws_chart = wb.create_sheet("结果图示")
+    # 隐藏辅助页：每张图占一列，行 2 起逐个放该图的信道文本，只有「要显示」
+    # 的那 13 行是频道号，其余填空格（空标签 Excel 就不画字）。用户看不到
+    # 这一页；删掉它图上的横轴标签会全部消失。
+    ws_lab = wb.create_sheet(CHART_LABEL_SHEET)
+    ws_lab.sheet_state = "hidden"
+    for key, first, last in groups:
+        if last < first:
+            continue
+        vals = []
+        for col, _name, _color in series_cols:
+            for r in range(first, last + 1):
+                v = ws.cell(row=r, column=col).value
+                if v is None or v == "":
+                    continue
+                try:
+                    vals.append(float(v))
+                except (TypeError, ValueError):
+                    pass
+        if not vals:
+            continue
+        # 横轴标签：只有选中的 13 个位置写频道号，其余填空格（Excel 遇到空格
+        # 就不画字）。每张图一列，列号 = 已加图表数 + 1，与图表锚点顺序一致。
+        _lab_col = len(ws_chart._charts) + 1
+        _n_ch = last - first + 1
+        _show = set(_chart_label_positions(_n_ch))
+        ws_lab.cell(row=1, column=_lab_col, value="%s %s" % key)
+        _maxlen = 0
+        for i in range(_n_ch):
+            _txt = ws.cell(row=first + i, column=ch_i).value
+            _txt = "" if _txt is None else str(_txt).strip()
+            _maxlen = max(_maxlen, len(_txt))
+            ws_lab.cell(row=2 + i, column=_lab_col,
+                        value=_txt if i in _show else " ")
+        ws_lab.column_dimensions[get_column_letter(_lab_col)].width = 14
+        # 上下各留至少 1 dB：limit 线贴着顶边会压住图表标题、曲线贴底边也不好看
+        pad = max(1.0, (max(vals) - min(vals)) * 0.10)
+        ymin = math.floor(min(vals) - pad)
+        ymax = math.ceil(max(vals) + pad)
+
+        chart = LineChart()
+        chart.title = "%s %s" % key          # 图表名字 = Band + 带宽
+        chart.style = 13
+        # 图例放底部；横轴标签用 nextTo（而不是 low），Excel 会先给标签留行，
+        # 图例再排在标签下方。overlay=False 显式要求 Excel 为图例预留空间，
+        # 否则图例会被画在横轴标签同一行里（截图里的重叠）。
+        chart.legend.position = "b"
+        chart.legend.overlay = False
+        chart.x_axis.title = None    # 标签本身就是 CH 编号，再加标题会挤成两行
+        chart.y_axis.title = None    # dBm 竖排标题总与刻度数字叠在一起，干脆去掉
+        chart.y_axis.scaling.min = ymin
+        chart.y_axis.scaling.max = ymax
+        chart.y_axis.majorUnit = 1 if (ymax - ymin) <= 12 else 2
+        # 高度 10cm：标题 + 绘图区 + 横轴标签 + 底部图例四层才排得开，
+        # 8cm 时 Excel 会把图例压到标签那一行（就是截图里的重叠）
+        chart.width, chart.height = 14, 10
+        # 只去掉网格线；坐标轴必须显式给实线 + tickLblPos，
+        # 否则 openpyxl 生成的 XML 里既无轴线也无刻度数字（只剩标题）。
+        # 横轴固定在底部（low=标签放最下方）、纵轴在左侧。
+        chart.x_axis.majorGridlines = None
+        chart.y_axis.majorGridlines = None
+        chart.x_axis.axPos = "b"
+        chart.y_axis.axPos = "l"
+        # 纵轴全是负值，autoZero 找不到 0 → Excel 把横轴画到图表顶部（那条黑条），
+        # 显式声明在纵轴最小值处交叉，横轴才会真正出现在底部。
+        chart.x_axis.crosses = "min"
+        chart.x_axis.delete = False
+        chart.y_axis.delete = False
+        # nextTo：Excel 会为标签预留空间；low 会把标签压到图例所在位置，导致重叠
+        chart.x_axis.tickLblPos = "nextTo"
+        chart.y_axis.tickLblPos = "nextTo"
+        chart.x_axis.majorTickMark = "out"
+        chart.y_axis.majorTickMark = "out"
+        # Excel 的固定步长抽稀（tickLblSkip）受 (n-1) 因数限制，做不到「首末
+        # 都有、中间不糊」；标签已由隐藏页精确排位 → 固定 1，让 Excel 逐个取，
+        # 取到空格的位置自然不画字。
+        chart.x_axis.tickLblSkip = 1
+        # 横纵刻度都用小号字，避免标签相互叠压
+        _small = CharacterProperties(sz=800)
+        chart.y_axis.txPr = RichText(
+            p=[Paragraph(pPr=ParagraphProperties(defRPr=_small),
+                         endParaRPr=_small)])
+        _tiny = CharacterProperties(sz=700)
+        # 标签横向排不下（13 个 × 频道号位数）时才斜 45°；短标签（CH25）保持水平
+        _rot = len(_show) * _maxlen > 55
+        _body = RichTextProperties(rot=-2700000) if _rot else None
+        chart.x_axis.txPr = RichText(
+            bodyPr=_body,
+            p=[Paragraph(pPr=ParagraphProperties(defRPr=_tiny),
+                         endParaRPr=_tiny)])
+        # 轴线用细灰线：黑色实线在 crosses=min 时会被 Excel 画成一条粗黑带
+        axis_line = GraphicalProperties(ln=LineProperties(solidFill="808080",
+                                                          w=6350))
+        chart.x_axis.spPr = axis_line
+        chart.y_axis.spPr = axis_line
+        chart.x_axis.majorTickMark = "none"   # 横轴刻度线也去掉，避免与标签挤在一起
+        for col, name, color in series_cols:
+            if all(ws.cell(row=r, column=col).value in (None, "")
+                   for r in range(first, last + 1)):
+                continue
+            s = Series(Reference(ws, min_col=col, min_row=first,
+                                 max_row=last), title=name)
+            s.marker.symbol = "none"
+            s.graphicalProperties.line.solidFill = color
+            s.graphicalProperties.line.width = 13000
+            s.smooth = False
+            chart.series.append(s)
+        # 类别引用指向隐藏辅助页的标签列。set_categories 只作用于已存在的
+        # series，必须在 append 之后调用，否则 XML 里没有 <cat>，横轴退化成 1/2/3。
+        chart.set_categories(Reference(ws_lab, min_col=_lab_col, min_row=2,
+                                       max_row=_n_ch + 1))
+        if not chart.series:
+            continue
+        # 必须用「已添加图表数」做全局序号：若按 (Band,BW) 各自计数，
+        # 每组第一张都是 0 → 12 张图全锚到 A1 重叠，Excel 只看到最后一张。
+        _n = len(ws_chart._charts)
+        # 一行 3 张图：14cm 宽约 8 列 + 1 列空白 → 间隔 9 列。
+        # 10cm 高 ≈ 19 个默认行，行间隔留 24 行，上下两行才不会叠。
+        anchor = "%s%d" % (get_column_letter(1 + (_n % 3) * 9),
+                           1 + (_n // 3) * 24)
+        ws_chart.add_chart(chart, anchor)
+
+
+def export_results(result, path_xlsx, path_txt, detail=True, charts=None):
     """把完整测量结果导出为 xlsx 与 txt。返回 (ok, err)。
 
     result = {"time", "cfg", "items":[{"combo","data","rows"}], "limits"}
     detail=False 时跳过「灵敏度探底明细」页与其文本段——测试过程中的同步快照
     用它：明细页行数 = 组合数 × 扫描点数（7096 组合可达 10 万行），每次全量
     重写要好几秒，不适合每隔几十秒落一次盘。
+    charts=None 时跟随 detail；过程中的 _partial 快照显式传 charts=True，
+    这样异常关闭时最后一份快照里已经有「结果图示」，不必等正式导出。
     """
     items = result.get("items") or []
     cfg = result.get("cfg") or {}
+    if charts is None:
+        charts = detail
     # 结果表按本次勾选的指标 + 灵敏度功率档动态生成列
     _metrics = cfg.get("metrics")
     _mode = cfg.get("sens_power_mode", "high")
@@ -5455,8 +6487,12 @@ def export_results(result, path_xlsx, path_txt, detail=True):
             c.font = Font(bold=True)
 
         # --- 高亮判定辅助 ---
-        _FAIL_FILL = PatternFill(start_color="FFFFC7CE", end_color="FFFFC7CE",
-                                 fill_type="solid")  # 浅红背景
+        _FAIL_FILL = PatternFill(start_color=XLSX_FAIL_COLOR,
+                                 end_color=XLSX_FAIL_COLOR,
+                                 fill_type="solid")   # 红：数值比 limit 差
+        _EMPTY_FILL = PatternFill(start_color=XLSX_EMPTY_COLOR,
+                                  end_color=XLSX_EMPTY_COLOR,
+                                  fill_type="solid")  # 橙：没有测到数据（空值）
         limits_dict = {}
         # 优先从 result["cfg"] 拿用户配置的 limit（evm_lim/aclr_lim/freq_lim/sens_lim）
         try:
@@ -5468,38 +6504,21 @@ def export_results(result, path_xlsx, path_txt, detail=True):
         _headers_expanded = exp_headers  # 与 active_columns() 对齐后的实际表头
 
         def _cell_fill(col_idx, header, val, combo_label):
-            """单元格（1-based）是否需要红色高亮。"""
-            try:
-                v = float(val)
-            except (TypeError, ValueError):
+            """单元格（1-based）是否需要彩色高亮：红=超限、橙=未测到数据。
+
+            判定口径统一在 xlsx_highlight_kind()（与旧报告增强共用）：红=数值
+            比 limit 差（EVM/频率误差超上限、E-UTRA ACLR 低于下限、灵敏度高于
+            该组合 3GPP REFSENS）；橙=该格没有测到数据。前 3 列是
+            Band/BW/Channel，恒定有值，不参与高亮。
+            """
+            if col_idx <= 3:
                 return None
-            # EVM / 频率误差：max（≤ limit）
-            if "EVM" in header or header.startswith("频率误差"):
-                lim = limits_dict.get("evm_lim") if "EVM" in header else limits_dict.get("freq_lim")
-                if lim:
-                    try:
-                        if abs(v) > float(lim):
-                            return _FAIL_FILL
-                    except ValueError:
-                        pass
-            # ACLR E-UTRA：min（≥ limit）
-            elif header.startswith("ACLR E-UTRA"):
-                lim = limits_dict.get("aclr_lim")
-                if lim:
-                    try:
-                        if v < float(lim):
-                            return _FAIL_FILL
-                    except ValueError:
-                        pass
-            # 灵敏度：max（≤ 3GPP refsens limit）
-            elif header.startswith("灵敏度FullBW") or header.startswith("大功率灵敏度") or header.startswith("小功率灵敏度"):
-                sens_lim_str = refsens_limit_from_combo(combo_label)
-                if sens_lim_str and sens_lim_str != "—":
-                    try:
-                        if v > float(sens_lim_str):
-                            return _FAIL_FILL
-                    except ValueError:
-                        pass
+            kind = xlsx_highlight_kind(header, val, limits_dict,
+                                       refsens_limit_from_combo(combo_label))
+            if kind == "fail":
+                return _FAIL_FILL
+            if kind == "empty":
+                return _EMPTY_FILL
             return None
 
         # 判定列已按要求去掉，结果表只写勾选指标的数值列
@@ -5567,7 +6586,10 @@ def export_results(result, path_xlsx, path_txt, detail=True):
         for k in ("cmw_ip", "cmw_port", "rf", "rx", "enp", "eatt", "rsrp",
                   "pmax", "freq", "psu_enable", "psu_channel",
                   "psu_voltage", "sens_start", "sens_stop", "sens_step",
-                  "sens_near", "sens_coarse", "sens_throughput", "stats"):
+                  "sens_near", "sens_coarse", "sens_throughput",
+                  # 判定限值必须进报告：否则事后（或旧报告增强）无法按 limit
+                  # 复核哪些点超限，同一份数据在不同机器上可能标出不同颜色
+                  "evm_lim", "aclr_lim", "freq_lim", "sens_lim"):
             # 配置值也走数值转换：'3.800' / '23' 这类以文本写进去同样会被
             # Excel 画上「文本型数字」绿三角，每个 sheet 都要干净
             _raw = cfg.get(k, "")
@@ -5582,9 +6604,18 @@ def export_results(result, path_xlsx, path_txt, detail=True):
             ws3.append(["band %s" % band_label(_b),
                         ",".join(bw_label(_w) for _w in (_bb.get(_b) or []))])
         ws3.append(["channel_source", channel_table_source()])
+        ws3.append(["cell_color_legend", XLSX_COLOR_LEGEND])
         # 配置页是「项目 / 值」两列：两列都靠左（center=False → 显式左对齐），
         # 只做列宽自适应。不显式设的话数字值会靠右，"3.800" 与文字混排很乱。
         xlsx_polish(ws3, center=False, max_width=72)
+        if charts:
+            # 图表页：正式导出与「带图的同步快照」都生成；纯 txt 快照不进来
+            try:
+                _add_sensitivity_charts(wb, ws, exp_headers)
+            except Exception:
+                # 图表是增值页，任何 openpyxl 图表 API 差异都不能让主结果丢掉
+                pass
+        _apply_sheet_order(wb)   # 固定页签：测试配置/灵敏度探底/测试结果/结果图示
         wb.save(path_xlsx)
     except ImportError:
         # 降级：用 CSV 内容写入 .csv（同名），并提示
@@ -5600,6 +6631,142 @@ def export_results(result, path_xlsx, path_txt, detail=True):
         return False, "XLSX 写入失败: %s" % exc
 
     return True, ""
+
+
+def enhance_existing_xlsx(path, out_path=None):
+    """给旧版导出的结果 xlsx 补上「空值标橙 + 超限标红 + 分频段灵敏度图表」。
+
+    不重新测量、不重建「灵敏度探底」明细：只改「测试结果」页的填充色，
+    在「测试配置」页补一条颜色图例，并追加两个图表页。默认另存为
+    ``*_enhanced.xlsx``，原报告保持不动。返回 (ok, message)。
+    """
+    import openpyxl
+    from openpyxl.styles import PatternFill
+    if not os.path.isfile(path):
+        return False, "文件不存在: %s" % path
+    if out_path is None:
+        root, ext = os.path.splitext(path)
+        out_path = root + "_enhanced" + (ext or ".xlsx")
+    try:
+        wb = openpyxl.load_workbook(path)
+        if "测试结果" not in wb.sheetnames:
+            return False, "缺少「测试结果」页: %s" % path
+        ws = wb["测试结果"]
+        headers = [c.value for c in ws[1]]
+        if not headers:
+            return False, "「测试结果」页没有表头: %s" % path
+
+        empty_fill = PatternFill(start_color=XLSX_EMPTY_COLOR,
+                                 end_color=XLSX_EMPTY_COLOR,
+                                 fill_type="solid")   # 橙：没有测到数据
+        fail_fill = PatternFill(start_color=XLSX_FAIL_COLOR,
+                                end_color=XLSX_FAIL_COLOR,
+                                fill_type="solid")    # 红：数值比 limit 差
+
+        def _plain(h):
+            return str(h or "").replace("\n", "").replace(" ", "")
+
+        limit_col = None
+        for i, h in enumerate(headers, 1):
+            if i > 3 and _plain(h).startswith("Senslimit"):
+                limit_col = i
+        # 旧报告里没有 cfg 快照：EVM/ACLR/频率三个限值从「测试配置」页回读
+        # （导出时 cfg 的 evm_lim/aclr_lim/freq_lim 就写在这页）
+        _limits = {}
+        if "测试配置" in wb.sheetnames:
+            for _r in wb["测试配置"].iter_rows(min_row=2):
+                _k = str(_r[0].value or "").strip()
+                if _k in ("evm_lim", "aclr_lim", "freq_lim") and len(_r) > 1:
+                    _limits[_k] = _r[1].value
+        # 旧版报告没把限值写进配置页：退回工具默认限值（与导出时用的是同一套
+        # 默认值），否则这些报告只能标出空值，永远标不出「超限」红
+        for _k in ("evm_lim", "aclr_lim", "freq_lim"):
+            if str(_limits.get(_k) or "").strip() in ("", "None"):
+                _limits[_k] = CONFIG_DEFAULTS.get(_k, "")
+
+        items = []
+        empty_n = fail_n = 0
+        for row in ws.iter_rows(min_row=2):
+            vals = [c.value for c in row]
+            items.append({"wide": vals, "combo": ""})
+            # 该行的灵敏度限值 = 「Sens limit」列（没有该列/为空则不判灵敏度）
+            lim = row[limit_col - 1].value if limit_col else None
+            for i, c in enumerate(row, 1):
+                if i <= 3:
+                    continue
+                kind = xlsx_highlight_kind(headers[i - 1], c.value, _limits, lim)
+                if kind == "fail":
+                    c.fill = fail_fill
+                    fail_n += 1
+                elif kind == "empty":
+                    c.fill = empty_fill
+                    empty_n += 1
+
+        # 图表页可能已存在（旧版增强文件再次增强）：先删旧的再重建
+        for name in ("结果图示", "灵敏度图表", "灵敏度图表数据"):
+            if name in wb.sheetnames:
+                del wb[name]
+        if "测试配置" in wb.sheetnames:
+            _cfg = wb["测试配置"]
+            # 图例可能来自旧版（浅红/深红口径）：有就改成当前口径，没有就追加
+            _lg = None
+            for r in _cfg.iter_rows(min_row=2):
+                if r and str(r[0].value or "").strip() == "cell_color_legend":
+                    _lg = r[0]
+                    break
+            if _lg is None:
+                _cfg.append(["cell_color_legend", XLSX_COLOR_LEGEND])
+            else:
+                _lg.offset(column=1).value = XLSX_COLOR_LEGEND
+
+        _add_sensitivity_charts(wb, ws, headers)
+        _apply_sheet_order(wb)   # 固定页签：测试配置/灵敏度探底/测试结果/结果图示
+        wb.save(out_path)
+        _charts = len(wb["结果图示"]._charts) if "结果图示" in wb.sheetnames else 0
+        return True, "%s：%d 个空值标橙、%d 个超限标红、%d 张图表" % (
+            out_path, empty_n, fail_n, _charts)
+    except Exception as exc:
+        return False, "增强失败 %s: %s" % (path, exc)
+
+
+def export_checkpoint_report(reason="异常退出恢复", log=None, out_dir=None):
+    """把未完成的断点重建成一份带图表的标准 xlsx（掉电/强杀后的兜底）。
+
+    断点本身是工具内部格式（meta + jsonl），人不方便直接看；这里用 meta 里的
+    cfg_slim 还原配置，配合已完成组合重新走一遍正式导出，产出
+    `result/LTE_<stamp>_recovered.xlsx`（含结果表、配置页、结果图示）。
+    没有断点、或旧版断点缺 cfg_slim 时返回 None（不影响续测）。
+    """
+    st = read_checkpoint()
+    if not st or not st.get("items"):
+        return None
+    cfg = st.get("cfg_slim")
+    if not isinstance(cfg, dict) or not cfg:
+        if log:
+            log("[恢复] 断点缺少配置快照（旧版本遗留），无法重建报告；续测不受影响")
+        return None
+    cfg = dict(cfg)
+    cfg["combos"] = [tuple(c) for c in (st.get("combos") or [])]
+    now = datetime.datetime.now()
+    stamp = st.get("stamp") or now.strftime("%Y%m%d_%H%M%S")
+    result = {
+        "time": now.isoformat(timespec="seconds"),
+        "start_time": st.get("created_at") or now.isoformat(timespec="seconds"),
+        "end_time": now.isoformat(timespec="seconds"),
+        "cfg": cfg, "items": list(st["items"]), "all_invalid": False,
+        "interrupted": True, "interrupt_reason": reason,
+        "progress": st.get("done"), "total": st.get("total"),
+    }
+    os.makedirs(out_dir or RESULT_DIR, exist_ok=True)
+    _out = out_dir or RESULT_DIR
+    xlsx = os.path.join(_out, "LTE_%s_recovered.xlsx" % stamp)
+    txt = os.path.join(_out, "LTE_%s_recovered.txt" % stamp)
+    ok, err = export_results(result, xlsx, txt)
+    if log:
+        log("[恢复] %s：断点中 %d/%d 个组合已重建为 %s%s"
+            % (reason, len(result["items"]), int(st.get("total") or 0),
+               os.path.basename(xlsx), "" if ok else "（失败：%s）" % err))
+    return xlsx if ok else None
 
 
 # ----------------------------------------------------------------------------
@@ -6142,6 +7309,13 @@ def run_selftest():
     assert w.index("SOUR:LTE:SIGN:CELL:STAT OFF") < \
         w.index("CONF:LTE:SIGN:DMODe TDD") < \
         w.index("CONF:LTE:SIGN:BAND OB38"), w[:12]
+    # 重建小区必须复位 STYP=RMC（上一组灵敏度可能遗留 UDCH/User Def，
+    # 否则随后写的 RMC:DL/UL 不生效，界面 Sched 停在 User def、RB 残留）
+    assert w.index("CONF:LTE:SIGN:CONN:STYP RMC") > \
+        w.index("SOUR:LTE:SIGN:CELL:STAT OFF"), "STYP RMC 必须在小区关断后"
+    assert w.index("CONF:LTE:SIGN:CONN:STYP RMC") < \
+        w.index("CONF:LTE:SIGN:CONN:RMC:UL N50,QPSK,KEEP"), \
+        "STYP RMC 必须先于 RMC:UL 下发，否则 RB 配置不生效"
     # 授权探测：mock -220 → 判不支持；无错误 → 支持且恢复 FDD
     class _CapScpi:
         def __init__(self, err, cell="OFF"):
@@ -6188,15 +7362,29 @@ def run_selftest():
     mp = build_force_maxpower_cmd(dict(cfg, tpc_settle="2.5"))
     assert mp["set_max"] == "CONF:LTE:SIGN:UL:TPC:SET MAXPower", mp["set_max"]
     assert mp["settle"] == 2.5, mp["settle"]
-    # 默认稳定时间 4s（缓解 Rel=3 Overdriven），配置缺失时也回退 4s
+    # 稳定时间默认 2.5s（真机实测 2.5s 已稳定，比 4s 每组合省 3s）；配置缺失时
+    # 同样回退 2.5s，保持与 CONFIG_DEFAULTS 一致，避免两处口径不同
     assert CONFIG_DEFAULTS["tpc_settle"] == "2.5"
-    assert build_force_maxpower_cmd({})["settle"] == 4.0
-    assert CONFIG_DEFAULTS["sens_min_total"] == "50"
-    # 功率档独立 Total 门限 + 切带宽后上行稳定等待
-    assert CONFIG_DEFAULTS["sens_min_total_low"] == "20"
-    assert sens_min_total_for({}) == 50.0
-    assert sens_min_total_for({}, "low") == 20.0
-    assert sens_min_total_for({"sens_min_total_low": "35"}, "low") == 35.0
+    assert build_force_maxpower_cmd({})["settle"] == 2.5
+    # 已删除的死配置：按 TotalBlocks 百分比判统计是否足够的旧门限
+    assert "sens_min_total" not in CONFIG_DEFAULTS
+    assert "sens_min_total_low" not in CONFIG_DEFAULTS
+    # instrument 是可扩展仪表型号下拉（后续支持其他仪器），必须保留；
+    # 非法型号回落默认，已删的 sens_min_total 仍不复活
+    assert CONFIG_DEFAULTS["instrument"] == "CMW500"
+    assert list(INSTRUMENT_MODELS) == ["CMW500"]
+    assert link_modes_for("cmw", "CMW500") == ("LAN", "GPIB")
+    assert link_modes_for("cmw", "未知型号") == ("LAN", "GPIB")  # 未知保守回落
+    _nc = normalize_cfg({"instrument": "CMW500", "sens_min_total": "50",
+                         "sens_min_total_low": "20"})
+    assert _nc["instrument"] == "CMW500", _nc.keys()
+    assert normalize_cfg({"instrument": "乱填"})["instrument"] == "CMW500"
+    assert "sens_min_total" not in _nc, _nc.keys()
+    # 快照 txt 限频 + 消息队列批量上限（2026-12-01）
+    assert CONFIG_DEFAULTS["partial_txt_every"] == "5"
+    assert CONFIG_DEFAULTS["partial_txt_interval"] == "120"
+    assert 50 <= POLL_BATCH_MAX <= 1000, POLL_BATCH_MAX
+    assert "auto_resume_delay" not in CONFIG_DEFAULTS
     assert CONFIG_DEFAULTS["attach_settle"] == "2"
     # 方案 A：掉线特征门限 + 重附着快速升级窗口
     assert CONFIG_DEFAULTS["sens_drop_total"] == "10"
@@ -6207,6 +7395,8 @@ def run_selftest():
     assert CONFIG_DEFAULTS["tdd_detect"] == "0"
     assert CONFIG_DEFAULTS["fast_retune_busy_wait"] == "25"     # 首窗口未确认的忙期宽限确认
     assert CONFIG_DEFAULTS["init_popup_ms"] == "3000"
+    # 初始化不再要求 UE 已注册：注册只在开测前等（ue_reg_wait 秒）
+    assert CONFIG_DEFAULTS["ue_reg_wait"] == "180"
     assert CONFIG_DEFAULTS["at_port"] == ""   # AT 口默认空，下拉手动选择
     assert CONFIG_DEFAULTS["at_cmd"] == ""    # AT 指令输入框默认空，关闭/发送时持久化
     assert CONFIG_DEFAULTS["at_auto_recover"] == "1"   # 掉线 AT CFUN 自动恢复默认启用
@@ -6217,12 +7407,223 @@ def run_selftest():
     assert _at_recovery_port({"at_port": "auto"}) is None
     assert _at_recovery_port({"at_port": "COM4", "at_auto_recover": "0"}) is None
     assert _at_recovery_port({}) is None
+    # 切 TDD 前的模组 AT 序列：默认 AT*BAND=5（LTE 模式），可多命令/留空关闭
+    assert CONFIG_DEFAULTS["at_tdd_cmds"] == "AT*BAND=5"
+    assert _split_at_cmds("AT*BAND=5") == ["AT*BAND=5"]
+    assert _split_at_cmds("AT*BAND=5; AT+CFUN=1；AT+CEREG?") == \
+        ["AT*BAND=5", "AT+CFUN=1", "AT+CEREG?"]
+    assert _split_at_cmds("  ") == [] and _split_at_cmds(None) == []
+    # 无 AT 口时只记日志、返回 False，绝不抛异常打断重建
+    _tdd_logs = []
+    assert at_tdd_prep({"at_port": ""}, _tdd_logs.append) is False
+    assert _tdd_logs and "未配置/未探测到 AT 口" in _tdd_logs[-1], _tdd_logs
+    assert at_tdd_prep({"at_port": "", "at_tdd_cmds": ""}, None) is False
+    # _at_port_for 不受 at_auto_recover 开关影响（TDD 前置序列独立于自动恢复）
+    assert _at_port_for({"at_port": "COM6", "at_auto_recover": "0"}) == "COM6"
+    # --- AT 口熔断（2026-11-30 真机 18:46 那轮 AT 口配成 COM1：8 条指令全部
+    #     零回显，6 次 AT 恢复各硬等 20s，合计 123s 纯浪费）---
+    # 连续 2 次「整次会话零回显」即熔断 → 之后所有 AT 立即失败、不再等待；
+    # 有回显 / 重新检测 AT 口 / 新一轮测量都会清零。
+    at_breaker_reset()
+    assert not at_breaker_open()
+    _at_note_result("COM_TEST", False)          # 第 1 次零回显：先不熔断
+    assert not at_breaker_open(), "第 1 次零回显不应熔断"
+    _at_note_result("COM_TEST", False)          # 第 2 次：熔断
+    assert at_breaker_open(), "连续 2 次零回显应熔断"
+    assert AT_BREAKER_MISSES == 2
+    # 熔断期间 AT 尝试必须秒返回（不再白等 8~10s）
+    _t_br = time.time()
+    assert at_send_sequence("COM_TEST", ["AT"], wait_one=0.1) is False
+    assert at_recover_ue(None, {"at_port": "COM_TEST"}, None) is None
+    assert time.time() - _t_br < 1.0, "熔断后 AT 仍在等待"
+    at_breaker_reset()
+    assert not at_breaker_open(), "重置后应恢复尝试"
+    # 换了口之后计数独立；有回显则清零
+    _at_note_result("COM_A", False)
+    _at_note_result("COM_B", False)
+    assert not at_breaker_open(), "不同口的零回显不应累计"
+    _at_note_result("COM_B", True)
+    _at_note_result("COM_B", False)
+    assert not at_breaker_open(), "有回显应把计数清零"
+    at_breaker_reset()
+    # --- AT 口「打不开」只计一次 miss ---------------------------------------
+    # 旧实现：except 分支里记一次 + finally 再记一次 → 一次「串口被别的程序
+    # 占用」就凑满 2 次阈值、整轮 AT 恢复被误熔断（18:46 那类问题的变种）。
+    # 现在只由 finally 记一次：打不开 1 次不熔断，连续 2 次才熔断。
+    if serial is not None:
+        _orig_ser_cls = getattr(serial, "Serial", None)
+
+        class _BoomSerial(object):
+            def __init__(self, *a, **kw):
+                raise IOError("模拟串口被其它程序占用")
+
+        try:
+            serial.Serial = _BoomSerial
+            at_breaker_reset()
+            assert at_send_sequence("COM_TEST", ["AT"]) is False
+            assert not at_breaker_open(), \
+                "打不开 1 次不得直接熔断（旧实现双计会把可用口误判成不可用）"
+            assert at_send_sequence("COM_TEST", ["AT"]) is False
+            assert at_breaker_open(), "打不开 2 次才应熔断（AT_BREAKER_MISSES=2）"
+        finally:
+            if _orig_ser_cls is not None:
+                serial.Serial = _orig_ser_cls
+            at_breaker_reset()
     # 默认 AT 口：modem device 优先，排除 modem device2 等次级口
     assert pick_at_port([("COM9", "ASR Modem Device2"), ("COM5", "ASR Modem Device")]) == "COM5"
     assert pick_at_port([("COM3", "ASR Modem Device 2"), ("COM7", "ASR Modem Device")]) == "COM7"
     assert pick_at_port([("COM4", "USB Serial Port"), ("COM2", "ASR Modem Device2")]) == "COM2"
     assert pick_at_port([("COM2", "ASR Modem Device2")]) == "COM2"   # 仅次级口时仍可用
     assert pick_at_port([]) == ""
+    # --- wait_for 轮询日志降噪（2026-12-01：35 万行日志里 14.5 万行是重复的
+    #     `EBLer:STAT? -> RUN`，22MB 里约 9MB 纯噪音）---
+    class _PollScpi(object):
+        def __init__(self, seq):
+            self.seq = list(seq)
+            self.n = 0
+
+        def query(self, cmd, timeout=None, expect=None):
+            v = self.seq[min(self.n, len(self.seq) - 1)]
+            self.n += 1
+            return v
+
+    _pl1 = []
+    _okp, _lp = wait_for(_PollScpi(["RUN"] * 5 + ["RDY"]), "Q",
+                         lambda s: s == "RDY", timeout=5, interval=0.01,
+                         log=_pl1.append)
+    assert _okp and _lp == "RDY"
+    assert len(_pl1) <= 3, _pl1                       # 5 次 RUN 压成 1 行汇总
+    assert any("连续 5 次相同" in x for x in _pl1), _pl1
+    # log_repeat=True 时保持逐次记录（排查状态跳变用）
+    _pl2 = []
+    wait_for(_PollScpi(["RUN"] * 5 + ["RDY"]), "Q", lambda s: s == "RDY",
+             timeout=5, interval=0.01, log=_pl2.append, log_repeat=True)
+    assert len(_pl2) == 6, _pl2
+    # 链路真断（对端关闭 socket）：wait_for 必须立刻上抛，不能把 180s 窗口耗满
+    class _DeadScpi(object):
+        def query(self, cmd, timeout=None, expect=None):
+            raise ScpiDisconnected("模拟对端关闭")
+
+    _pg = []
+    _tg0 = time.time()
+    _raised = False
+    try:
+        wait_for(_DeadScpi(), "Q", lambda s: False, timeout=5, interval=0.01,
+                 log=_pg.append)
+    except ScpiDisconnected:
+        _raised = True
+    assert _raised, "wait_for 遇到 ScpiDisconnected 必须立刻上抛（不能当普通超时空转）"
+    assert time.time() - _tg0 < 1.0, "断线后必须立刻返回，不能耗满 5s 窗口"
+    assert any("连接已断开" in x for x in _pg), _pg
+    # --- 单点查询容错（query_soft）：单次失败降级为"该点无效"，连续失败才判通信中断 ---
+    class _FlakyScpi(object):
+        """前 fail_n 次查询抛超时，之后正常返回（模拟仪表瞬时拥塞）。"""
+
+        def __init__(self, fail_n=1):
+            self.fail_n = fail_n
+            self.calls = 0
+
+        def query(self, cmd, timeout=None, expect=None):
+            self.calls += 1
+            if self.calls <= self.fail_n:
+                raise socket.timeout("模拟超时")
+            return "OK"
+
+    scpi_soft_reset()
+    _fl = []
+    _fs1 = _FlakyScpi(1)
+    assert query_soft(_fs1, "Q1", log=_fl.append) == "", "单次失败必须返回空串而不是抛异常"
+    assert scpi_soft_fails() == 1
+    assert query_soft(_fs1, "Q2", log=_fl.append) == "OK"
+    assert scpi_soft_fails() == 0, "成功一次后连续失败计数必须清零"
+    assert any("通信容错" in x for x in _fl), _fl
+    assert any("该点按无效处理" in x for x in _fl), _fl
+    # 连续 SCPI_SOFT_FAIL_LIMIT 次失败 → 抛 ScpiDisconnected（判链路真断，终止本轮）
+    # 用子类而不是裸 ScpiError：调用方要能区分「单点没测到」和「链路断了」，
+    # 否则恢复分支会把断线当普通失败吞掉、把半套数据记成"已完成"。
+    _fdead = _FlakyScpi(99)
+    _hit = _n_ok = 0
+    for _i in range(SCPI_SOFT_FAIL_LIMIT):
+        try:
+            query_soft(_fdead, "Q", log=_fl.append)
+            _n_ok += 1
+        except ScpiDisconnected:
+            _hit = 1
+    assert _hit == 1, "连续 %d 次查询失败必须抛 ScpiDisconnected" % SCPI_SOFT_FAIL_LIMIT
+    assert issubclass(ScpiDisconnected, ScpiError), "断线异常必须是 ScpiError 子类（旧捕获点不破）"
+    assert _n_ok == SCPI_SOFT_FAIL_LIMIT - 1, "阈值之前必须继续（只降级不中断）"
+    assert scpi_soft_fails() == 0, "抛错后计数必须复位"
+    # 对端关闭（仪表掉电/网线拔掉）：_readline 必须抛错，不能静默返回空串
+    # ——旧行为会让上层把"连接已断"当成"查询返回空"，一路判无效点空跑到底
+    class _DeadSock(object):
+        def recv(self, n):
+            return b""
+
+        def settimeout(self, t):
+            pass
+
+        def setblocking(self, flag):
+            pass
+
+    _tr_dead = ScpiTransport("127.0.0.1")
+    _tr_dead.sock = _DeadSock()
+    _dead_hit = False
+    try:
+        _tr_dead._readline()
+    except ScpiDisconnected:
+        _dead_hit = True
+    assert _dead_hit, "对端关闭 socket 时 _readline 必须抛 ScpiDisconnected"
+    _tr_dead.sock = None
+    # ensure_connected：CONN(ecting)/SIGN(aling) 是「正在建连接」的过渡态，
+    # 必须等 CEST；旧实现把 CONN 当成已连接直接返回，调用方再判 CEST 为假，
+    # 就把整档灵敏度误判成"未进入连接态"（本可再等 1~2s 拿到数据）。
+    class _ConnScpi(object):
+        def __init__(self, seq):
+            self.seq = list(seq)
+            self.n = 0
+            self.writes = []
+
+        def query(self, cmd, timeout=None, expect=None):
+            v = self.seq[min(self.n, len(self.seq) - 1)]
+            self.n += 1
+            return v
+
+        def write(self, cmd):
+            self.writes.append(cmd)
+
+    _cs = _ConnScpi(["CONN", "CONN", "CEST"])
+    _cl = []
+    assert ensure_connected(_cs, log=_cl.append, timeout=2) == "CEST", "过渡态必须等到 CEST"
+    assert not any("ACT CONN" in w for w in _cs.writes), \
+        "已在建连接（CONN）时不该再补发 ACT CONN"
+    _cs2 = _ConnScpi(["CEST"])
+    assert ensure_connected(_cs2, log=_cl.append, timeout=1) == "CEST"
+    assert _cs2.writes == [], "已是 CEST 时不得下发任何命令（零开销）"
+    # ATT：补发 ACT CONN 并等到 CEST
+    _cs3 = _ConnScpi(["ATT", "ATT", "CEST"])
+    _cl3 = []
+    assert ensure_connected(_cs3, log=_cl3.append, timeout=2) == "CEST"
+    assert any("CALL:LTE:SIGN:PSW:ACT CONN" in w for w in _cs3.writes), _cs3.writes
+    # 未注册（ON）：直接返回原状态，不写任何命令（由调用方走 AT/重建兜底）
+    _cs4 = _ConnScpi(["ON"])
+    _cl4 = []
+    assert ensure_connected(_cs4, log=_cl4.append, timeout=1) == "ON"
+    assert _cs4.writes == [], _cs4.writes
+    # --- 暂停/停止探针：模块级长等待（AT 恢复 CFUN、切 TDD 前 AT 序列）靠它中断 ---
+    set_run_stop_probe(None)
+    assert run_stop_mode_now() == ""
+    _raise_if_stopped()          # 无请求时不得抛
+    set_run_stop_probe(lambda: "pause")
+    assert run_stop_mode_now() == "pause"
+    _rs_hit = ""
+    try:
+        _raise_if_stopped()
+    except RunStopped as _rse:
+        _rs_hit = _rse.mode
+    assert _rs_hit == "pause", "探针返回 pause 时必须抛 RunStopped(mode=pause)"
+    set_run_stop_probe(lambda: 1 / 0)      # 探针自身异常不能影响测量
+    assert run_stop_mode_now() == ""
+    set_run_stop_probe(None)
     # 盲扫命令
     b = build_bler_commands(cfg, -80.0)
     assert b["set_level"] == "CONF:LTE:SIGN:DL:RSEPre:LEVel -80.0"  # set_level 是扫描时动态传入的
@@ -6286,6 +7687,11 @@ def run_selftest():
     # 灵敏度判定：Throughput >= 95%，判定量 FETC:EBLer:REL? 第5值(idx 4)
     assert CONFIG_DEFAULTS["sens_throughput"] == "95"
     assert "sens_bler" not in CONFIG_DEFAULTS
+    # 废弃键 stats（2026-12-01 删除）：源码里从未参与任何 SCPI 命令，
+    # 默认配置不再有它；旧 config.json 里残留的键在 normalize_cfg 中被丢弃，
+    # 保证保存与报告「测试配置」页都不再出现这个不起作用的参数
+    assert "stats" not in CONFIG_DEFAULTS
+    assert "stats" not in normalize_cfg({"stats": "20"})
     # 热点窗口收窄（A+B 加速）：margin/span 默认 6/4 -> 3/3
     assert CONFIG_DEFAULTS["sens_hotspot_margin"] == "3"
     assert CONFIG_DEFAULTS["sens_hotspot_span"] == "3"
@@ -6432,7 +7838,8 @@ def run_selftest():
         None = 永远有统计。flaky_q：第 N 次 REL? 查询返回无统计块（重测恢复场景）。
         """
         def __init__(self, knee, tp_pass=100.0, tp_fail=0.0, invalid_below=None,
-                     psw_on_at=None, flaky_q=None):
+                     psw_on_at=None, flaky_q=None, inv_rels=None,
+                     allow_act_conn=False):
             self.knee = knee
             self.levels = []
             self.inits = 0
@@ -6440,22 +7847,35 @@ def run_selftest():
             self.tp_fail = tp_fail
             self.invalid_below = invalid_below
             self.flaky_q = flaky_q
+            # 第 N 次 REL? 返回 "19,INV,..."（真机首点无统计块的原始响应，
+            # idx1 非数值 → tput=None，走不到 PSW 检查，专测首点兜底分支）
+            self.inv_rels = tuple(inv_rels or ())
             # 第 N 次 PSW:STAT? 查询返回 ON（模拟扫描中掉线）；None=始终 ATT。
             # 初始 recheck 和末尾恢复都返回 ATT，避免误触发重附着流程。
             self.psw_on_at = psw_on_at
             self.psw_q = 0
             self._rel_q = 0
+            # allow_act_conn：只有显式打开「连接态升级」的用例才让 ACT CONN 把
+            # ATT 抬到 CEST（默认关，其余用例的 PSW 序列保持原样，行为零变化）
+            self.allow_act_conn = allow_act_conn
+            self.act_conn_cmds = 0
+            self.act_conn = False
         def write(self, cmd):
             if "RSEPre:LEVel" in cmd:
                 self.levels.append(float(cmd.rsplit(" ", 1)[1]))
             if "INIT:LTE:SIGN:EBLer" in cmd:
                 self.inits += 1
+            if self.allow_act_conn and "PSW:ACT CONN" in cmd:
+                self.act_conn = True
+                self.act_conn_cmds += 1
         def query(self, cmd, timeout=None, expect=None):
             if "EBLer:STAT?" in cmd:
                 return "RDY"
             if "EBLer:REL?" in cmd:
                 self._rel_q += 1
                 cur = self.levels[-1] if self.levels else -85.0
+                if self._rel_q in self.inv_rels:
+                    return "19,INV,INV,INV,INV,INV"
                 if self.flaky_q is not None and self._rel_q == self.flaky_q:
                     return "0,0,,,,"   # 无统计块（BLER 缺失 → TPut 不可信）
                 if self.invalid_below is not None and cur < self.invalid_below:
@@ -6467,7 +7887,11 @@ def run_selftest():
                     "%E" % tput, "%E" % ber)
             if "PSW:STAT?" in cmd:
                 self.psw_q += 1
-                return "ON" if self.psw_q == self.psw_on_at else "ATT"
+                if self.psw_on_at and self.psw_q == self.psw_on_at:
+                    return "ON"
+                if self.allow_act_conn and self.act_conn:
+                    return "CEST"      # ACT CONN 后进入连接态
+                return "ATT"
             if "SYST:ERR?" in cmd:
                 return '0,"No error"'
             return ""
@@ -6517,6 +7941,36 @@ def run_selftest():
         _rl["table"][0]
     assert _low.inits > len(_rl["table"]), (_low.inits, len(_rl["table"]))
     assert _rl["table"][0].get("dropped") is True, _rl["table"][0]
+    # 首点整窗无有效块（真机原始响应 "19,INV,INV,..." → idx1 非数值、tput=None，
+    # 走不到 TPut<门限 的 PSW 检查）+ UE 真脱网：真机 173610.log 组合
+    # 384/1792/3540… 共 10 例（175534.log 8 例）全部因此整档丢空。
+    # 新逻辑：先查 PSW，确认脱网就拉回强信号重注册，然后重测同一电平。
+    _iv_logs = []
+    _iv = _SensScpi(knee=-124.0, inv_rels=(2, 3), psw_on_at=2)
+    _ri = measure_sensitivity(_iv, dict(cfg, bler_timeout="3"), {"sensitivity"},
+                              band="OB1", bw="B100", theory_seed=seed12,
+                              log=_iv_logs.append)
+    assert _ri["result_epre"] is not None, ("首点兜底失效，该档仍为空",
+                                            _ri["result_epre"])
+    assert abs(_ri["result_epre"] + 124.0) <= 0.11, _ri["result_epre"]
+    assert any("无统计块且 UE 已脱网" in x and "不丢整档" in x for x in _iv_logs), \
+        _iv_logs[-8:]
+    # 恢复后必须从强信号重新接入再重测，不能在失步电平上硬测
+    _lv_after = [lv for lv in _iv.levels]
+    assert -85.0 in _lv_after[2:6], _lv_after[:8]
+    # 【在网但未连接】首点 INV 且 PSW=ATT（EPS 已附着、RRC 未连接）：真机
+    # 2026-11-30 18:46 那轮 B38/B39/B40/B41 共 6 档属此类（同一信道切 Pmin、
+    # 重设 TPC 后立刻正常）。旧逻辑只处理「脱网」，ATT 直接 break → 整档永久
+    # 空值；新逻辑补发 CALL:PSW:ACT CONN 升 CEST，然后原电平重测该点。
+    _att_logs = []
+    _att = _SensScpi(knee=-124.0, inv_rels=(2, 3), allow_act_conn=True)
+    _ratt = measure_sensitivity(_att, dict(cfg, bler_timeout="3"), {"sensitivity"},
+                                band="OB1", bw="B100", theory_seed=seed12,
+                                log=_att_logs.append)
+    assert _att.act_conn_cmds >= 1, ("ATT 未升级连接态", _att_logs[-6:])
+    assert any("仅在网未连接" in x and "升连接态" in x for x in _att_logs), _att_logs[-6:]
+    assert _ratt["result_epre"] is not None and \
+        abs(_ratt["result_epre"] + 124.0) <= 0.11, _ratt["result_epre"]
     # 1dB 退回重降（2026-11-25 真机 085027.log 组合1 早停 2.7dB 根因修复）：
     # coarse 5dB 首个 FAIL 点无统计（UE 被大步跳进失步区）→ 退回上一有效 PASS
     # 改 1dB 步进重降 → UE 始终保持有效统计 → 在 knee 处有效 FAIL 后二分，
@@ -6661,8 +8115,14 @@ def run_selftest():
     pv31n = build_psu_voltage_commands(
         dict(cfg, psu_model="E3631A", psu_enable=True, psu_voltage="12", psu_channel="N25V"))
     assert pv31n == ["APPL N25V,-12.0000,MAX", "OUTP ON"], pv31n
-    assert psu_volt_range("E3631A", "P6V")[1] == 6.0
+    # 电压上限按手册「编程范围」（额定 +3% 余量），两代口径一致
+    assert psu_volt_range("E3631A", "P6V")[1] == 6.18
+    assert psu_volt_range("E3631A", "P25V")[1] == 25.75
+    assert psu_volt_range("E3631A", "N25V")[1] == 25.75
     assert psu_volt_range("E36312A", "P6V")[1] == 6.18
+    assert psu_volt_range("E36312A", "N25V")[1] == 25.75
+    assert psu_volt_range("66300系列", "OUT1")[1] == 15.0
+    assert psu_volt_range("66300系列", "OUT2")[1] == 12.0
     assert psu_volt_range("未知型号", "P6V")[1] == 6.18, "未知型号回落 E36312A"
     # 66300 系列：VOLT/CURR/OUTP，辅助输出加 2 后缀；读回 MEAS:CURR?(2) 无通道名
     pv66 = build_psu_voltage_commands(
@@ -6957,6 +8417,129 @@ def run_selftest():
         for _c in _ws[1]:
             _w = _ws.column_dimensions[_c.column_letter].width
             assert _w and _w >= 6, "列 %s 宽度未自适应" % _c.column_letter
+        # 分频段图表页：每个 Band+带宽一张图，含 limit 参考线；页签顺序固定
+        assert "结果图示" in _wb.sheetnames
+        assert "灵敏度图表" not in _wb.sheetnames, "图表页应改名为「结果图示」"
+        assert "灵敏度图表数据" not in _wb.sheetnames, "不应再生成辅助数据页"
+        assert list(_wb.sheetnames) == ["测试配置", "灵敏度探底", "测试结果",
+                                        "结果图示", "图示标签"], _wb.sheetnames
+        # 隐藏辅助页：只存横轴标签，不能是可见页
+        assert _wb["图示标签"].sheet_state == "hidden", "标签辅助页必须隐藏"
+        # 打开文件默认停在「测试结果」页
+        assert _wb.active.title == "测试结果", "默认页应为测试结果，实际 %r" % _wb.active.title
+        _charts = _wb["结果图示"]._charts
+        assert len(_charts) == 1, len(_charts)
+        _chart_title = "".join((_r.t or "")
+                               for _p in _charts[0].title.tx.rich.p
+                               for _r in (_p.r or []))
+        assert "B1" in _chart_title and "10MHz" in _chart_title, _chart_title
+        assert len(_charts[0].series) >= 2  # limit + 至少一条灵敏度曲线
+        assert _charts[0].x_axis.majorGridlines is None
+        assert _charts[0].y_axis.majorGridlines is None
+        assert _charts[0].y_axis.majorUnit in (1, 2)
+        assert _charts[0].y_axis.scaling.min is not None
+        assert _charts[0].series[0].cat is not None, "横轴缺少信道类别引用"
+        assert _charts[0].x_axis.axPos == "b" and _charts[0].y_axis.axPos == "l"
+        assert _charts[0].x_axis.crosses == "min", "横轴没钉在底部"
+        assert _charts[0].y_axis.title is None
+        assert _charts[0].x_axis.tickLblPos == "nextTo"
+        assert _charts[0].y_axis.tickLblPos == "nextTo"
+        assert _charts[0].x_axis.tickLblSkip == 1, "标签由辅助页排位，不再靠步长抽稀"
+        # 横轴类别引用指向隐藏页「图示标签」：每张图一列，只有选中的位置是频道号
+        _cat = _charts[0].series[0].cat
+        _cat_ref = ""
+        if _cat is not None:
+            if getattr(_cat, "numRef", None) is not None:
+                _cat_ref = _cat.numRef.f or ""
+            elif getattr(_cat, "strRef", None) is not None:
+                _cat_ref = _cat.strRef.f or ""
+        assert "图示标签" in _cat_ref, "横轴类别应引用隐藏标签页，实际 %r" % _cat_ref
+        _m = re.search(r"\$([A-Z]+)\$(\d+)(?::\$[A-Z]+\$(\d+))?$", _cat_ref)
+        assert _m, "横轴类别引用异常: %r" % _cat_ref
+        _lab_ws = _wb["图示标签"]
+        _col_lab = _m.group(1)
+        _r1 = int(_m.group(2))
+        _r2 = int(_m.group(3)) if _m.group(3) else _r1
+        _rows = list(range(_r1, _r2 + 1))
+        _txts = [str(_lab_ws["%s%d" % (_col_lab, _r)].value or "").strip()
+                 for _r in _rows]
+        assert _txts[0] and _txts[-1], "首/末信道标签丢失: %r" % (_txts[:2] + _txts[-2:])
+        _shown = sum(1 for _t in _txts if _t)
+        assert _shown == len(_chart_label_positions(len(_rows))), \
+            "标签个数与排位算法不一致：%d vs %d" % (
+                _shown, len(_chart_label_positions(len(_rows))))
+        assert 1 <= _shown <= 15, "横轴标签数量应约 13 个，实际 %d" % _shown
+        # 位置算法：首尾必含、不重复、数量固定
+        for _c in (2, 7, 24, 100, 237, 551, 587, 1891):
+            _pos = _chart_label_positions(_c)
+            assert _pos[0] == 0 and _pos[-1] == _c - 1, ("首末标签缺失", _c, _pos[:3])
+            assert _pos == sorted(set(_pos)) and len(_pos) <= 13, (_c, len(_pos))
+        assert len(_chart_label_positions(587)) == 13
+        assert len(_chart_label_positions(2)) == 2
+        # 信道少的图不许出现「相邻标签」（CH37CH38 会粘在一起）
+        _p24 = _chart_label_positions(24)
+        assert all(_b - _a >= 2 for _a, _b in zip(_p24, _p24[1:])), _p24
+        assert _charts[0].legend.position == "b", "图例应在底部"
+        assert _charts[0].legend.overlay is False, "图例必须预留空间，否则压住横轴标签"
+        assert _charts[0].x_axis.spPr is not None and _charts[0].y_axis.spPr is not None
+        # 旧报告增强入口：空值标橙 + 超限标红 + 图表页重建（不覆盖原文件）
+        _src_e = os.path.join(td, "r_for_enhance.xlsx")
+        _wb2 = load_workbook(os.path.join(td, "r.xlsx"))
+        _wb2["测试结果"].cell(row=2, column=8).value = None
+        _wb2.save(_src_e)
+        _wb2.close()
+        _ok_e, _err_e = enhance_existing_xlsx(_src_e)
+        assert _ok_e, _err_e
+        _dst_e = os.path.join(td, "r_for_enhance_enhanced.xlsx")
+        assert os.path.isfile(_dst_e), _dst_e
+        _wb_e = load_workbook(_dst_e)
+        assert len(_wb_e["结果图示"]._charts) == 1
+        assert list(_wb_e.sheetnames) == ["测试配置", "灵敏度探底", "测试结果",
+                                          "结果图示", "图示标签"], _wb_e.sheetnames
+        # 空值单元格必须是「橙色」（XLSX_EMPTY_COLOR），超限才是红色
+        assert XLSX_EMPTY_COLOR[-6:] in str(
+            _wb_e["测试结果"].cell(row=2, column=8).fill.start_color.rgb), \
+            _wb_e["测试结果"].cell(row=2, column=8).fill.start_color.rgb
+        # 高亮口径（主导出与旧报告增强共用同一函数）：
+        #   红 = 比 limit 差；橙 = 没测到数据；无 limit 的列只判空值
+        assert XLSX_FAIL_COLOR != XLSX_EMPTY_COLOR
+        assert xlsx_highlight_kind("EVM RMS@Pmax\n(%)", "20.4",
+                                   {"evm_lim": "17.5"}) == "fail"
+        assert xlsx_highlight_kind("EVM RMS@Pmax\n(%)", "3.8",
+                                   {"evm_lim": "17.5"}) is None
+        assert xlsx_highlight_kind("Freq Error@Pmax\n(Hz)", "130",
+                                   {"freq_lim": "100"}) == "fail"
+        assert xlsx_highlight_kind("E-UTRA1-L@Pmax\n(dB)", "26",
+                                   {"aclr_lim": "30"}) == "fail"
+        assert xlsx_highlight_kind("E-UTRA1-R@Pmin\n(dB)", "40",
+                                   {"aclr_lim": "30"}) is None
+        # 灵敏度：高于该组合 3GPP REFSENS 才算差；Sens limit 列本身不判
+        assert xlsx_highlight_kind("Sens@Pmax\n(dBm)", "-95.5", None, "-96.3") == "fail"
+        assert xlsx_highlight_kind("Sens@Pmin\n(dBm)", "-97.0", None, "-96.3") is None
+        assert xlsx_highlight_kind("Sens limit\n(dBm)", "-96.3", None, "-96.3") is None
+        # 空值（None / 空串）→ 橙；有值但无 limit 的列（功率/电压/电流）不着色
+        assert xlsx_highlight_kind("Power@Pmax\n(dBm)", "", {"evm_lim": "17.5"}) == "empty"
+        assert xlsx_highlight_kind("Desense\n(dB)", None, {}) == "empty"
+        assert xlsx_highlight_kind("Power@Pmax\n(dBm)", "22.1",
+                                   {"evm_lim": "17.5"}) is None
+        _wb_e.close()
+        # 多张图必须错开锚点：按各 (Band,BW) 自身计数会让所有图都锚到 A1
+        _src2_e = os.path.join(td, "r_two_bands.xlsx")
+        _wb3 = load_workbook(os.path.join(td, "r.xlsx"))
+        _ws3 = _wb3["测试结果"]
+        _ws3.append([c.value for c in _ws3[2]])   # 复制整行，保证各指标列对齐
+        _ws3.cell(row=_ws3.max_row, column=1).value = "B9"
+        _wb3.save(_src2_e)
+        _wb3.close()
+        _ok2, _err2 = enhance_existing_xlsx(_src2_e)
+        assert _ok2, _err2
+        import zipfile as _zf
+        _z = _zf.ZipFile(os.path.join(td, "r_two_bands_enhanced.xlsx"))
+        _dr = _z.read("xl/drawings/drawing1.xml").decode()
+        _z.close()
+        _cols = re.findall(r"<col>(\d+)</col>", _dr)
+        assert len(_cols) >= 2 and len(set(_cols[:2])) == 2, \
+            "图表锚点重叠: %s" % _cols[:6]
         # 每个 sheet 都不许留文本型数字（Excel 会画绿三角）
         _bad = []
         for _sh in _wb.worksheets:
@@ -7010,6 +8593,15 @@ def run_selftest():
         assert "测试结果" in _wb_s.sheetnames and "灵敏度探底" not in _wb_s.sheetnames, \
             "detail=False 不应生成明细页，实际 %s" % _wb_s.sheetnames
         _wb_s.close()
+        # 带图快照：异常关闭时最后一份 _partial.xlsx 里就应该有「结果图示」
+        _ok, _err = export_results(_snap_res, _snap_x, _snap_t, detail=False,
+                                   charts=True)
+        assert _ok, _err
+        _wb_sc = load_workbook(_snap_x)
+        assert "结果图示" in _wb_sc.sheetnames, _wb_sc.sheetnames
+        assert "灵敏度探底" not in _wb_sc.sheetnames, _wb_sc.sheetnames
+        assert _wb_sc["结果图示"]._charts, "快照里的图表页必须有图"
+        _wb_sc.close()
         _st_txt = open(_snap_t, encoding="utf-8-sig").read()
         assert "过程中快照" in _st_txt and "灵敏度探底明细" not in _st_txt, \
             "快照 txt 必须标明未跑完且不含明细"
@@ -7047,6 +8639,7 @@ def run_selftest():
                "created_at": "2026-01-01T00:00:00",
                "updated_at": "2026-01-01T01:00:00", "cfg_key": _fp,
                "combos": _cfg_a["combos"], "total": 2, "done": 2,
+               "cfg_slim": {k: v for k, v in _cfg_a.items() if k != "combos"},
                "hotspots": [[["OB5", "B014", "low", "prx"], -104.5]]}
         _ck_items = [{"combo": "x", "data": {"a": 1}, "rows": [], "wide": ["1"]},
                      {"combo": "y", "data": {"a": 2}, "rows": [], "wide": ["2"]}]
@@ -7055,6 +8648,18 @@ def run_selftest():
         _back = read_checkpoint()
         assert _back and _back["done"] == 2 and len(_back["items"]) == 2
         assert _back["cfg_key"] == _fp and _back["hotspots"][0][1] == -104.5
+        assert _back.get("cfg_slim", {}).get("metrics"), "断点应带 cfg_slim 供恢复导出"
+        # 断电/被杀可能只写了半行 JSON：坏行之前的组合仍必须可读（不能整份作废）
+        with open(checkpoint_items_path(), "a", encoding="utf-8") as _f:
+            _f.write('{"combo": "torn", "data": {')
+        _back = read_checkpoint()
+        assert _back and _back["done"] == 2 and len(_back["items"]) == 2, \
+            "明细末行损坏时前面的组合仍应可读"
+        # 恢复损坏行，后续用例继续用干净文件
+        with open(checkpoint_items_path(), "r", encoding="utf-8") as _f:
+            _lines = [ln for ln in _f if ln.strip() and ln.strip().endswith("}")]
+        with open(checkpoint_items_path(), "w", encoding="utf-8") as _f:
+            _f.writelines(_lines)
         # 明细比 meta 少（meta 超前进度）→ done 以实际条数为准，不把没落盘的当已完成
         _st_more = dict(_st)
         _st_more["done"] = 3
@@ -7077,6 +8682,115 @@ def run_selftest():
         assert read_checkpoint() is None
         clear_checkpoint()
         assert read_checkpoint() is None and not os.path.isfile(checkpoint_items_path())
+        # 新格式：组合表拆到独立文件（meta 只存 combos_key 摘要），
+        # 目的就是把每组合 ~400KB 的重复写盘降成一次
+        _wlist = [list(c) for c in _cfg_a["combos"]]
+        _ck2 = write_checkpoint_combos(_wlist)
+        assert _ck2 and os.path.isfile(checkpoint_combos_path()), "组合表必须落到独立文件"
+        _mt1 = os.path.getmtime(checkpoint_combos_path())
+        assert write_checkpoint_combos(_wlist) == _ck2, "同内容重复调用必须返回同一摘要"
+        assert os.path.getmtime(checkpoint_combos_path()) == _mt1, \
+            "同内容重复调用不得重写文件（否则等于没优化）"
+        # 调用方缓存摘要后传回来（_save_run_checkpoint 每组合调一次）：必须连
+        # 解析都省掉——不重建组合列表、不算 300KB 的 json+sha1、不读回文件
+        class _NoReadList(list):
+            """一旦被重新构造/遍历就报错，证明热点路径真的没碰它。"""
+
+            def __iter__(self):
+                raise AssertionError("命中缓存时不得再遍历组合表")
+
+        assert write_checkpoint_combos(_NoReadList(), key=_ck2) == _ck2, \
+            "传入缓存摘要时应零解析直接返回"
+        assert os.path.getmtime(checkpoint_combos_path()) == _mt1
+        # 文件被外部删掉后缓存不可信：必须退回完整写入，而不是返回一个
+        # 指向不存在文件的摘要（那样断点会整份作废）
+        os.remove(checkpoint_combos_path())
+        assert write_checkpoint_combos(_wlist, key=_ck2) == _ck2
+        assert os.path.isfile(checkpoint_combos_path()), "文件丢失后必须重新落盘"
+        assert read_checkpoint_combos(_ck2) == _wlist
+        assert read_checkpoint_combos("deadbeef") is None, "摘要不符必须不认（配置已改）"
+        # 孤儿快照清理：续测换新 stamp 后旧 *_partial 再没人认领，必须清掉，
+        # 但要放过「本轮自己的文件」和「刚写过（可能另一实例正在写）」的文件
+        _old_rd = globals().get("RESULT_DIR")
+        globals()["RESULT_DIR"] = _td_ck
+
+        def _mk_snap(name, age_h):
+            _p = os.path.join(_td_ck, name)
+            with open(_p, "w", encoding="utf-8") as _f:
+                _f.write("x")
+            _ts = time.time() - age_h * 3600
+            os.utime(_p, (_ts, _ts))
+            return _p
+
+        try:
+            _mk_snap("LTE_20251231_235900_partial.txt", 5)
+            _mk_snap("LTE_20251231_235900_partial.xlsx", 5)
+            _mk_snap("LTE_20251231_235900_partial.xlsx.tmp", 5)
+            _mk_snap("LTE_20260101_120000_partial.txt", 5)   # 本轮 → 必须保留
+            _mk_snap("LTE_20251231_120000_partial.txt", 0.1)  # 太新 → 必须保留
+            _mk_snap("LTE_20251231_120000.xlsx", 5)           # 正式报告 → 必须保留
+
+            class _SnapStub(object):
+                ORPHAN_PARTIAL_HOURS = 2
+                run_stamp = "20260101_120000"
+
+                def __init__(self):
+                    self.msgs = []
+
+                def log(self, m):
+                    self.msgs.append(m)
+
+            _stub = _SnapStub()
+            _nod = App._cleanup_orphan_snapshots(_stub)
+            assert _nod == 3, "应删 3 个过期孤儿快照，实际 %s" % _nod
+            _left = set(os.listdir(_td_ck))
+            assert "LTE_20260101_120000_partial.txt" in _left, "本轮快照不能被删"
+            assert "LTE_20251231_120000_partial.txt" in _left, "刚写过的（可能另一实例）不能删"
+            assert "LTE_20251231_120000.xlsx" in _left, "正式报告不能被删"
+            assert not any(n.startswith("LTE_20251231_235900_partial") for n in _left), _left
+            assert any("清理 3 个" in m for m in _stub.msgs), _stub.msgs
+            # 没有孤儿时再调一次：返回 0、不报错
+            assert App._cleanup_orphan_snapshots(_stub) == 0
+        finally:
+            globals()["RESULT_DIR"] = _old_rd
+        _st_new = {"version": CHECKPOINT_VERSION, "stamp": "20260101_000003",
+                   "created_at": "2026-01-01T00:00:00",
+                   "updated_at": "2026-01-01T03:00:00", "cfg_key": _fp,
+                   "combos_key": _ck2, "total": 2, "done": 1,
+                   "cfg_slim": {}, "hotspots": []}
+        assert write_checkpoint_meta(_st_new)
+        assert append_checkpoint_items(_ck_items[:1], reset=True)
+        _bn = read_checkpoint()
+        assert _bn and _bn["done"] == 1, _bn
+        assert _bn["combos"] == _wlist, "新格式断点必须能从 combos 文件还原组合表"
+        # combos 文件丢了就必须整份作废：宁可从头测，也不能拿错的组合表续测
+        os.remove(checkpoint_combos_path())
+        assert read_checkpoint() is None
+        clear_checkpoint()
+        assert not os.path.isfile(checkpoint_combos_path()), "清断点必须连组合表一起删"
+        # 异常退出恢复：断点带 cfg_slim 时必须能重建一份带图的正常 xlsx
+        _rep_cfg = dict(result["cfg"])
+        _rep_items = list(result["items"])
+        _st_rep = {"version": CHECKPOINT_VERSION, "stamp": "20260101_000002",
+                   "created_at": "2026-01-01T00:00:00",
+                   "updated_at": "2026-01-01T02:00:00", "cfg_key": _fp,
+                   "combos": [list(c) for c in _cfg_a["combos"]],
+                   "total": len(_rep_items), "done": len(_rep_items),
+                   "cfg_slim": {k: v for k, v in _rep_cfg.items()
+                                if k != "combos"},
+                   "hotspots": []}
+        assert write_checkpoint_meta(_st_rep)
+        assert append_checkpoint_items(_rep_items, reset=True)
+        _rep = export_checkpoint_report("selftest", out_dir=_td_ck)
+        assert _rep and os.path.isfile(_rep), _rep
+        _wb_rep = load_workbook(_rep)
+        assert list(_wb_rep.sheetnames) == ["测试配置", "灵敏度探底",
+                                            "测试结果", "结果图示", "图示标签"], \
+            _wb_rep.sheetnames
+        assert _wb_rep["结果图示"]._charts, "恢复报告必须带图表"
+        assert _wb_rep["测试结果"].max_row == len(_rep_items) + 1
+        _wb_rep.close()
+        clear_checkpoint()
         print("[selftest] 断点续测 OK | 指纹校验 + 明细追加/meta 原子写 + 坏文件容错")
     finally:
         CHECKPOINT_PATH = _old_ck
@@ -7154,7 +8868,7 @@ HELP_TEXT = r"""使用要点（依据 CMW500 Operating Manual 2.0.10 / E36300 �
    - 串口按次打开关闭（115200），指令执行期间【发送】按钮禁用防重入。
 
 2. 测试流程（信令模式）
-   ① 填好 CMW500 与电源两行配置；在「工作频段与带宽」表里勾选多个频段，
+   ① 填好 CMW500 与电源两行配置；在「频段与带宽」表里勾选多个频段，
       再逐行勾选各频段要测的带宽，或直接点表头带宽复选框整列一次生效
       （灰色 — = 该频段不支持此带宽）；最后勾选要测的指标；
    ② 点【初始化仪表】：连接两台仪器 → 复位 → 配置 LTE 信令小区
@@ -7170,18 +8884,22 @@ HELP_TEXT = r"""使用要点（依据 CMW500 Operating Manual 2.0.10 / E36300 �
    ⑤ 测完弹窗提示，并自动在 result/ 目录生成 时间戳.xlsx 和 .txt。
       报告为宽表：一行一个频段/带宽/信道，只列勾选的指标；
       「Pmax+Pmin」时 TX 指标拆成 @Pmax/@Pmin 双列，灵敏度两列 + Desense。
-   ★ 暂停/继续：测量中点【暂停】，线程在当前组合测完后挂起（已测数据全部
-     保留、界面保持不动）；再点【继续】从下一组合接着测。暂停粒度为一个
-     完整组合，不打断单个指标/灵敏度的 SCPI 测量序列。
-   ★ 断点续测（自动）：每测完一个组合立即把结果写进 state\checkpoint.json
-     （明细 checkpoint.items.jsonl 逐条追加 + 进度原子写），关窗口/掉电/崩溃
-     都不丢已完成的数据。下次启动工具时若发现未完成断点，且频段/带宽/指标/
-     场景/RF口/门限与断点完全一致，就弹一个倒计时窗（默认 10s，可【取消】），
-     到点自动初始化仪表（按待测的第一个组合建网）并接着测；已完成的行会回填
-     到结果表，跑完后与新数据合并导出成一份完整报告，断点自动清除。
-     配置不一致时不会自动续测（避免两套口径拼进同一份报告）；点【开始测量】
-     会提示「续测 / 从头测」。配置项：auto_resume / auto_resume_delay /
-     auto_resume_max_hours。
+   ★ 暂停/继续：测量中点【暂停】，线程在当前组合测完后停下（已测数据全部
+     保留、界面保持不动），按钮变成【继续】；点【继续】直接从断点接着测。
+     暂停粒度为一个完整组合，不打断单个指标/灵敏度的 SCPI 测量序列。
+   ★ 停止：测量中点【停止】（会二次确认），同样在当前组合测完后收尾 ——
+     保存断点 + 额外导出一份带明细的 *_partial 报告，仪表/电源保持连接。
+     以前只能强关工具才能中止，重开还要重新初始化，现在不用了。
+   ★ 断点续测：每测完一个组合立即把结果写进 state\checkpoint.json
+     （明细 checkpoint.items.jsonl 逐条追加 + 进度原子写），关窗口/掉电/崩溃/
+     暂停/停止都不丢已完成的数据。下次启动工具时若发现未完成断点，且频段/
+     带宽/指标/场景/RF口/门限与断点完全一致，弹窗给出三个选择：
+     【继续续测】/【从头重新测】/【稍后再说】——**不再倒计时自动开跑**，
+     选【继续续测】才按待测的第一个组合建网初始化并接着测，已完成的行会回填
+     到结果表，跑完后合并导出成一份完整报告，断点自动清除。
+     配置不一致时不会续测（避免两套口径拼进同一份报告）；点【开始测量】
+     会提示「续测 / 从头测」。配置项：auto_resume / auto_resume_max_hours
+     （auto_resume_delay 已废弃）。
    ★ 过程中同步保存：测试还在跑的时候，已完成的结果就会实时落到
      result\LTE_<stamp>_partial.txt（每个组合结束即刷新，<10ms）和
      _partial.xlsx（每 50 个组合或 10 分钟重建一次，7096 行一次约 4s）。
@@ -7272,15 +8990,15 @@ HELP_TEXT = r"""使用要点（依据 CMW500 Operating Manual 2.0.10 / E36300 �
    - 【批量】先勾选多个频段，再点表头某个带宽的复选框，即可让这些频段
      一次性全部选上（或全部取消）该带宽，无需逐行点选；只作用于已勾选
      且支持该带宽的频段，灰色表头表示当前没有可作用的频段。
-     三个按钮可批量「最小带宽 / 已选频段全选带宽 / 清空全部选择」；
+     三个按钮可批量「最小带宽 / 全部带宽 / 清空选择」；
      「最小带宽」把已勾选频段各自改为最小支持带宽（如 B1 取 5MHz、B2 取 1.4MHz），
      清掉这些频段原先勾选的其它带宽；未勾选频段不受影响。
-     「清空」会同时取消已勾选的频段与全部带宽，一键恢复空白选择状态。
+     「清空选择」会同时取消已勾选的频段与全部带宽，一键恢复空白选择状态。
    - 勾选某频段时默认【只勾 10MHz】（不再是自动全选所有支持带宽）；
      不支持 10MHz 的频段（B31/B51/B54/B72/B73/B87/B88/B106）默认勾
      最接近的支持带宽（5MHz 或 3MHz）并在状态栏提示。
-     已手动勾过带宽的频段保持原样；想恢复默认可先点「清空」再重勾，
-     「最小带宽」/「全选带宽」按钮可一次批量改写已勾选频段。
+     已手动勾过带宽的频段保持原样；想恢复默认可先点「清空选择」再重勾，
+     「最小带宽」/「全部带宽」按钮可一次批量改写已勾选频段。
      表格可滚动，鼠标悬停频段名可查看支持的带宽与三个信道；
      顶部汇总实时显示 已选频段数 / 频段-带宽组合数 / 实际测试点数。
    - 低/中/高信道按当前带宽内缩 B/2（TS 36.101 5.7.3），保证整条
@@ -7479,6 +9197,27 @@ RESULT_VISIBLE_ROWS = 6   # 测试结果区只显示 6 条数据行（表头另�
 RESULT_HEADER_H = 40      # 结果表表头最小高度（px）；表头行数更多时按行数自动加高
 RESULT_HEADER_LINE_H = 17  # 表头单行文本高度（px），用于按行数估算表头高度
 RESULT_ROW_H = 23         # 结果表单行实测高度（px）
+# 消息队列单轮最多处理多少条：日志爆量（一个组合几百行）时若无上限，
+# 主线程会被 _poll_queue 长时间占住 → 窗口假死、按钮点不动。
+# 剩余消息在 10ms 后的下一轮继续（队列空时回到 80ms 常规节奏）。
+POLL_BATCH_MAX = 300
+
+
+def wheel_scroll_steps(widget, event, unit=120):
+    """把鼠标滚轮事件折算成「滚几格」（正数 = 向下）。
+
+    Windows 上普通滚轮一格是 120，但触摸板 / 高精度滚轮（以及部分罗技驱动）
+    单次 delta 可能只有 40、80 甚至 1~7；老写法 `int(-delta / 120)` 对这类设备
+    恒等于 0，表现就是「滚轮怎么划都不动」。这里按控件缓存余量，累加够一格才滚，
+    余数留给下一次，小 delta 也能顺滑滚动。
+    """
+    d = int(getattr(event, "delta", 0) or 0)
+    if not d:
+        return 0
+    res = getattr(widget, "_wheel_residue", 0) + d
+    steps = int(res / unit)
+    widget._wheel_residue = res - steps * unit
+    return steps
 
 
 def _close_tk_window(win):
@@ -7495,14 +9234,30 @@ class App(tk.Tk):
         super().__init__()
         self.title("CMW500 LTE 射频指标测试工具（信令模式）")
         # 结果表固定 6 行 + 日志 15 行，窗口按内容高度收紧（不再留大片空白）
-        self.geometry("1240x940")
-        self.minsize(1040, 860)
+        # 右侧按钮改成 3 行 × 2 列后比原来宽了一个按钮（约 110px），
+        # 窗口宽度同步 1240 → 1300；批量按钮改四字（最小带宽/全部带宽/清空选择）
+        # 后频段区标题行又宽了约 24px，实测 reqwidth=1311，故留到 1320。
+        self.geometry("1320x940")
+        self.minsize(1180, 860)
 
         self.scpi = None
         self.psu = None
         self.initialized = False
         self.last_result = None
         self.msg_queue = queue.Queue()
+        # AT 口熔断提示：测量线程里判定 AT 口连续零回显后，把提示推进消息队列，
+        # 由主线程弹非模态提示 + 红字状态栏（不阻塞测量，也不弹模态框打断）。
+        try:
+            set_at_breaker_notify(lambda text: self.msg_queue.put(("at_breaker", text)))
+        except Exception:
+            pass
+        # 暂停/停止探针：模块级长等待（AT 恢复 CFUN 等待、切 TDD 前 AT 序列）
+        # 靠它立刻响应【暂停】/【停止】，不必等满 60~120s 的窗口。
+        try:
+            set_run_stop_probe(
+                lambda: (self._run_stop_mode or "stop") if self._run_stopped() else "")
+        except Exception:
+            pass
         self.busy = False
         self._at_busy = False
         self._at_port_detected = ""
@@ -7522,6 +9277,16 @@ class App(tk.Tk):
         self._snap_xlsx_ts = None
         self._snap_warned_txt = False
         self._snap_warned_xlsx = False
+        # 异常关闭兜底：worker 把本轮 cfg/items 挂在这里，close 时据此导带图报告
+        self._live_run = None
+        self._recovery_written = False
+        # 暂停/停止：_run_stop 是本轮的停止信号（每轮新建），_run_stop_mode 记录
+        # 用户按的是【暂停】还是【停止】，收尾时区别处理（暂停不导出、停止导 partial）
+        self._run_stop = None
+        self._run_stop_mode = ""
+        self._paused = False
+        # 「从头重新测」：初始化完成后自动开测（不弹续测询问）
+        self._autostart_after_init = False
 
         # 旧配置文件补写 rx_path_ports（只加字段，不动用户其它参数）
         ensure_config_rx_ports()
@@ -7545,6 +9310,8 @@ class App(tk.Tk):
         # 断点续测：界面建好后检查 state\checkpoint.json，配置一致则倒计时自动续测
         # （放在 2.5s 之后，等 AT 口探测与配置热同步先完成，避免抢跑改配置）
         self.after(2500, self._auto_resume_check)
+        # 上次掉电/强杀留下的断点：后台重建一份带图 xlsx（早于自动续测，避免抢文件）
+        self.after(1200, self._recover_leftover_checkpoint)
         self.protocol("WM_DELETE_WINDOW", self._on_close)
 
     # ---------------- 变量 ----------------
@@ -7555,12 +9322,13 @@ class App(tk.Tk):
         def B(key):
             return tk.BooleanVar(value=bool(c.get(key, CONFIG_DEFAULTS.get(key, False))))
 
-        # 终测仪行（仪表型号下拉预留扩展；RF口/RX 由接收模式下拉自动决定）
-        self.instrument_var = V("instrument")   # 默认 CMW500，后续可扩展其它仪表
-        # 接口下拉（LAN/GPIB）：旧配置没有 cmw_link 时按已存地址推断，
+        # 终测仪行（仪表型号下拉可扩展；RF口/RX 由接收模式下拉自动决定）
+        self.instrument_var = V("instrument")   # 下拉候选 = INSTRUMENT_MODELS
+        # 接口下拉：候选按当前仪表型号取能力表；旧配置没有 cmw_link 时按地址推断，
         # 避免升级后地址是 GPIB 串而接口显示 LAN
         _cmw_link = str(c.get("cmw_link") or "").strip().upper()
-        _cmw_mode = (_cmw_link if _cmw_link in LINK_MODES
+        _cmw_modes = link_modes_for("cmw", self.instrument_var.get())
+        _cmw_mode = (_cmw_link if _cmw_link in _cmw_modes
                      else link_mode_from_address(c.get("cmw_ip", "")))
         self.cmw_iface_var = tk.StringVar(value=_cmw_mode)
         # GPIB 地址只填数字、板号单独选；旧配置里的 GPIB1::20::INSTR 自动拆开
@@ -7631,7 +9399,6 @@ class App(tk.Tk):
         self.bler_subframes_var = V("bler_subframes")
         self.bler_timeout_var = V("bler_timeout")
         self.tpc_settle_var = V("tpc_settle")
-        self.stats_var = V("stats")
 
         self.evm_lim_var = V("evm_lim")
         self.aclr_lim_var = V("aclr_lim")
@@ -7688,7 +9455,8 @@ class App(tk.Tk):
         # 行内小按钮（检测/发送）：压缩内边距使按钮高度与 Combobox/Entry 一致（23px），
         # 避免 AT 行被按钮撑高，三个设置框才能同高
         style.configure("Inline.TButton", padding=(6, 0))
-        # 标准操作按钮（参数配置/频段参数/初始化仪表/开始测量/最小带宽/全选带宽/清空）：
+        # 标准操作按钮（参数配置/频段参数/初始化仪表/开始测量/暂停/停止/最小带宽/
+        # 全部带宽/清空选择）：
         # clam 下默认 TButton padding=(8,5) 高度 33px；这里竖向加到 6 → 恰好 35px，
         # 7 个按钮统一 35px 高（用户指定），底端与同行设置框底端齐平
         style.configure("Bar.TButton", padding=(8, 6))
@@ -7726,12 +9494,21 @@ class App(tk.Tk):
         # 列 0/1 仪表、2/3 接口(LAN|GPIB)、4/5 板号、6/7 地址、8/9 接收模式，
         # 与下方电源设置行逐列对齐（两行插同样的列，原有对齐关系不变）
         ttk.Label(f1, text="仪表:").grid(row=0, column=0, sticky="w", padx=(2, 4))
+        # 仪表型号下拉：候选由 INSTRUMENT_MODELS 决定，后续支持其他仪器只需
+        # 在能力表加一行（型号 + 接口能力），界面与校验自动同步。
         self.instrument_cb = ttk.Combobox(f1, textvariable=self.instrument_var,
-                                          values=["CMW500"], width=10, state="readonly")
+                                          values=list(INSTRUMENT_MODELS),
+                                          width=10, state="readonly")
         self.instrument_cb.grid(row=0, column=1, sticky="w")
+        self.instrument_cb.bind("<<ComboboxSelected>>", self._on_instrument_change)
+        _attach_tip(self.instrument_cb, lambda: (
+            "仪表型号（当前支持的仪器）：\n" +
+            "".join("• %s\n" % m for m in INSTRUMENT_MODELS) +
+            "• 切换型号后【接口】下拉候选按该型号能力自动更新"))
         ttk.Label(f1, text="接口:").grid(row=0, column=2, sticky="w", padx=(8, 4))
         self.cmw_iface_cb = ttk.Combobox(f1, textvariable=self.cmw_iface_var,
-                                         values=list(LINK_MODES), width=5, state="readonly")
+                                         values=list(link_modes_for("cmw", self.instrument_var.get())),
+                                         width=5, state="readonly")
         self.cmw_iface_cb.grid(row=0, column=3, sticky="w")
         self.cmw_iface_cb.bind("<<ComboboxSelected>>",
                                lambda _e: self._on_link_mode_change("cmw"))
@@ -7854,8 +9631,9 @@ class App(tk.Tk):
              "• 66300 系列无 LAN：只支持 GPIB（部分机型另有 RS-232），本工具走 GPIB，"
              "出厂地址 5\n• 命令：VOLT/CURR/OUTP（OUT2 用 VOLT2/CURR2/OUTP2）"
              if self.psu_model_var.get() == "66300系列" else
-             ("• P6V = CH1，0 ~ 6 V\n• P25V = CH2，0 ~ +25 V\n"
-              "• N25V = CH3，0 ~ -25 V（负电压，填幅值即可）\n"
+             ("• P6V = CH1，额定 0 ~ 6 V（可设到 6.18 V）\n"
+              "• P25V = CH2，额定 0 ~ +25 V（可设到 25.75 V）\n"
+              "• N25V = CH3，额定 0 ~ -25 V（可设到 25.75 V，负电压填幅值即可）\n"
               "• 老机无 LAN：只支持 GPIB / RS-232，本工具走 GPIB（出厂地址 5）\n"
               if self.psu_model_var.get() == "E3631A" else
               "• P6V = CH1，0 ~ 6.18 V\n• P25V = CH2，0 ~ +25.75 V\n"
@@ -7878,9 +9656,12 @@ class App(tk.Tk):
         self.psu_label.grid(row=0, column=13, sticky="w", padx=(10, 2))
         self._on_psu_enable_change()  # 按勾选状态刷新电源控件可用状态
         self._apply_link_mode("psu")  # 按初始接口刷新板号/地址框状态与提示
-
-        # 参数配置 / 频段参数：右侧每行一个，sticky="se" 只贴右下角，
-        # 保持按钮自身常规高度（不拉伸填满 58px 行高），底端与同行设置框底端齐平
+        # 右侧操作按钮：3 行 × 2 列，与左侧三个设置框逐行对齐
+        #   第1行 参数配置 | 频段参数
+        #   第2行 初始化仪表 | 开始测量
+        #   第3行 暂停 | 停止
+        # sticky="se" 只贴本行右下角，保持按钮自身常规高度（不拉伸填满行高），
+        # 底端与同行设置框底端齐平
         self.btn_open_cfg = ttk.Button(set_row, text="参数配置", command=self._open_config,
                                        width=12, style="Bar.TButton")
         self.btn_open_cfg.grid(row=0, column=1, sticky="se", padx=(10, 2), pady=(0, 4))
@@ -7910,7 +9691,7 @@ class App(tk.Tk):
                     "• 测量进行中不刷新配置，结束或下次初始化时生效")
         self.btn_open_specs = ttk.Button(set_row, text="频段参数", command=self._open_specs,
                                          width=12, style="Bar.TButton")
-        self.btn_open_specs.grid(row=1, column=1, sticky="se", padx=(10, 2), pady=(0, 4))
+        self.btn_open_specs.grid(row=0, column=2, sticky="se", padx=(2, 2), pady=(0, 4))
         _attach_tip(self.btn_open_specs,
                     "打开 specs 目录（bands / ul_cfg / refsens / lte_channels）：\n"
                     "• 频段表、UL 配置、参考灵敏度均按 3GPP R19 快照配置，默认无需修改\n"
@@ -7953,22 +9734,28 @@ class App(tk.Tk):
         self.btn_at_send = ttk.Button(f_at, text="发送", width=5, style="Inline.TButton",
                                       command=self._send_at_cmd)
         self.btn_at_send.grid(row=0, column=5, sticky="w", padx=(4, 2))
-        # 操作按钮：初始化仪表 → 开始测量；容器 sticky="se" 贴右下角，
-        # 按钮不 fill="y" → 常规高度、同一水平线，底端与「AT 控制」框底端齐平
-        fbtn = ttk.Frame(set_row)
-        fbtn.grid(row=2, column=1, sticky="se", padx=(10, 2), pady=(0, 4))
-        self.btn_init = ttk.Button(fbtn, text="初始化仪表", command=self.initialize,
+        # 第2行：初始化仪表 | 开始测量
+        self.btn_init = ttk.Button(set_row, text="初始化仪表", command=self.initialize,
                                    width=12, style="Bar.TButton")
-        self.btn_init.pack(side="left", padx=(0, 4))
-        self.btn_measure = ttk.Button(fbtn, text="开始测量", command=self.start_measurement,
+        self.btn_init.grid(row=1, column=1, sticky="se", padx=(10, 2), pady=(0, 4))
+        self.btn_measure = ttk.Button(set_row, text="开始测量", command=self.start_measurement,
                                       width=12, style="Bar.TButton")
-        self.btn_measure.pack(side="left")
+        self.btn_measure.grid(row=1, column=2, sticky="se", padx=(2, 2), pady=(0, 4))
+        # 第3行：暂停 / 停止（测量中才有意义，平时置灰）。以前只能强关工具才能中止，
+        # 关窗口期间仪表/电源仍是连接态，重开还得重新初始化；
+        # 现在【暂停】停在当前组合之后、保留断点，【停止】存好数据后结束本轮。
+        self.btn_pause = ttk.Button(set_row, text="暂停", command=self.pause_measurement,
+                                    width=12, style="Bar.TButton", state="disabled")
+        self.btn_pause.grid(row=2, column=1, sticky="se", padx=(10, 2), pady=(0, 4))
+        self.btn_stop = ttk.Button(set_row, text="停止", command=self.stop_measurement,
+                                   width=12, style="Bar.TButton", state="disabled")
+        self.btn_stop.grid(row=2, column=2, sticky="se", padx=(2, 2), pady=(0, 4))
 
         # ===== 中间：频段 → 带宽 → 指标，自上而下依次分布 =====
         mid = ttk.Frame(root)
         mid.pack(fill="x", pady=(2, 6))
 
-        # ① 工作频段与带宽：每个频段一行，只列出该频段支持的带宽
+        # 频段与带宽：每个频段一行，只列出该频段支持的带宽
         #    可选带宽 / 低中高信道全部取自本目录 specs\LTE\bands.json
         self._build_band_bw_matrix(mid)
 
@@ -8076,8 +9863,15 @@ class App(tk.Tk):
         self.after(0, self._on_sens_mode_change)
 
         # 底部状态栏：先 pack side="bottom"，切最底部空间
-        ttk.Label(self, textvariable=self.status_var, anchor="w",
-                  relief="sunken", padding=(6, 2)).pack(fill="x", side="bottom")
+        # 保留控件引用：AT 熔断等告警要把状态栏切成红字（Alert.TLabel），
+        # ttk.Label 换色必须走 style，直接 config(foreground=) 在 vista 主题无效。
+        try:
+            ttk.Style().configure("Alert.TLabel", foreground="#c0392b")
+        except Exception:
+            pass
+        self.status_label = ttk.Label(self, textvariable=self.status_var, anchor="w",
+                                      relief="sunken", padding=(6, 2))
+        self.status_label.pack(fill="x", side="bottom")
         # 日志区：固定 15 行高，右侧垂直滚动条可回看历史
         log_frame = ttk.Frame(self)
         log_frame.pack(fill="x", pady=(1, 0))
@@ -8089,6 +9883,19 @@ class App(tk.Tk):
         self.log_box.configure(yscrollcommand=log_sb.set)
         self.log_box.pack(side="left", fill="both", expand=True)
         log_sb.pack(side="right", fill="y")
+        # 日志区滚轮：Text 的类绑定按像素滚（%D/3），这里统一成「每格 3 行」，
+        # 并把滚动条与外框留白一并覆盖（指针停在哪都能滚）；小 delta（触摸板）
+        # 交给 wheel_scroll_steps 累加余量，不会出现划半天不动
+        def _log_wheel(e):
+            steps = wheel_scroll_steps(self.log_box, e)
+            if steps:
+                try:
+                    self.log_box.yview_scroll(-steps * 3, "units")
+                except tk.TclError:
+                    pass
+            return "break"
+        for _w in (log_frame, self.log_box, log_sb):
+            _w.bind("<MouseWheel>", _log_wheel)
 
     # ---------------- 辅助 UI ----------------
     def _install_checkmark_style(self, style):
@@ -8160,15 +9967,15 @@ class App(tk.Tk):
         # 行高由按钮自身高度决定（不再锁死 58px 拉伸）
         bar = ttk.Frame(box)
         bar.pack(fill="x", pady=(0, 4))
-        ttk.Label(bar, text="① 工作频段与带宽",
+        ttk.Label(bar, text="频段与带宽",
                   font=("TkDefaultFont", 10, "bold")).pack(side="left", padx=(2, 12))
         ttk.Button(bar, text="最小带宽", width=8, style="Bar.TButton",
                    command=self._bulk_band_bws_min).pack(
                        side="left", padx=(0, 6))
-        ttk.Button(bar, text="全选带宽", width=8, style="Bar.TButton",
+        ttk.Button(bar, text="全部带宽", width=8, style="Bar.TButton",
                    command=lambda: self._bulk_band_bws(True)).pack(
                        side="left", padx=(0, 6))
-        ttk.Button(bar, text="清空", width=8, style="Bar.TButton",
+        ttk.Button(bar, text="清空选择", width=8, style="Bar.TButton",
                    command=self._clear_all_selection).pack(
                        side="left", padx=(0, 6))
         ttk.Label(bar, textvariable=self.band_bw_summary_var,
@@ -8180,7 +9987,7 @@ class App(tk.Tk):
                   text="批量：先勾选多个频段，点【最小带宽】各自只勾最小支持带宽，"
                        "或点表头带宽复选框一次性全选/取消该带宽；"
                        "勾选频段默认只勾 10MHz（不支持则取最接近的）；"
-                       "【清空】会连已勾选频段一起取消；"
+                       "【清空选择】会连已勾选频段一起取消；"
                        "灰色表头 = 当前无可作用频段。",
                   foreground="#4a9eda").pack(side="left")
 
@@ -8225,17 +10032,26 @@ class App(tk.Tk):
                    lambda e: canvas.configure(scrollregion=canvas.bbox("all")))
 
         def _wheel(e):
-            try:
-                canvas.yview_scroll(int(-e.delta / 120) * 3, "units")
-            except (AttributeError, tk.TclError):
-                pass
-        def _bind_wheel(_e):
-            canvas.bind_all("<MouseWheel>", _wheel)
-        def _unbind_wheel(_e):
-            canvas.unbind_all("<MouseWheel>")
-        for wgt in (canvas, inner):
-            wgt.bind("<Enter>", _bind_wheel)
-            wgt.bind("<Leave>", _unbind_wheel)
+            # 3 格 ≈ 1.7 行频段；小 delta（触摸板）靠余量累加，不会再出现划半天不动
+            steps = wheel_scroll_steps(canvas, e)
+            if steps:
+                try:
+                    canvas.yview_scroll(-steps * 3, "units")
+                except tk.TclError:
+                    pass
+            return "break"
+
+        def _bind_wheel_tree(wgt):
+            """把滚轮绑到滚动区里「每一个」控件上。
+
+            原来只在 canvas/inner 上绑 <Enter>→bind_all，而 inner 里全是
+            勾选框和标签：指针一碰到子控件，canvas 就收到 <Leave>（NotifyInferior）
+            把 bind_all 解掉了，所以只有停在空白处滚轮才管用——正是「有时候滑不动」。
+            现在子控件各绑一份，滚轮落在哪个格子都能带动画布。
+            """
+            wgt.bind("<MouseWheel>", _wheel)
+            for _c in wgt.winfo_children():
+                _bind_wheel_tree(_c)
 
         self.band_row_cbs = {}
         for i, b in enumerate(ALL_BANDS, 1):
@@ -8254,6 +10070,9 @@ class App(tk.Tk):
                 else:
                     ttk.Label(inner, text="—", foreground="#aaaaaa").grid(
                         row=i, column=j, sticky="w", padx=2, pady=1)
+        # 行控件已建完，再把滚轮一次性铺到整个「工作频段与带宽」框里的所有控件
+        # （含表头/提示行/批量按钮/滚动条），指针停在哪都能滚动这个列表
+        _bind_wheel_tree(box)
         self._refresh_band_bw_summary()
 
     def _head_bw_targets(self, bw):
@@ -8554,10 +10373,15 @@ class App(tk.Tk):
                   and self.range_scan_var.get() else None)
         points = sum(band_points_count(b, w, full, ranges) for b, w in pairs)
         detail = band_bws_summary(bands, bb, sep="；", limit=4)
+        # 测量进行中：勾选仍可改，但本轮用的是启动时的组合快照。明确写出来，
+        # 免得用户以为改了会立刻生效（下一轮【开始测试】才按新勾选跑）。
+        _lock_hint = ("   ｜ 本轮测量已锁定，勾选改动下次【开始测试】生效"
+                      if getattr(self, "busy", False) else "")
         self.band_bw_summary_var.set(
-            "已选 %d 频段 / %d 组合 / %d 测试点%s   ｜   %s" %
+            "已选 %d 频段 / %d 组合 / %d 测试点%s   ｜   %s%s" %
             (len(bands), len(pairs), points,
-             "（自定义范围）" if ranges else ("（全信道）" if full else ""), detail))
+             "（自定义范围）" if ranges else ("（全信道）" if full else ""),
+             detail, _lock_hint))
         # 表头总控状态同步：全勾=True / 部分或全空=False；无可作用频段则置灰
         for w in BW_CHOICES:
             tgt = self._head_bw_targets(w)
@@ -8643,6 +10467,12 @@ class App(tk.Tk):
         直接编辑文件即可生效；正在输入的控件（有焦点）不覆盖，避免打断输入。
         """
         if self.busy:
+            return
+        # 降频到每 10 次轮询（约 800ms）才 stat 一次：原来 80ms 一次 = 12.5 次/秒
+        # 持续 stat，纯属无谓系统调用；外部改 config.json 的生效延迟从 80ms
+        # 变成 ≤0.8s，交互上完全看不出来。
+        self._cfg_tick = (getattr(self, "_cfg_tick", 0) + 1) % 10
+        if self._cfg_tick:
             return
         try:
             mtime = os.path.getmtime(CONFIG_PATH) if os.path.isfile(CONFIG_PATH) else 0
@@ -8833,10 +10663,12 @@ class App(tk.Tk):
             entry, lbl_var, hint = (self.psu_addr_entry, self.psu_addr_lbl_var,
                                     self._psu_hint)
             label = "电源"
-            on = bool(self.psu_enable_var.get())   # 程控未勾选：整行由外部统一置灰
+            # 电源设置项与「程控」无关：没勾选程控也要能设置接口/板号/地址。
+            # on 恒 True，控件可用性只由接口能力（LAN/GPIB）决定。
+            on = True
         gpib = str(mode_var.get()).strip().upper() == "GPIB"
         try:
-            board_cb.configure(state="readonly" if (gpib and on) else "disabled")
+            board_cb.configure(state="readonly" if gpib else "disabled")
         except Exception:
             pass
         try:
@@ -8944,6 +10776,24 @@ class App(tk.Tk):
             return "GPIB", build_gpib_resource(board, primary), board
         return "LAN", a, board
 
+    def _on_instrument_change(self, _event=None):
+        """仪表型号切换：接口下拉候选按新型号能力表更新，非法当前值取首项。
+
+        后续新增仪器只需在 INSTRUMENT_MODELS / INSTRUMENT_LINK_MODES 登记，
+        本方法自动生效，无需改动。
+        """
+        model = str(self.instrument_var.get()).strip()
+        modes = list(link_modes_for("cmw", model))
+        icb = getattr(self, "cmw_iface_cb", None)
+        if icb is not None:
+            icb["values"] = modes
+        if str(self.cmw_iface_var.get()).strip().upper() not in modes:
+            self.cmw_iface_var.set(modes[0])
+        self._apply_link_mode("cmw")
+        if _event is not None:
+            self.log("[仪表] 已切换为 %s，接口下拉已限定为 %s"
+                     % (model, "/".join(modes)))
+
     def _on_psu_model_change(self, _event=None):
         """电源型号切换：接口/通道下拉只保留该型号支持的选项，非法当前值取首项。
 
@@ -8971,30 +10821,21 @@ class App(tk.Tk):
                      % (model, self.psu_host_var.get()))
 
     def _on_psu_enable_change(self):
-        """程控复选框：未勾选时电源设置控件置灰，并刷新连接标签。"""
+        """程控复选框：只控制「是否连接/控制电源」，不限制参数设置。
+
+        程控 = 测量时是否真的给电源上电并回读电流；接口/板号/地址/通道/电压
+        都是纯设置项，没勾选程控时也应能随时查看和修改。因此这里**不置灰**
+        任何电源控件，只刷新右侧连接状态标签；控件可用状态由接口能力
+        （_apply_link_mode）和型号能力（_on_psu_model_change）决定。
+        """
         on = bool(self.psu_enable_var.get())
-        state = "normal" if on else "disabled"
-        # 电源行的 Entry/Combobox 无单独引用，遍历 f2 直接子控件置灰。
-        # 注意：Combobox 恢复时必须回到 "readonly"（不是 "normal"），否则电源型号/
-        # 通道会变成可手输，且 readonly 与 normal 的底色不同（clam 下灰 vs 白）。
-        f2 = getattr(self, "psu_frame", None)
-        if f2 is not None:
-            for w in f2.winfo_children():
-                if isinstance(w, ttk.Combobox):
-                    try:
-                        w.configure(state=("readonly" if on else "disabled"))
-                    except Exception:
-                        pass
-                elif isinstance(w, ttk.Entry):
-                    try:
-                        w.configure(state=state)
-                    except Exception:
-                        pass
+        # 只标「未程控」；勾选后由 _connect_psu 按实际连接结果显示
+        # （已连接 / 连接失败 / 未连接），这里不猜状态，避免与测量流程互相覆盖。
         if not on and getattr(self, "psu_label", None) is not None:
             self.psu_label.config(text="○ 未程控", foreground="#888888")
-        if on:
-            # 重新启用后仍要按接口下拉决定端口框：GPIB 下端口不参与
-            self._apply_link_mode("psu")
+        # 接口状态提示仍按当前接口刷新（GPIB 下板号有效、LAN 下地址有效），
+        # 与程控勾选无关，保证任何状态下提示文字都正确
+        self._apply_link_mode("psu")
 
     def _on_sens_mode_change(self):
         """功率工况切换：仅 low/both 时小功率输入框可用；同步刷新结果表首行。"""
@@ -9120,6 +10961,7 @@ class App(tk.Tk):
             self._at_busy = False
             self.msg_queue.put(("at_done", None))
             return
+        any_resp = [False]   # 手动发送是否读到任何回显（用于解除 AT 熔断）
         try:
             def run():
                 ser = None
@@ -9163,6 +11005,7 @@ class App(tk.Tk):
                                 continue
                             line = data.decode(errors="replace").strip()
                             if line:
+                                any_resp[0] = True
                                 self.log("[AT] %s < %s" % (port, line))
                                 if line in ("OK", "ERROR") or line.startswith("+CME ERROR"):
                                     break
@@ -9181,14 +11024,30 @@ class App(tk.Tk):
         finally:
             self._at_lock.release()
             self._at_busy = False
+            # 手动发送收到了回显 → AT 口是通的，解除熔断并恢复状态栏配色
+            if any_resp[0]:
+                at_breaker_reset(self.log, "手动 AT 已收到回显")
+                try:
+                    self.status_label.config(style="TLabel")
+                except Exception:
+                    pass
             self.msg_queue.put(("at_done", None))
             self.msg_queue.put(("at_save", None))
 
 
     def _log_direct(self, text):
         ts = datetime.datetime.now().strftime("%H:%M:%S")
+        # 先判断「插入前是否就停在最底部」再插入：插入后行数变了，yview 的
+        # last 会小于 1（如 15/16 行 = 0.94），若插完再判断就永远认为"用户翻上去了"，
+        # 之后再也不跟随——正是「日志不再自动滚到最新」的原因。
+        # 只有原本在底部才自动跟随：测量中日志刷得很快，用户上翻看历史时不该被拽回底部。
+        try:
+            _follow = float(self.log_box.yview()[1]) >= 0.999
+        except (tk.TclError, TypeError, ValueError):
+            _follow = True
         self.log_box.insert("end", "[%s] %s\n" % (ts, text))
-        self.log_box.see("end")
+        if _follow:
+            self.log_box.see("end")
 
     def _set_status(self, text):
         self.status_var.set(text)
@@ -9197,6 +11056,35 @@ class App(tk.Tk):
         state = "disabled" if busy else "normal"
         for b in (self.btn_init, self.btn_measure):
             b.config(state=state)
+        # 暂停/停止只在测量进行中可用：初始化时 _run_stop 还是 None（那是
+        # _init_worker，不是测量线程），此时即使 busy 也得置灰。
+        _run_state = "normal" if (busy and self._run_stop is not None) else "disabled"
+        for _b in (getattr(self, "btn_pause", None), getattr(self, "btn_stop", None)):
+            if _b is not None:
+                try:
+                    _b.config(state=_run_state)
+                except Exception:
+                    pass
+        if not busy:
+            # 空闲态：【暂停】按钮兼作【继续】——暂停后点它直接从断点接着测，
+            # 不用走「开始测量 → 是否续测？」那一步询问。
+            _paused = bool(getattr(self, "_paused", False))
+            try:
+                self.btn_pause.config(text="继续" if _paused else "暂停",
+                                      state="normal" if _paused else "disabled")
+            except Exception:
+                pass
+            try:
+                self.btn_stop.config(state="disabled")
+            except Exception:
+                pass
+
+    def _set_conn_text(self, text, color=None):
+        """连接指示灯文案：初始化成功但 UE 未注册时保持绿色但带后缀说明。"""
+        try:
+            self.conn_label.config(text=text, foreground=color or "#2e7d32")
+        except Exception:
+            pass
 
     # ---------------- 配置读取 ----------------
     def _num(self, name, var, cast=float):
@@ -9296,7 +11184,6 @@ class App(tk.Tk):
             "bler_subframes": self.bler_subframes_var.get().strip(),
             "bler_timeout": self.bler_timeout_var.get().strip(),
             "tpc_settle": self.tpc_settle_var.get().strip(),
-            "stats": self.stats_var.get().strip(),
             "evm_lim": self.evm_lim_var.get().strip(),
             "aclr_lim": self.aclr_lim_var.get().strip(),
             "freq_lim": self.freq_lim_var.get().strip(),
@@ -9390,6 +11277,12 @@ class App(tk.Tk):
             raise ValueError("外部衰减值无效: %s" % cfg.get("eatt"))
         if eatt < 0 or eatt > 80:
             raise ValueError("外部衰减值需在 0 ~ 80 dB 之间")
+        # 仪表接口必须在该型号能力表内（新型号若在 INSTRUMENT_LINK_MODES 里
+        # 限制了接口，这里会给出明确提示，而不是静默用不支持的接口去连）
+        _cmw_modes = link_modes_for("cmw", cfg.get("instrument"))
+        if str(cfg.get("cmw_link", "")).upper() not in _cmw_modes:
+            raise ValueError("仪表 %s 的接口只能是 %s"
+                             % (cfg.get("instrument"), "/".join(_cmw_modes)))
         if cfg["psu_enable"]:
             _modes = link_modes_for("psu", cfg.get("psu_model"))
             if str(cfg.get("psu_link")).upper() not in _modes:
@@ -9518,6 +11411,7 @@ class App(tk.Tk):
         return psu
 
     def disconnect(self):
+        self._stop_ue_watch()
         if self.scpi:
             self.scpi.close()
             self.scpi = None
@@ -9533,6 +11427,8 @@ class App(tk.Tk):
         if self.busy:
             messagebox.showinfo("忙", "请等待当前操作结束。")
             return
+        # 重新初始化会重建小区：先停掉后台注册监视，避免它和新连接抢命令通道
+        self._stop_ue_watch()
         # 非续测流程必须按第 1 个组合建网：清掉上次续测失败可能残留的起点，
         # 否则初始化会用错频段/带宽建小区，首组合带着旧 RMC 测出全 INV
         if not self._resume_pending:
@@ -9559,7 +11455,7 @@ class App(tk.Tk):
             first = _combos[_start]
             band, bw = first[0], first[1]
             if _start:
-                self.log("[断点续测] 初始化按第 %d 个组合建网：%s / %s"
+                self.log("[续测] 初始化按第 %d 个组合建网：%s / %s"
                          % (_start + 1, band_label(band) if band else "默认",
                             bw_label(bw) if bw else "默认"))
             # 记录小区实际建立的频段/带宽：测量循环用它判断"是否换带宽"，
@@ -9592,17 +11488,28 @@ class App(tk.Tk):
 
             scpi.write(meta["conn_cmd"])
             self.log("[SCPI] " + meta["conn_cmd"])
-            ok, st = wait_for(scpi, meta["conn_state_q"],
-                              conn_ready, 30.0, 0.5, self.log, expect=RE_PSW)
-            self.log("[连接状态] %s（UE 已注册: ATT/ATTached 或 CEST/CESTablished）" % st)
-            if not ok:
-                # ON 仅表示信号开，绝非注册成功；未注册必须中止，否则测出全 INV 还误报"测完"
-                raise ScpiError(
-                    "UE 未注册到小区（PSW:STAT=%s）。测量已中止。\n"
-                    "可能原因：DUT 未开机/未进入测试模式、DL 信号功率不足、"
-                    "频段与 UE 不匹配、鉴权/安全设置不一致。" % st)
-
-            self.msg_queue.put(("init_done", "仪表初始化完成（小区 ON,ADJ，UE 已注册）"))
+            # --- UE 注册只「看一眼」，不再是初始化成败条件 ---
+            # 板子冷启动要几十秒才注册，旧流程 30s 内没注册就判「初始化失败」，
+            # 用户只能再点一次初始化 → 小区被重建 → 板子从头搜网，越等越久。
+            # 现在初始化只保证仪表侧就绪（小区 ON,ADJ）；注册交给后台
+            # _ue_watch_worker 轮询刷新指示灯，开测前再由 _wait_ue_ready 等待。
+            try:
+                st = (scpi.query(meta["conn_state_q"], timeout=2.0,
+                                 expect=RE_PSW) or "").strip()
+            except Exception as _exc:
+                st = ""
+                self.log("[连接状态] 查询异常（不影响初始化）: %s" % _exc)
+            if conn_ready(st):
+                self.log("[连接状态] %s（UE 已注册: ATT/ATTached 或 CEST/CESTablished）" % st)
+                self.msg_queue.put(("init_done",
+                                    "仪表初始化完成（小区 ON,ADJ，UE 已注册: %s）" % st))
+            else:
+                self.log("[连接状态] %s（UE 尚未注册）——初始化仍然成功：小区已建立，"
+                         "等板子注册后直接点【开始测试】，不需要重新初始化。" % (st or "?"))
+                self.msg_queue.put(("init_done",
+                                    "仪表初始化完成（小区已建立，UE 尚未注册，"
+                                    "注册后可直接点【开始测试】）"))
+            self._start_ue_watch(scpi)
         except LinkError as exc:
             # 地址/接口填错属用户可自行修正的业务错误：只回消息文本。
             # 之前它落进 except Exception 被整段 traceback 弹窗，用户只看到
@@ -9616,6 +11523,172 @@ class App(tk.Tk):
             self.msg_queue.put(("error", "连接失败：%s" % exc))
         except Exception:
             self.msg_queue.put(("error", traceback.format_exc()))
+
+    # ---------------- ①-b UE 注册：后台监视 + 开测前等待 ----------------
+    def _stop_ue_watch(self):
+        ev = getattr(self, "_ue_stop", None)
+        th = getattr(self, "_ue_thread", None)
+        self._ue_stop = None
+        self._ue_thread = None
+        if ev is not None:
+            ev.set()
+        # 等它退出（最多 3s：正卡在一次 2s 查询里）：监视线程一旦残留，
+        # 就会和测量线程抢同一条 socket 命令通道，回读错位。
+        if th is not None and th.is_alive():
+            try:
+                th.join(3.0)
+            except Exception:
+                pass
+
+    def _start_ue_watch(self, scpi):
+        """初始化成功后后台轮询 PSW:STAT?，只刷新指示灯，不参与测量。"""
+        self._stop_ue_watch()
+        stop = threading.Event()
+        th = threading.Thread(target=self._ue_watch_worker, args=(scpi, stop),
+                              daemon=True)
+        self._ue_stop = stop
+        self._ue_thread = th
+        th.start()
+
+    def _ue_watch_worker(self, scpi, stop):
+        """等 UE 注册上就退出：每 3s 查一次，最长看 30 分钟。
+
+        注册成功后不再轮询——测量阶段每个组合都有自己的注册复查
+        （ensure_registered），空闲时也不必一直占用仪表的命令通道。
+        """
+        deadline = time.time() + 1800
+        while not stop.is_set() and time.time() < deadline:
+            try:
+                st = (scpi.query(CONN_RECHECK_QUERY, timeout=2.0,
+                                 expect=RE_PSW) or "").strip()
+            except Exception:
+                st = ""
+            if stop.is_set():
+                return
+            if conn_ready(st):
+                self.msg_queue.put(("ue_reg", st))
+                self.log("[注册] UE 已注册到小区（%s）" % st)
+                return
+            if stop.wait(3.0):
+                return
+        if not stop.is_set():
+            self.log("[注册] 后台等待 UE 注册超过 30 分钟，停止监视；"
+                     "板子注册后直接点【开始测试】即可（无需重新初始化）")
+
+    def _wait_ue_ready(self, cfg):
+        """开测前等 UE 注册；超时返回 False，由调用方给提示。
+
+        注册是 DUT 自己的事，与仪表初始化无关。把「等」放在开测前，而不是
+        让用户重新初始化（重初始化会重建小区 → 板子从头搜网，越等越久）。
+        """
+        scpi = self.scpi
+        if scpi is None:
+            return True
+        try:
+            st = (scpi.query(CONN_RECHECK_QUERY, timeout=2.0,
+                             expect=RE_PSW) or "").strip()
+        except Exception:
+            st = ""
+        if conn_ready(st):
+            return True
+        try:
+            timeout = float(cfg.get("ue_reg_wait") or 180)
+        except (TypeError, ValueError):
+            timeout = 180.0
+        timeout = max(0.0, timeout)
+        self.log("[注册] UE 尚未注册（%s）：最多等 %.0fs（ue_reg_wait）。"
+                 "小区已建立，不用重新初始化。" % (st or "?", timeout))
+        self.msg_queue.put(("ue_wait", st or "?"))
+        t0 = time.time()
+        last_log = t0
+        while time.time() - t0 < timeout:
+            # 等待中点【暂停】/【停止】要能立刻退出，不必等满 ue_reg_wait
+            if self._run_stopped():
+                raise RunStopped(self._run_stop_mode or "stop")
+            time.sleep(1.0)
+            try:
+                st = (scpi.query(CONN_RECHECK_QUERY, timeout=2.0,
+                                 expect=RE_PSW) or "").strip()
+            except Exception:
+                continue
+            if conn_ready(st):
+                self.log("[注册] UE 已注册（%s），等了 %.0fs，开始测量"
+                         % (st, time.time() - t0))
+                self.msg_queue.put(("ue_reg", st))
+                return True
+            if time.time() - last_log >= 15:
+                last_log = time.time()
+                self.log("[注册] 仍在等待 UE 注册（%s，已等 %.0fs / %.0fs）"
+                         % (st or "?", time.time() - t0, timeout))
+        return False
+
+    # ---------------- ①-c 暂停 / 停止（测量中） ----------------
+    def _run_stopped(self):
+        """本轮是否已请求暂停/停止（worker 线程与界面共用这个 Event）。"""
+        ev = getattr(self, "_run_stop", None)
+        return bool(ev is not None and ev.is_set())
+
+    def _request_run_stop(self, mode):
+        """置停止信号。mode = "pause" | "stop"，收尾逻辑据此区别处理。"""
+        self._run_stop_mode = mode
+        try:
+            self._run_stop.set()
+        except Exception:
+            pass
+        for _b in (getattr(self, "btn_pause", None), getattr(self, "btn_stop", None)):
+            if _b is not None:
+                try:
+                    _b.config(state="disabled")
+                except Exception:
+                    pass
+        if mode == "pause":
+            try:
+                self.btn_pause.config(text="暂停中…")
+            except Exception:
+                pass
+            self._set_status("正在暂停：当前组合测完即停（已完成数据不丢）…")
+            self.log("[暂停] 已请求暂停：当前组合测完后停下，断点保留；"
+                     "点【开始测量】从暂停点继续（不用重新初始化）")
+        else:
+            try:
+                self.btn_stop.config(text="停止中…")
+            except Exception:
+                pass
+            self._set_status("正在停止：当前组合测完即停…")
+            self.log("[停止] 已请求停止本轮：当前组合测完后收尾"
+                     "（断点保留 + 导出 partial 报告）")
+
+    def pause_measurement(self):
+        """暂停 / 继续（同一个按钮切换）。
+
+        测量中：停在当前组合之后，保留断点与仪表连接；
+        已暂停：直接从断点接着测（不弹「是否续测」询问）。
+        """
+        if self.busy and getattr(self, "_run_stop", None) is not None:
+            if not self._run_stopped():
+                self._request_run_stop("pause")
+            return
+        if getattr(self, "_paused", False):
+            self.log("[暂停] 点【继续】：从暂停点接着测")
+            self.start_measurement()
+            return
+        messagebox.showinfo("未在测量", "当前没有正在进行的测量。")
+
+    def stop_measurement(self):
+        """停止：结束本轮（不是关工具）。已完成数据保存，仪表保持连接。"""
+        if not (self.busy and getattr(self, "_run_stop", None) is not None):
+            messagebox.showinfo("未在测量", "当前没有正在进行的测量。")
+            return
+        if self._run_stopped():
+            return
+        if not messagebox.askyesno(
+                "停止本轮测试？",
+                "点【是】在当前组合测完后停止本轮。\n\n"
+                "已完成的数据会保存：断点保留（以后点【开始测量】可续测），"
+                "并额外导出一份 *_partial 报告。\n"
+                "仪表与电源保持连接，不用重新初始化。"):
+            return
+        self._request_run_stop("stop")
 
     # ---------------- ② 开始测量 ----------------
     def start_measurement(self, resume=None):
@@ -9631,11 +11704,24 @@ class App(tk.Tk):
             messagebox.showwarning("输入错误", str(exc))
             return
         # 断点续测：手动点【开始测量】时若发现断点，先问一句要不要接着测；
-        # 自动续测（启动时倒计时）直接把断点当参数传进来，不再弹询问框。
+        # 自动续测/暂停后继续都把断点当参数传进来，不再弹询问框。
+        # _resume_src 区分续测来源：pause=点【暂停】再【继续】；checkpoint=崩溃/关工具后
+        # 重开工具的断点恢复。两者数据链路相同，但日志措辞要分开——否则暂停续跑的日志
+        # 会写成「断点续测」「上次断点时间」，看着像工具异常退出过。
+        _resume_src = "checkpoint" if resume is not None else ""
         if resume is None:
             _st = read_checkpoint()
-            if _st:
+            if _st and getattr(self, "_paused", False):
+                # 刚从【暂停】恢复：断点就是暂停点，直接接着测，不再问一遍
+                self._paused = False
+                resume = _st
+                _resume_src = "pause"
+                self.log("[暂停] 从暂停点继续：已完成 %d/%d，从第 %d 个组合开始"
+                         % (_st["done"], _st["total"], _st["done"] + 1))
+            elif _st:
                 resume = self._confirm_resume(_st, cfg)
+                if resume is not None:
+                    _resume_src = "checkpoint"
         # 续测以断点里的组合表为准（指纹已校验一致，顺序/长度与当前完全相同），
         # 防止 specs 更新或界面微调导致组合表错位、把结果对上错误的信道
         if resume is not None:
@@ -9643,6 +11729,9 @@ class App(tk.Tk):
                 cfg["combos"] = [tuple(c) for c in resume["combos"]]
             except Exception:
                 resume = None
+                _resume_src = ""
+        # 供 _restore_resume_rows / _measure_worker 里的日志选词用
+        self._resume_src = _resume_src if resume is not None else ""
         self.save_settings()
         # 本次运行的创建时间：续测沿用原断点的创建时间，报告里看得出跨了几次
         self._run_created_at = ((resume or {}).get("created_at") or
@@ -9652,6 +11741,7 @@ class App(tk.Tk):
         self._ckpt_items_written = int((resume or {}).get("done") or 0)
         # 同步保存限频状态重置：新的一轮第一个组合就落一份快照
         self._snap_xlsx_ts = None
+        self._snap_txt_ts = None
         self._snap_warned_txt = False
         self._snap_warned_xlsx = False
         _start_dt = datetime.datetime.now()   # 开始时间（用于报告末尾显示总耗时）
@@ -9674,9 +11764,25 @@ class App(tk.Tk):
         except Exception as exc:
             self.run_log = None
             print("本轮日志重建失败:", exc)
+        # 清理上一轮/更早遗留的 *_partial（续测每次都换新 stamp，旧快照再也
+        # 没人管，会一直堆在 result\ 里）。只删 2 小时前的，避免误删另一个
+        # 实例正在写的文件。
+        try:
+            self._cleanup_orphan_snapshots()
+        except Exception:
+            pass
+        # 新一轮开始：重置暂停/停止信号（每轮独立 Event，上一轮残留的信号
+        # 会让本轮一开跑就"已停止"）
+        self._run_stop = threading.Event()
+        self._run_stop_mode = ""
+        self._paused = False
         self.busy = True
         self._set_busy(True)
-        # 每次开始测量重置暂停状态并启用暂停按钮（测量结束时由 _poll_queue 禁用）
+        # 摘要行追加「本轮测量已锁定」：勾选仍可点，但本轮按这份快照跑
+        try:
+            self._refresh_band_bw_summary()
+        except Exception:
+            pass
         self._set_status("测量中 (0/%d)..." % len(cfg["combos"]))
         # 按本次勾选的指标重建结果表列（未勾选的指标列不显示）
         self._rebuild_result_columns(cfg)
@@ -9684,12 +11790,21 @@ class App(tk.Tk):
         self._clear_result_rows()
         if self.run_log:
             if resume:
-                self.run_log.section("断点续测：从第 %d/%d 个组合继续（已完成 %d 个）"
-                                     % (resume["done"] + 1, len(cfg["combos"]),
-                                        resume["done"]))
-                self.run_log.write("[断点] 上次断点时间 %s，本次运行创建时间 %s"
-                                   % (resume.get("updated_at") or "?",
-                                      self._run_created_at))
+                if getattr(self, "_resume_src", "") == "pause":
+                    self.run_log.section(
+                        "暂停续测：从第 %d/%d 个组合继续（已完成 %d 个）"
+                        % (resume["done"] + 1, len(cfg["combos"]), resume["done"]))
+                    self.run_log.write("[暂停] 暂停点时间 %s，本次继续时间 %s"
+                                       % (resume.get("updated_at") or "?",
+                                          datetime.datetime.now().isoformat(
+                                              timespec="seconds")))
+                else:
+                    self.run_log.section(
+                        "断点续测：从第 %d/%d 个组合继续（已完成 %d 个）"
+                        % (resume["done"] + 1, len(cfg["combos"]), resume["done"]))
+                    self.run_log.write("[断点] 上次断点时间 %s，本次运行创建时间 %s"
+                                       % (resume.get("updated_at") or "?",
+                                          self._run_created_at))
             else:
                 self.run_log.section("测试启动（组合数=%d）" % len(cfg["combos"]))
             self.run_log.kv([("仪表地址", link_desc(link_addr(cfg, "cmw"),
@@ -9726,10 +11841,65 @@ class App(tk.Tk):
         # 回填必须在新测量线程启动之前做完，否则新行会插到旧行前面、顺序错乱。
         if resume:
             self._restore_resume_rows(resume, cfg)
+        # 测量线程要独占命令通道：先停掉后台注册监视
+        self._stop_ue_watch()
         threading.Thread(target=self._measure_worker, args=(cfg, resume), daemon=True).start()
+
+    def _recover_wait_ue(self, scpi, cfg, why=""):
+        """切换/附着失败后不立刻终止整轮：小区保持 ON,ADJ，等 UE 自己注册上来。
+
+        真机 2026-11-30 17:18：B8→B34(TDD) 重建后 UE 一直 PSW=ON，旧逻辑
+        55s 判死 → 整轮终止；用户手动补 AT*BAND=5 后十几秒 UE 就 ATT，但
+        工具已经停了，只能重开（重初始化还会再折腾一次板子）。
+        现在改为：判定失败后进入等待窗口（cfg["ue_reg_wait"]，默认 180s），
+        每 3s 查一次 PSW、每 15s 写一条进度；注册上就直接继续本组合测量。
+        只有等待超时才终止本轮（已完成组合仍由断点/partial 保住）。
+        """
+        try:
+            wait_s = float((cfg or {}).get("ue_reg_wait", 180) or 180)
+        except (TypeError, ValueError):
+            wait_s = 180.0
+        wait_s = max(30.0, min(wait_s, 1800.0))
+        self.log("[恢复] %s；小区保持 ON,ADJ，等 UE 注册最多 %.0fs（ue_reg_wait，"
+                 "可在 config.json 调整）— 不用重新初始化，注册上会自动继续"
+                 % ((why or "UE 未附着").strip().rstrip("。"), wait_s))
+        deadline = time.time() + wait_s
+        last_log = time.time()
+        while time.time() < deadline:
+            # 等 UE 注册是个长等待（默认 180s）：点【暂停】/【停止】必须能立刻
+            # 退出，否则用户以为按钮没反应又会去强关工具
+            if self._run_stopped():
+                raise RunStopped(self._run_stop_mode or "stop")
+            try:
+                st = scpi.query(CONN_RECHECK_QUERY, timeout=2.0, expect=RE_PSW) or ""
+            except Exception:
+                st = ""
+            if conn_ready(st):
+                self.log("[恢复] UE 已注册（%s），继续本组合测量" % st)
+                return True
+            now = time.time()
+            if now - last_log >= 15.0:
+                last_log = now
+                self.log("[恢复] 仍在等待 UE 注册（PSW=%s，剩余 %.0fs）"
+                         % ((st or "无响应").strip(), max(0.0, deadline - now)))
+            time.sleep(3.0)
+        self.log("[恢复] 等待 %.0fs 仍未注册 → 终止本轮（已完成组合已保存，"
+                 "重启工具可续测；若需处理模组制式/band，请检查 at_tdd_cmds）" % wait_s)
+        return False
 
     def _measure_worker(self, cfg, resume=None):
         start_idx = int((resume or {}).get("done") or 0)
+        # 新一轮测量：清零 AT 熔断（上一轮可能因 AT 口选错被熔断，用户也许已改口
+        # 或重插线；不重置会让这一轮从头就不试 AT，白丢恢复能力）
+        at_breaker_reset(self.log, "开始新一轮测量")
+        # 通信连续失败计数清零：上一轮末尾的偶发失败不该计入本轮判定
+        scpi_soft_reset()
+        # 断点指纹只在这里算一次：每组合重算要对全部组合做 json+sha1
+        # （7096 组合约 5~8ms/次），累计是几十秒的纯浪费；cfg 测量期间不变。
+        try:
+            self._run_fp = resume_fingerprint(cfg)
+        except Exception:
+            self._run_fp = ""
         try:
             _start_dt = datetime.datetime.now()   # 整体计时（耗时统计）
             enabled = {k for k, v in cfg["metrics"].items() if v}
@@ -9755,9 +11925,16 @@ class App(tk.Tk):
                         sens_hotspots[tuple(_k)] = float(_v)
                     except Exception:
                         continue
-                self.log("[断点续测] 继承已完成 %d 个组合、%d 条热点缓存，从第 %d 个组合开始"
-                         % (len(items), len(sens_hotspots), start_idx + 1))
+                self.log("[%s] 继承已完成 %d 个组合、%d 条热点缓存，从第 %d 个组合开始"
+                         % ("暂停续测" if getattr(self, "_resume_src", "") == "pause"
+                            else "断点续测",
+                            len(items), len(sens_hotspots), start_idx + 1))
             total = len(cfg["combos"])
+            # 异常关闭时的应急导出要用到：直接持有内存里的 items 引用（worker
+            # 不停追加，关闭时先 list() 拷贝），比重新读 jsonl 更完整、更快
+            self._live_run = {"cfg": cfg, "items": items, "start": _start_dt,
+                              "total": total,
+                              "stamp": getattr(self, "run_stamp", "") or ""}
             # 初始化仪表时已按某频段/带宽建立小区并注册 UE。以 init 实际建立的
             # (band,bw) 为起点（cell_actual）：同一频段+带宽内换信道走快速重同步
             # 路径；频段或带宽变化则走 try_fast_retune（自带 RMC 重配）。
@@ -9772,10 +11949,28 @@ class App(tk.Tk):
                 last_cell = (first[0], first[1])
             # Pmin 档功率未配置时只提醒一次（每个组合都提醒会刷屏）
             _pmin_hint_done = False
+            # === 开跑前等 UE 注册 ===
+            # 初始化现在只保证「小区 ON,ADJ」，不再要求 UE 已注册（板子冷启动慢）。
+            # 需要 UE 的指标在这里统一等（默认 180s，ue_reg_wait 可配）；超时也
+            # 只是这一轮不跑，小区仍在，板子注册后直接再点【开始测试】即可。
+            if enabled & {"maxpower", "aclr", "evm", "freqerr", "sensitivity"}:
+                if not self._wait_ue_ready(cfg):
+                    self.msg_queue.put((
+                        "error",
+                        "开跑前 UE 仍未注册到小区，本轮未开始（小区一直保持建立）。\n"
+                        "不用重新初始化：确认板子已开机/信号足够，注册上来后"
+                        "直接再点【开始测试】。\n"
+                        "如需等更久，可把 config.json 的 ue_reg_wait 调大（秒）。"))
+                    return
+            _stopped = ""      # "" = 正常跑完；"pause"/"stop" = 用户中断
             for idx, combo in enumerate(cfg["combos"], 1):
-                # 续测：断点里已完成的组合直接跳过（不发 SCPI、不刷日志）
                 if idx <= start_idx:
                     continue
+                # 暂停/停止：只在**组合边界**生效 —— 上一个组合已完整落盘断点，
+                # 停在这里能精确续测；组合内部硬中断会留下半套 SCPI 状态。
+                if self._run_stopped():
+                    _stopped = self._run_stop_mode or "stop"
+                    break
                 band, bw, pos, earfcn = (list(combo) + ["", "", "默认", -1])[:4]
                 label = "%s / %s / %s(CH%s)" % (
                     band_label(band) if band else "默认频段",
@@ -9817,11 +12012,26 @@ class App(tk.Tk):
                     self.log("[频段快切] FDD↔TDD 跨双工切换 → 强制重建小区"
                              "（duplex 只能在 CELL OFF 后切换）")
                 if retuning and duplex_change:
-                    retune_cell(scpi, cfg, band, bw, earfcn, self.log)
+                    try:
+                        retune_cell(scpi, cfg, band, bw, earfcn, self.log)
+                    except ScpiError as exc:
+                        # 跨双工重建：小区其实已 ON,ADJ，失败只是 UE 没跟上。
+                        # 不立刻终止整轮（旧行为），先等 UE 注册再继续本组合。
+                        _m = str(exc)
+                        if "UE 未重新附着" in _m or "UE 掉线" in _m:
+                            if not self._recover_wait_ue(scpi, cfg, _m):
+                                raise
+                        else:
+                            raise
                     # 重建后必须同步 last_cell：否则下一同频段组合仍以旧频段为
                     # 基准判 duplex_change，被重复误判为跨双工、反复重建小区
                     # （134354.log 中 B34 中/高两信道各多花约 10s 的根因）。
                     last_cell = (band, bw)
+                    # 同步到实例：不重新初始化直接再点【开始测试】时，下一轮
+                    # 必须以小区**当前实际**所在 (band,bw) 为起点。只用 init
+                    # 时的旧值会让首组合误判「仅换信道」，漏掉 BAND/BW 重配 →
+                    # 在错误频段上改 CHAN，仪器拒绝或产出无效数据。
+                    self.cell_actual = (band, bw)
                 elif retuning:
                     if not try_fast_retune(scpi, cfg, band, bw, earfcn, self.log,
                                            last_cell=last_cell):
@@ -9831,8 +12041,18 @@ class App(tk.Tk):
                         if _st_at:
                             self.log("[切换] AT 强制重注册已恢复（%s），跳过小区重建" % _st_at)
                         else:
-                            retune_cell(scpi, cfg, band, bw, earfcn, self.log)
+                            try:
+                                retune_cell(scpi, cfg, band, bw, earfcn, self.log)
+                            except ScpiError as exc:
+                                _m = str(exc)
+                                if "UE 未重新附着" in _m or "UE 掉线" in _m:
+                                    if not self._recover_wait_ue(scpi, cfg, _m):
+                                        raise
+                                else:
+                                    raise
                     last_cell = (band, bw)
+                    # 同上：热切/重建后小区已在新频段，写回实例供下一轮使用
+                    self.cell_actual = (band, bw)
                 else:
                     if band:
                         cmd = "CONF:LTE:SIGN:BAND %s" % band
@@ -9888,8 +12108,11 @@ class App(tk.Tk):
                         ensure_registered(scpi, self.log)
                     except ScpiError as exc:
                         self.log("[中止] 组合 %d/%d 测前 UE 未注册：%s" % (idx, total, exc))
-                        self.msg_queue.put(("measure_failed", str(exc)))
-                        return
+                        # 不给"已注册却不继续"的结局：等 UE 回来继续本组合，
+                        # 真正等不到才终止（已完成组合仍由断点/partial 保住）。
+                        if not self._recover_wait_ue(scpi, cfg, str(exc)):
+                            self.msg_queue.put(("measure_failed", str(exc)))
+                            return
 
                 # === 测试场景（TX/RX 公用）===
                 # 选 Pmax / Pmin / Pmax+Pmin 后，TX 与 RX 指标都在该功率档下测。
@@ -9942,11 +12165,15 @@ class App(tk.Tk):
                             # 循环前快照：UE 处于满功率发射（TX 指标刚测完），
                             # 记作 Pmax 档电流。low/both 模式还需要 Pmin 档电流，
                             # 在 low 档灵敏度测完后再采一次（见循环内）。
-                            mode = cfg.get("sens_power_mode", "high")
-                            if mode == "both":
+                            # 注意用独立变量名：这段的 mode 原来直接覆盖了上面的
+                            # 测试场景 mode（power_scenario），一旦两个键不再同步，
+                            # 下面两处 `mode == "both"` 判断会静默失效（Pmin 档
+                            # TX 不再补测），排查起来极隐蔽。
+                            _psu_mode = cfg.get("sens_power_mode", "high")
+                            if _psu_mode == "both":
                                 data["psu_high"] = snap
                                 data["psu_low"] = None  # 待 low 档后采
-                            elif mode == "low":
+                            elif _psu_mode == "low":
                                 # 循环前先存一份作为兜底（low 档是循环内唯一档），
                                 # low 档后采到 psu_low 会覆盖掉
                                 data["psu"] = snap
@@ -9998,6 +12225,84 @@ class App(tk.Tk):
                                      (idx, total, pm, exc))
                             self.msg_queue.put(("measure_failed", str(exc)))
                             return
+                        if not sens:
+                            # 【空值重扫】该档一点数据都没拿到。真机 173610/175534.log
+                            # 共 18 例，**全部落在 Pmax 档**：组合第一档，EBLer 首点
+                            # 返回 19,INV,... 无统计块，同一电平重测一次仍 INV，扫描
+                            # 以「无有效强边界可定界」直接 break，这一档永久空值
+                            # （Excel 里表现为 Sens@Pmax 橙色，Pmin 正常）。
+                            # 收尾阶段已把 RS EPRE 拉回强信号、UE 也已重附着，此时
+                            # 丢掉整档数据没有道理 —— 确认 UE 在线后从头重扫一次；
+                            # 仍失败才保留空值。
+                            self.log("[灵敏度重试] 组合 %d/%d 功率档=%s 本次无有效数据"
+                                     "（首点无统计块/UE 掉线）→ 确认 UE 在线后重扫一次"
+                                     % (idx, total, pm))
+                            _ue_ok = True
+                            try:
+                                ensure_registered(scpi, self.log)
+                            except ScpiError as _re:
+                                _rs = at_recover_ue(scpi, cfg, self.log)
+                                if not _rs:
+                                    # 第三级兜底：AT 不可用/无效时重建小区。真机
+                                    # 18:46 那轮 AT 口配成 COM1，6 次 AT 恢复全部
+                                    # 落空，而这些档本来重建小区就能救回来 ——
+                                    # 「等 UE 回来 + 重建小区后重扫」才算真正兜住。
+                                    if band and bw:
+                                        self.log("[灵敏度重试] AT 恢复未生效（%s）"
+                                                 "→ 重建小区 %s/%s 后再重扫"
+                                                 % (_re, band_label(band), bw_label(bw)))
+                                        _ue_ok = False
+                                        _cell_switched = False
+                                        try:
+                                            retune_cell(scpi, cfg, band, bw, earfcn,
+                                                        self.log)
+                                            _cell_switched = True
+                                            _ue_ok = True
+                                        except ScpiError as _rte:
+                                            _m = str(_rte)
+                                            if "UE 未重新附着" in _m or "UE 掉线" in _m:
+                                                # 小区已按新参数 ON,ADJ，只是 UE 没跟上：
+                                                # 先等注册，再决定是否放弃本档
+                                                _cell_switched = True
+                                                _ue_ok = self._recover_wait_ue(
+                                                    scpi, cfg, _m)
+                                            if not _ue_ok:
+                                                self.log("[灵敏度重试] 重建小区后 UE 仍未"
+                                                         "注册（%s），跳过重扫，保留空值"
+                                                         % _m)
+                                        if _cell_switched:
+                                            # 小区已经切过去了：同步基准，否则下一个
+                                            # 组合会按旧 (band,bw) 误判「仅换信道」
+                                            last_cell = (band, bw)
+                                            self.cell_actual = (band, bw)
+                                    else:
+                                        _ue_ok = False
+                                        self.log("[灵敏度重试] UE 未能恢复（%s）且无明确"
+                                                 "频段/带宽可重建，跳过重扫，保留空值"
+                                                 % _re)
+                            if _ue_ok:
+                                # 重扫前先确保是连接态：只有 ATT 时 EBLer 拿不到块，
+                                # 直接重扫等于白跑一趟（已 CEST 则零开销返回）
+                                ensure_connected(scpi, self.log, timeout=8.0)
+                                try:
+                                    sens = measure_sensitivity(
+                                        scpi, cfg, enabled, self.log,
+                                        band=band, bw=bw, hotspot=None,
+                                        theory_seed=refsens_epre_for(band, bw),
+                                        power_mode=pm, force_warmup=True)
+                                except ScpiError as _re:
+                                    # 链路已断（对端关闭/连续查询失败）：这不是
+                                    # 「这一档没测到」，继续往下跑只会把本组合记成
+                                    # 已完成（灵敏度空值）再空耗下一个组合，必须终止
+                                    if isinstance(_re, ScpiDisconnected):
+                                        raise
+                                    self.log("[灵敏度重试] 重扫异常：%s" % _re)
+                                    sens = None
+                                if sens:
+                                    self.log("[灵敏度重试] 重扫成功（该档数据已补齐）")
+                                else:
+                                    self.log("[灵敏度重试] 重扫仍无有效数据，"
+                                             "保留空值（Excel 橙色，需人工复核）")
                         if sens:
                             # pm=="high" 永远写入 data["sensitivity"]（大功率列），
                             # pm=="low"  永远写入 data["sensitivity_low"]（小功率列）。
@@ -10055,6 +12360,10 @@ class App(tk.Tk):
                                         data["mod_avg_low"] = _low_meas["mod_avg"]
                                     if _low_meas.get("aclr"):
                                         data["aclr_low"] = _low_meas["aclr"]
+                            except ScpiDisconnected:
+                                # 链路已断：本组合的 Pmin 档数据不可能再测到，
+                                # 若吞掉就会把半套数据当"已完成"落进断点
+                                raise
                             except Exception:
                                 pass  # low 档重测失败不影响 high 档已有结果
                         # 切到下一功率档前，把电平拉回强信号，避免弱信号切档掉线
@@ -10123,6 +12432,8 @@ class App(tk.Tk):
                                     data["psu_low"] = _psu_low2
                             except Exception:
                                 pass
+                    except ScpiDisconnected:
+                        raise
                     except Exception as exc:
                         self.log("[功率重测] ⚠️ Pmin 档 TX 补测失败：%s，@Pmin 列留空"
                                  % exc)
@@ -10142,7 +12453,8 @@ class App(tk.Tk):
                 # 崩溃都不丢进度"的关键——13 小时那次的教训就是只在收尾导出。
                 self._save_run_checkpoint(cfg, idx, total, items, sens_hotspots)
                 # 同步保存：让已完成的结果随时能打开查看，不必等整轮跑完
-                # （txt 每组合刷新；xlsx 按 partial_every / partial_interval 限频）
+                # （txt 按 partial_txt_every/partial_txt_interval 限频；
+                #   xlsx 按 partial_every / partial_interval 限频）
                 self._write_snapshot(cfg, items, _start_dt)
 
                 # --- 每列独立 FAIL 判定（单元格级标红，不再整行标红）---
@@ -10154,6 +12466,10 @@ class App(tk.Tk):
                 # payload = (wide_list, fail_flags_list) —— 每个单元格独立红/不红
                 self.msg_queue.put(("row", (wide[:self.wide_col_count], _fail_flags)))
 
+            # === 用户点【暂停】/【停止】：按中断收尾，不导出正式报告 ===
+            if _stopped:
+                self._finish_stopped(items, _start_dt, cfg, total, _stopped)
+                return
             # 汇总有效性：若勾选了 CMW 射频指标却全部无效 → UE 未注册/未发射
             rf_enabled = bool(enabled & {"maxpower", "aclr", "evm", "freqerr"})
             any_valid = any((it["data"].get("valid", True)) for it in items)
@@ -10191,10 +12507,21 @@ class App(tk.Tk):
             if ok:
                 clear_checkpoint()
                 self._cleanup_snapshots()   # 正式报告已出，过程中的快照不再需要
-                self.log("[断点续测] 本轮已全部完成并导出，断点已清除")
+                self.log("[断点] 本轮已全部完成并导出，断点已清除")
             else:
-                self.log("[断点续测] ⚠️ 导出失败，断点保留：重启工具后可再跑一次重新导出")
+                self.log("[断点] ⚠️ 导出失败，断点保留：重启工具后可再跑一次重新导出")
             self.msg_queue.put(("result", result))
+        except RunStopped as _rs:
+            # 在长等待里（等 UE 注册、切频段后重附着）点了暂停/停止：这不是故障，
+            # 走同一条中断收尾，绝不能弹 traceback 让人以为工具崩了。
+            try:
+                self._finish_stopped(locals().get("items") or [],
+                                     locals().get("_start_dt"),
+                                     locals().get("cfg") or {},
+                                     locals().get("total") or 0,
+                                     _rs.mode or "stop")
+            except Exception as _e:
+                self.log("[中断] 收尾失败：%s" % _e)
         except Exception as exc:
             tb = traceback.format_exc()
             # 真机事故（LTE_20261126_195411）：连续跑 13.4 小时、完成 1629/7096
@@ -10211,17 +12538,26 @@ class App(tk.Tk):
             # 断点已在每个组合结束时落盘：重启工具会自动从下一个组合接着测
             _n_done = len(locals().get("items") or [])
             if _n_done:
-                self.log("[断点续测] 本轮中断，已完成 %d 个组合的断点已保留，"
+                self.log("[断点] 本轮中断，已完成 %d 个组合的断点已保留，"
                          "重启工具会自动接着测" % _n_done)
             else:
-                self.log("[断点续测] 本轮中断时还没有完成的组合，无断点可续")
+                self.log("[断点] 本轮中断时还没有完成的组合，无断点可续")
             self.msg_queue.put(("error", tb))
+        finally:
+            self._live_run = None
 
-    def _export_partial(self, items, start_dt, cfg, exc):
-        """异常中断时导出已完成组合，文件名带 _partial，避免与完整结果混淆。"""
+    def _export_partial(self, items, start_dt, cfg, exc=None, reason=None):
+        """中断时导出已完成组合，文件名带 _partial，避免与完整结果混淆。
+
+        exc = 异常（异常路径）；reason = 文本（用户点【停止】这种非异常路径）。
+        路径与过程中的同步快照相同，因此停止时这份「带明细的完整版」会覆盖
+        那份限频生成的快照，用户打开看到的就是最新全量数据。
+        """
         now = datetime.datetime.now()
         sdt = start_dt or now
         secs = max(0.0, (now - sdt).total_seconds())
+        if not reason:
+            reason = ("%s: %s" % (type(exc).__name__, exc)) if exc else "中断"
         result = {
             "time": now.isoformat(timespec="seconds"),
             "start_time": sdt.isoformat(timespec="seconds"),
@@ -10230,16 +12566,86 @@ class App(tk.Tk):
             "elapsed_str": _fmt_elapsed(secs),
             "cfg": cfg, "items": items, "all_invalid": False,
             "interrupted": True,
-            "interrupt_reason": "%s: %s" % (type(exc).__name__, exc),
+            "interrupt_reason": reason,
         }
         os.makedirs(RESULT_DIR, exist_ok=True)
         stamp = getattr(self, "run_stamp", None) or now.strftime("%Y%m%d_%H%M%S")
         xlsx = os.path.join(RESULT_DIR, "LTE_%s_partial.xlsx" % stamp)
         txt = os.path.join(RESULT_DIR, "LTE_%s_partial.txt" % stamp)
         ok, err = export_results(result, xlsx, txt)
-        self.log("[导出] 中途异常，已把完成 %d 个组合导到 %s%s"
-                 % (len(items), os.path.basename(xlsx),
+        self.log("[导出] %s，已把完成 %d 个组合导到 %s%s"
+                 % ("中途异常" if exc else "本轮中断", len(items),
+                    os.path.basename(xlsx),
                     "" if ok else "（失败：%s）" % err))
+
+    def _finish_stopped(self, items, start_dt, cfg, total, mode):
+        """【暂停】/【停止】的统一收尾：报进度、按需导 partial、回状态给界面。
+
+        - 暂停：只停线程，不导出（断点与过程中快照已是最新），仪表保持连接，
+          点【开始测量】直接从断点续（_paused 让 start_measurement 不再询问）。
+        - 停止：额外导一份带明细的 *_partial 报告，断点同样保留，可稍后续测。
+        """
+        items = list(items or [])
+        _done = len(items)
+        total = int(total or 0)
+        _label = "暂停" if mode == "pause" else "停止"
+        if _done:
+            self.log("[%s] 本轮已%s：完成 %d/%d 个组合，断点已保存"
+                     "（点【开始测量】可从第 %d 个组合继续，不用重新初始化）"
+                     % (_label, _label, _done, total, _done + 1))
+        else:
+            self.log("[%s] 本轮%s时还没有完成的组合，无断点可续" % (_label, _label))
+        if mode != "pause" and _done:
+            try:
+                self._export_partial(items, start_dt, cfg,
+                                     reason="用户点击【停止】结束本轮")
+            except Exception as _e:
+                self.log("[导出] 停止时导出 partial 失败：%s" % _e)
+        self.msg_queue.put(("run_stopped",
+                            {"mode": mode, "done": _done, "total": total}))
+
+    def _export_live_recovery(self, reason):
+        """关窗口/进程退出时，把内存里已完成的组合导成带图 xlsx。
+
+        内存 items 比 jsonl 更新（最后一条可能还没 flush），所以优先用它；
+        worker 还没建立 _live_run 时退回断点重建。文件名带 _recovered，
+        与正式报告、_partial 快照都不冲突，重复关闭只会覆盖同名文件。
+        """
+        live = getattr(self, "_live_run", None)
+        if not live:
+            return export_checkpoint_report(reason, log=self.log)
+        snapshot = list(live.get("items") or [])
+        if not snapshot:
+            return None
+        cfg = live.get("cfg") or {}
+        now = datetime.datetime.now()
+        sdt = live.get("start") or now
+        secs = max(0.0, (now - sdt).total_seconds())
+        result = {
+            "time": now.isoformat(timespec="seconds"),
+            "start_time": sdt.isoformat(timespec="seconds"),
+            "end_time": now.isoformat(timespec="seconds"),
+            "elapsed_sec": round(secs, 1),
+            "elapsed_str": _fmt_elapsed(secs),
+            "cfg": cfg, "items": snapshot, "all_invalid": False,
+            "interrupted": True, "interrupt_reason": reason,
+        }
+        os.makedirs(RESULT_DIR, exist_ok=True)
+        stamp = live.get("stamp") or now.strftime("%Y%m%d_%H%M%S")
+        xlsx = os.path.join(RESULT_DIR, "LTE_%s_recovered.xlsx" % stamp)
+        txt = os.path.join(RESULT_DIR, "LTE_%s_recovered.txt" % stamp)
+        try:
+            ok, err = export_results(result, xlsx, txt)
+        except Exception as exc:
+            ok, err = False, str(exc)
+        self._recovery_written = True
+        try:
+            self.log("[导出] %s：已把完成 %d 个组合导到 %s%s"
+                     % (reason, len(snapshot), os.path.basename(xlsx),
+                        "" if ok else "（失败：%s）" % err))
+        except Exception:
+            pass
+        return xlsx if ok else None
 
     # ---------------- 过程中同步保存 ----------------
     def _snapshot_paths(self):
@@ -10259,15 +12665,56 @@ class App(tk.Tk):
             except Exception:
                 pass
 
+    # 孤儿快照的判定阈值：2 小时没被写过就一定不是"正在跑的那一轮"
+    # （正常跑动时 txt 每 5 个组合 / 120s 必刷一次，xlsx 每 50 个组合 / 600s）
+    ORPHAN_PARTIAL_HOURS = 2
+
+    def _cleanup_orphan_snapshots(self):
+        """删掉不属于本轮的历史 *_partial 残留，返回删除个数。
+
+        续测/重测每次都生成新 stamp，上一轮的 LTE_<旧stamp>_partial.* 不会
+        再被 _cleanup_snapshots 认领，会一直堆在 result\\ 里与正式报告混在一起。
+        这里在新一轮开始时统一扫一遍；带 mtime 保护（默认 2 小时），
+        避免误删另一实例正在写的文件。
+        """
+        stamp = getattr(self, "run_stamp", "") or ""
+        try:
+            names = sorted(os.listdir(RESULT_DIR))
+        except Exception:
+            return 0
+        cutoff = time.time() - self.ORPHAN_PARTIAL_HOURS * 3600
+        removed = []
+        for n in names:
+            if not n.startswith("LTE_") or "_partial." not in n:
+                continue
+            if stamp and n.startswith("LTE_%s_partial." % stamp):
+                continue           # 本轮自己的文件
+            p = os.path.join(RESULT_DIR, n)
+            try:
+                if not os.path.isfile(p) or os.path.getmtime(p) >= cutoff:
+                    continue       # 可能是别的实例正在写
+                os.remove(p)
+                removed.append(n)
+            except Exception:
+                pass
+        if removed:
+            _show = "、".join(removed[:5]) + ("…" if len(removed) > 5 else "")
+            self.log("[同步保存] 清理 %d 个历史 *_partial 残留：%s"
+                     % (len(removed), _show))
+        return len(removed)
+
     def _write_snapshot(self, cfg, items, start_dt, force_xlsx=False):
         """测试过程中同步落盘，让已完成的结果随时能打开。
 
         跑满 7000 个组合要 50 小时，中途任何意外都不该让"已测数据"只存在于
         内部断点里（jsonl 只有工具自己看得懂）。所以：
-          - txt：每次调用都重写（<10ms），每个组合结束就更新，永远是最新的；
+          - txt：全量重写约 10ms，但 7096 行末段接近 1MB，逐组合重写会累计
+            数 GB 写盘 → 按 partial_txt_every 个组合 / partial_txt_interval 秒限频；
           - xlsx：要重建整张表，按"每 N 个组合 / 每 T 秒"限频，避免拖慢测量。
+        停止/暂停/崩溃路径由 _export_partial 直接导出完整 *_partial，不受限频影响。
         两者都不含「灵敏度探底」明细页（7096 组合会到 10 万行，重写要几秒），
-        明细只在跑完的正式导出里给。
+        明细只在跑完的正式导出里给；但 xlsx 快照会带「结果图示」，
+        这样异常关闭时最新一份文件里已经有曲线可看（partial_charts=false 可关）。
         """
         try:
             if not items:
@@ -10291,12 +12738,31 @@ class App(tk.Tk):
             os.makedirs(RESULT_DIR, exist_ok=True)
             xlsx, txt = self._snapshot_paths()
 
-            # ---- txt：每个组合都重写，成本可忽略 ----
-            ok_t, err_t = export_results(result, None, txt, detail=False)
-            if not ok_t and not getattr(self, "_snap_warned_txt", False):
-                self._snap_warned_txt = True
-                self.log("[同步保存] ⚠️ 快照 txt 写入失败：%s（不影响测量，"
-                         "可能文件正被 Excel/记事本占用）" % err_t)
+            # ---- txt：限频重写 ----
+            # 原实现每个组合整表重写一次（7096 行的末段约 1MB → 全会话累计
+            # 数 GB 写盘，对 SSD 是纯浪费）。改为「每 N 个组合 / 每 T 秒」一次：
+            # 断点（jsonl）仍然逐组合落盘，异常退出可续测；*_partial 在
+            # 停止/暂停/崩溃时由 _export_partial 直接导出，不受本限制。
+            try:
+                txt_every = max(1, int(cfg.get("partial_txt_every") or 5))
+            except (TypeError, ValueError):
+                txt_every = 5
+            try:
+                txt_interval = max(5, int(cfg.get("partial_txt_interval") or 120))
+            except (TypeError, ValueError):
+                txt_interval = 120
+            _last_txt = getattr(self, "_snap_txt_ts", None)
+            txt_due = (force_xlsx or _last_txt is None or
+                       len(items) % txt_every == 0 or
+                       (now - _last_txt).total_seconds() >= txt_interval)
+            if txt_due:
+                ok_t, err_t = export_results(result, None, txt, detail=False)
+                if ok_t:
+                    self._snap_txt_ts = now
+                elif not getattr(self, "_snap_warned_txt", False):
+                    self._snap_warned_txt = True
+                    self.log("[同步保存] ⚠️ 快照 txt 写入失败：%s（不影响测量，"
+                             "可能文件正被 Excel/记事本占用）" % err_t)
 
             # ---- xlsx：限频重建 ----
             every = max(1, int(cfg.get("partial_every") or 20))
@@ -10308,7 +12774,12 @@ class App(tk.Tk):
                 return True
 
             tmp = xlsx + ".tmp"
-            ok_x, err_x = export_results(result, tmp, txt, detail=False)
+            # 快照也带「结果图示」：工具被强杀/掉电时，最后一份 xlsx 里已经有曲线，
+            # 不用等下次启动重建。可用 partial_charts=false 关掉（图多时略慢）。
+            _want_charts = str(cfg.get("partial_charts", "true")).strip().lower() \
+                not in ("false", "0", "no", "off")
+            ok_x, err_x = export_results(result, tmp, txt, detail=False,
+                                         charts=_want_charts)
             if ok_x:
                 try:
                     os.replace(tmp, xlsx)
@@ -10343,18 +12814,35 @@ class App(tk.Tk):
         """每测完一个组合落一次断点：明细追加 + meta 原子写。
 
         明细（.items.jsonl）只追加本次新增的组合，写入量与组合数成正比；
-        meta 只存 stamp/进度/指纹/热点等小字段，整写成本恒定。
-        两者都是"宁可少记一点，也不会记错"：meta 落后 → 读时按 done 截断重测 1 个；
+        meta 只存 stamp/进度/指纹/热点等小字段，整写成本恒定；组合表本身
+        （唯一「全程不变」的大块数据）放独立 combos 文件，只在开跑时写一次。
+        三者都是"宁可少记一点，也不会记错"：meta 落后 → 读时按 done 截断重测 1 个；
         明细比 meta 短 → 以实际条数为准，绝不把没落盘的组合当成已完成。
         """
+        # 指纹只在开跑时算一次（对 7096 个组合做 json+sha1 约 5~8ms，
+        # 每组合重算是纯浪费）；cfg 在测量期间不会被改，缓存安全。
+        _fp = getattr(self, "_run_fp", "") or resume_fingerprint(cfg)
+        if not getattr(self, "_run_fp", ""):
+            self._run_fp = _fp
+        # 组合表：内容全程不变，摘要只在第一次算（之后连 stat 都省掉解析开销），
+        # 每组合调用一次也只产生一次实际写盘。
+        _ckey = write_checkpoint_combos(cfg.get("combos") or [],
+                                        key=getattr(self, "_run_combos_key", "") or "")
+        if _ckey:
+            self._run_combos_key = _ckey
         st = {
             "version": CHECKPOINT_VERSION,
             "stamp": getattr(self, "run_stamp", "") or "",
             "created_at": self._run_created_at or "",
             "updated_at": datetime.datetime.now().isoformat(timespec="seconds"),
-            "cfg_key": resume_fingerprint(cfg),
-            "combos": [list(c) for c in cfg["combos"]],
+            "cfg_key": _fp,
+            # 组合表已拆到独立文件，这里只留校验摘要（旧格式的 "combos" 字段
+            # 仍能被 read_checkpoint 读取，向前兼容）
+            "combos_key": _ckey,
             "total": int(total), "done": int(done),
+            # 完整配置去掉 combos（combos 在独立文件）：异常退出后可据此
+            # 重建一份带指标列/图表的标准 xlsx，而不只是工具内部格式的 jsonl
+            "cfg_slim": {k: v for k, v in cfg.items() if k != "combos"},
             # tuple 键（band,bw,pm,path）在 JSON 里必须转成列表，读回再还原
             "hotspots": [[list(k), v] for k, v in hotspots.items()],
             "summary": {
@@ -10374,12 +12862,12 @@ class App(tk.Tk):
                 self._ckpt_items_written = len(items)
             elif not self._ckpt_warned:
                 self._ckpt_warned = True
-                self.log("[断点续测] ⚠️ 断点明细写入失败（目录只读/磁盘满/被占用？）："
+                self.log("[断点] ⚠️ 断点明细写入失败（目录只读/磁盘满/被占用？）："
                          "本次若中断将无法续测，请检查 %s"
                          % os.path.dirname(checkpoint_path()))
         if not write_checkpoint_meta(st) and not self._ckpt_warned:
             self._ckpt_warned = True
-            self.log("[断点续测] ⚠️ 断点进度写入失败（目录只读/磁盘满？）："
+            self.log("[断点] ⚠️ 断点进度写入失败（目录只读/磁盘满？）："
                      "本次若中断将无法续测，请检查 %s"
                      % os.path.dirname(checkpoint_path()))
 
@@ -10388,8 +12876,9 @@ class App(tk.Tk):
         items = st.get("items") or []
         if not items:
             return
-        self._set_status("断点续测：回填已完成 %d 行…" % len(items))
-        self.log("[断点续测] 回填 %d 个已完成组合到结果表" % len(items))
+        _tag = "暂停续测" if getattr(self, "_resume_src", "") == "pause" else "断点续测"
+        self._set_status("%s：回填已完成 %d 行…" % (_tag, len(items)))
+        self.log("[%s] 回填 %d 个已完成组合到结果表" % (_tag, len(items)))
         for i, it in enumerate(items, 1):
             wide = list(it.get("wide") or [])
             vals = wide[:self.wide_col_count]
@@ -10440,7 +12929,7 @@ class App(tk.Tk):
         return None
 
     def _auto_resume_check(self):
-        """启动后自动发现断点：配置一致就倒计时自动续测，不一致只提示不跑。"""
+        """启动后自动发现断点：配置一致就弹窗让用户选（不自动开跑），不一致只提示。"""
         st = read_checkpoint()
         if not st:
             return
@@ -10483,15 +12972,17 @@ class App(tk.Tk):
                 "与断点不同。\n\n为避免两种口径的数据混在一份报告里，本次未自动续测。\n"
                 "点【开始测量】会提示从头测。" % (st["done"], st["total"]))
             return
-        try:
-            delay = int(float(self.cfg_loaded.get("auto_resume_delay", "10") or 10))
-        except (TypeError, ValueError):
-            delay = 10
-        delay = max(0, min(120, delay))
-        self._offer_resume(st, delay)
+        # 不再倒计时自动开跑：旧版 10s 后直接初始化 + 接着测，用户还没看清
+        # 就跑了（还常常来不及改勾选）。现在弹窗等用户明确选择。
+        self._offer_resume(st)
 
-    def _offer_resume(self, st, delay):
-        """非模态倒计时窗：delay 秒后自动初始化并续测，期间可取消。"""
+    def _offer_resume(self, st):
+        """启动发现断点 → 弹窗等用户明确选择，**不再倒计时自动开跑**。
+
+        旧版 delay 秒后自动初始化 + 接着测，用户经常还没看清就跑了（想改勾选
+        也来不及），只能关工具。现在三个选项：继续续测 / 从头重新测 / 稍后再说；
+        右上角 X 与 Esc 等同「稍后再说」，绝不默默开始。
+        """
         _sum = st.get("summary") or {}
         _base = ("检测到上次未完成的测试：\n\n"
                  "运行：%s\n进度：%d / %d 个组合（%d%%）\n"
@@ -10505,82 +12996,102 @@ class App(tk.Tk):
                     st.get("updated_at") or "?"))
         try:
             win = tk.Toplevel(self)
-            win.title("断点续测")
+            win.title("发现未完成的测试")
             win.transient(self)
             win.resizable(False, False)
-            lab = tk.Label(win, text=_base, justify="left", padx=18, pady=12)
+            lab = tk.Label(win, text=_base + "\n请选择接下来的操作（不会自动开始）：",
+                           justify="left", padx=18, pady=12)
             lab.pack()
             bar = ttk.Frame(win)
             bar.pack(pady=(0, 12))
-            state = {"left": delay, "job": None}
 
-            def _cancel_timer():
-                if state["job"]:
-                    try:
-                        self.after_cancel(state["job"])
-                    except Exception:
-                        pass
-                    state["job"] = None
-
-            def _cancel():
-                _cancel_timer()
+            def _close():
+                try:
+                    win.grab_release()
+                except Exception:
+                    pass
                 try:
                     win.destroy()
                 except Exception:
                     pass
-                self.log("[断点续测] 已取消自动续测（断点保留，点【开始测量】可手动继续）")
 
-            def _tick():
-                state["job"] = None
-                try:
-                    if not win.winfo_exists():
-                        return
-                except Exception:
-                    return
-                if state["left"] <= 0:
-                    try:
-                        win.destroy()
-                    except Exception:
-                        pass
-                    self._finish_resume_offer(st)
-                    return
-                lab.config(text=_base + "\n%d 秒后自动开始续测…" % state["left"])
-                state["left"] -= 1
-                state["job"] = self.after(1000, _tick)
+            def _resume_now():
+                _close()
+                self._finish_resume_offer(st)
 
-            def _now():
-                _cancel_timer()
-                state["left"] = 0
-                _tick()
+            def _start_over():
+                _close()
+                self._start_over_now()
 
-            ttk.Button(bar, text="现在继续", width=10, command=_now).pack(side="left", padx=6)
-            ttk.Button(bar, text="取消", width=8, command=_cancel).pack(side="left", padx=6)
+            def _later():
+                _close()
+                self.log("[断点续测] 已选择稍后再说：断点保留（%d/%d），"
+                         "点【开始测量】可继续" % (st["done"], st["total"]))
+                self._set_status("发现未完成的测试（%d/%d），断点已保留 —— "
+                                 "点【开始测量】继续" % (st["done"], st["total"]))
+
+            ttk.Button(bar, text="继续续测", width=12,
+                       command=_resume_now).pack(side="left", padx=6)
+            ttk.Button(bar, text="从头重新测", width=12,
+                       command=_start_over).pack(side="left", padx=6)
+            ttk.Button(bar, text="稍后再说", width=10,
+                       command=_later).pack(side="left", padx=6)
+            # 关窗口 / Esc = 稍后再说；回车 = 继续续测
+            win.protocol("WM_DELETE_WINDOW", _later)
+            win.bind("<Return>", lambda _e: _resume_now())
+            win.bind("<Escape>", lambda _e: _later())
             win.update_idletasks()
             cx = self.winfo_rootx() + self.winfo_width() // 2
             cy = self.winfo_rooty() + self.winfo_height() // 2
             win.geometry("+%d+%d" % (max(0, cx - win.winfo_reqwidth() // 2),
                                      max(0, cy - win.winfo_reqheight() // 2)))
-            _tick()
+            # 模态：必须明确选一项，避免误点主界面按钮后在"没初始化"状态开跑
+            try:
+                win.grab_set()
+            except Exception:
+                pass
+            win.focus_set()
         except Exception as exc:
-            # GUI 出问题也不能让自动续测彻底失效：退化成"立即继续"
-            self.log("[断点续测] 倒计时窗口创建失败（%s），立即自动续测" % exc)
-            self.after(200, lambda: self._finish_resume_offer(st))
+            # 弹窗做不出来时**不能**再自动开跑（这正是用户要取消的行为）：
+            # 只提示断点还在，由用户手动点【开始测量】
+            self.log("[断点续测] 弹窗创建失败（%s）；断点保留，"
+                     "点【开始测量】可手动继续" % exc)
+
+    def _start_over_now(self):
+        """「从头重新测」：丢弃断点，按当前勾选从第 1 个组合开跑。
+
+        还没初始化就先初始化，初始化完成后由 _autostart_after_init 自动开测
+        （否则用户还要再点一次【初始化仪表】+【开始测量】）。
+        """
+        clear_checkpoint()
+        self._paused = False
+        self._resume_pending = None
+        self._resume_start_idx = 0
+        self.log("[断点续测] 用户选择从头重新测：旧断点已丢弃")
+        if self.busy:
+            return
+        if self.initialized:
+            self.start_measurement()
+        else:
+            self._autostart_after_init = True
+            self.initialize()
 
     def _finish_resume_offer(self, st):
-        """倒计时结束：再校验一次配置（期间用户可能改过），然后自动开跑。"""
+        """用户点了【继续续测】：再校验一次配置（可能刚改过勾选），然后开跑。"""
         if self.busy:
-            self.log("[断点续测] 当前有操作进行中，跳过自动续测（断点保留）")
+            self.log("[断点续测] 当前有操作进行中，跳过续测（断点保留）")
             return
         try:
             cfg_now = self._read_cfg()
         except ValueError as exc:
-            self.log("[断点续测] 配置不完整（%s），跳过自动续测（断点保留）" % exc)
+            self.log("[断点续测] 配置不完整（%s），跳过续测（断点保留）" % exc)
             return
         if resume_fingerprint(cfg_now) != st.get("cfg_key"):
-            self.log("[断点续测] 倒计时期间配置已变更，跳过自动续测（断点保留）")
+            self.log("[断点续测] 选择期间配置已变更，跳过续测（断点保留）")
             self._show_auto_notice(
-                "已跳过自动续测",
-                "配置在倒计时期间发生变化，本次不自动续测。\n"
+                "已跳过续测",
+                "配置刚被改过（频段/带宽/指标/场景/RF口/门限与断点不同），"
+                "本次不接着测。\n"
                 "断点已保留：点【开始测量】会询问是否继续。")
             return
         self._begin_resume(st)
@@ -10647,11 +13158,26 @@ class App(tk.Tk):
 
     # ---------------- 队列轮询 ----------------
     def _poll_queue(self):
+        _n = 0                      # 本轮已处理条数（见 POLL_BATCH_MAX）
         try:
-            while True:
+            while _n < POLL_BATCH_MAX:
                 kind, payload = self.msg_queue.get_nowait()
+                _n += 1
                 if kind == "log":
                     self._log_direct(payload)
+                    continue
+                if kind == "at_breaker":
+                    # AT 口连续零回显 → 已熔断：日志 + 红字状态栏 + 非模态提示。
+                    # 不弹模态框：测量还在跑，不能让人工确认卡住主线程。
+                    _txt = str(payload or "")
+                    self.log("[AT熔断] " + _txt)
+                    try:
+                        self.status_label.config(style="Alert.TLabel")
+                    except Exception:
+                        pass
+                    self._set_status("⚠️ AT 口不可用（已熔断）：本轮掉线将直接重建小区")
+                    self._show_auto_notice("AT 口无响应 — 已熔断本轮 AT 尝试",
+                                           _txt, ms=8000)
                     continue
                 if kind == "row":
                     # 测量结果实时逐行显示（过程消息，不解除 busy）
@@ -10681,6 +13207,13 @@ class App(tk.Tk):
                         self.at_port_cb.config(values=vals)
                         if manual and suggest:
                             self.at_port_var.set(suggest)     # 显式检测 → 重选推荐口
+                            # 用户点【检测】往往正是因为 AT 不起作用：清掉熔断，
+                            # 让新的 AT 口重新参与自动恢复；状态栏也恢复正常配色。
+                            at_breaker_reset(self.log, "重新检测 AT 口")
+                            try:
+                                self.status_label.config(style="TLabel")
+                            except Exception:
+                                pass
                         elif cur and cur in vals:
                             pass                              # 保持用户/上次选择
                         elif suggest:
@@ -10704,8 +13237,28 @@ class App(tk.Tk):
                     except Exception:
                         pass
                     continue
+                if kind in ("ue_wait", "ue_reg"):
+                    # UE 注册状态只刷指示灯（可能来自初始化后的后台监视，也可能
+                    # 来自开测前的等待），不能改 busy/按钮状态，否则会把刚点下的
+                    # 测量误判为结束。
+                    if kind == "ue_reg":
+                        self._set_conn_text(
+                            "● 已连接｜UE 已注册(%s)" % payload, "#2e7d32")
+                    else:
+                        self._set_conn_text(
+                            "● 已连接｜等待 UE 注册(%s)" % payload, "#e67e22")
+                        if self.busy:
+                            self._set_status("等待 UE 注册…")
+                    continue
+                _was_busy = self.busy
                 self.busy = False
                 self._set_busy(False)
+                if _was_busy:
+                    # 本轮结束：刷新摘要，去掉「本轮测量已锁定」提示
+                    try:
+                        self._refresh_band_bw_summary()
+                    except Exception:
+                        pass
                 if kind == "init_done":
                     self.initialized = True
                     self._set_status(payload)
@@ -10718,6 +13271,11 @@ class App(tk.Tk):
                     if _st:
                         self._resume_pending = None
                         self.after(400, lambda s=_st: self.start_measurement(resume=s))
+                    elif getattr(self, "_autostart_after_init", False):
+                        # 用户在断点弹窗里选了「从头重新测」：初始化完成后直接开跑
+                        self._autostart_after_init = False
+                        self.log("[断点续测] 初始化完成，按当前设置从第 1 个组合开测")
+                        self.after(400, self.start_measurement)
                 elif kind == "result":
                     self._show_result(payload)
                 elif kind == "measure_failed":
@@ -10725,12 +13283,42 @@ class App(tk.Tk):
                     self._set_status("测量中止：CMW 上行测量无有效结果")
                     self.log("[测量中止] " + payload)
                     messagebox.showerror("测量中止 — 上行信号无效（见 Reliability 诊断）", payload)
+                elif kind == "run_stopped":
+                    # 用户点了【暂停】/【停止】：不是故障，只回状态，不弹错误框
+                    _info = payload or {}
+                    _mode = _info.get("mode") or "stop"
+                    _done = int(_info.get("done") or 0)
+                    _total = int(_info.get("total") or 0)
+                    if _mode == "pause":
+                        self._paused = True
+                        # 重设一次按钮：暂停后【暂停】按钮变【继续】并可用
+                        self._set_busy(False)
+                        self._set_status("已暂停：完成 %d/%d 个组合 —— 点"
+                                         "【继续】接着测（不用重新初始化）"
+                                         % (_done, _total))
+                    else:
+                        self._paused = False
+                        # 重设一次按钮：停止后【暂停】按钮回到置灰的初始文案
+                        # （上面通用的 _set_busy(False) 还是按「暂停中」算的）
+                        self._set_busy(False)
+                        self._set_status("已停止：完成 %d/%d 个组合，已存断点"
+                                         "与 *_partial 报告" % (_done, _total))
+                    if _was_busy:
+                        try:
+                            self._refresh_band_bw_summary()
+                        except Exception:
+                            pass
                 else:
                     if self._resume_pending:
                         self.log("[断点续测] 自动续测失败（见上方错误），断点仍保留；"
                                  "修好仪表/UE 后点【开始测量】可继续")
                         self._resume_pending = None
                         self._resume_start_idx = 0
+                    # 初始化失败就别再挂着「从头重新测」的自动开跑标记，
+                    # 否则用户下次手动点【初始化仪表】成功后会被意外开测
+                    if getattr(self, "_autostart_after_init", False):
+                        self._autostart_after_init = False
+                        self.log("[断点续测] 初始化失败，已取消「从头重新测」的自动开测")
                     self._set_status("出错，详见日志")
                     self.log("[错误]\n" + payload)
                     messagebox.showerror("操作失败", payload[-800:])
@@ -10749,7 +13337,12 @@ class App(tk.Tk):
             self._maybe_reload_config()
         except Exception:
             pass
-        self.after(80, self._poll_queue)
+        # 队列还有积压就 10ms 后再来一轮，否则回到 80ms 常规节奏
+        try:
+            _backlog = not self.msg_queue.empty()
+        except Exception:
+            _backlog = False
+        self.after(10 if _backlog else 80, self._poll_queue)
 
     # ---------------- Frame+Label 网格结果表（单元格级标红） ----------------
     # 每个单元格是独立 ttk.Label，FAIL 的单元格单独设红色 foreground。
@@ -10813,7 +13406,6 @@ class App(tk.Tk):
                       self._left_canvas, self._res_canvas):
                 w.bind("<MouseWheel>", self._on_res_mousewheel)
                 w.bind("<Shift-MouseWheel>", self._on_res_mousewheel)
-
         # --- 销毁旧内容并重建 ---
         # 数据行不再使用 frame+Label（每行每列一个控件）：1581 组合 = 3.6 万控件，
         # 插入耗时上百秒；更致命的是 Canvas 内嵌窗口（create_window 的 frame）
@@ -10903,6 +13495,19 @@ class App(tk.Tk):
         self.after_idle(self._update_res_hsb)
         # 重建列会清空数据行，纵向位置回到顶部
         self.after_idle(self._scroll_res_to_top)
+        # 滚轮铺满整个「测试结果」框（表头/左列/滚动条/边框留白），指针停哪都能滚；
+        # 每次重建都铺一遍，因为表头 Frame 等子控件是销毁重建的新对象
+        self._bind_res_wheel(self.res_frame)
+
+    def _bind_res_wheel(self, wgt):
+        """递归把滚轮绑到结果区每个控件上（普通→纵向，Shift→横向）。"""
+        try:
+            wgt.bind("<MouseWheel>", self._on_res_mousewheel)
+            wgt.bind("<Shift-MouseWheel>", self._on_res_mousewheel)
+        except tk.TclError:
+            return
+        for _c in wgt.winfo_children():
+            self._bind_res_wheel(_c)
 
     def _on_res_xscroll(self, first, last):
         self._res_hsb.set(first, last)
@@ -11005,6 +13610,10 @@ class App(tk.Tk):
         for ci in range(n):
             text = "" if vals[ci] is None else str(vals[ci])
             bad = bool(ci < len(flags) and flags[ci])
+            # 空指标值（BLER 统计无效导致该功率档无结果）：整格填红，
+            # 与「超限仅红字」区分，滚到该行一眼就能看出是哪格没数据。
+            missing = ci >= prefix_n and not text.strip()
+            cell_bg = "#ffc7ce" if missing else bg
             if ci < prefix_n:
                 cv, x, w = self._left_canvas, ci * self._prefix_w, self._prefix_w
             else:
@@ -11013,7 +13622,7 @@ class App(tk.Tk):
                 w = self._metric_w
             ids.append((cv, cv.create_rectangle(
                 x + 1, y + 1, x + w - 1, y + RESULT_ROW_H - 1,
-                fill=bg, outline="#d9d9d9")))
+                fill=cell_bg, outline="#d9d9d9")))
             ids.append((cv, cv.create_text(
                 x + w // 2, y + RESULT_ROW_H // 2 + 1, text=text, anchor="center",
                 fill="#d32f2f" if bad else "#333333", font=self._cell_font)))
@@ -11088,12 +13697,18 @@ class App(tk.Tk):
             pass
 
     def _on_res_mousewheel(self, event):
-        """Shift+滚轮 → 水平滚动；普通滚轮 → 垂直滚动（主 Canvas 同步冻结区）。"""
-        _n = int(-event.delta / 120)
+        """Shift+滚轮 → 水平滚动；普通滚轮 → 垂直滚动（主 Canvas 同步冻结区）。
+
+        返回 "break" 阻止 ttk 滚动条等类绑定再滚一次（否则落在滚动条上会双倍跳动）。
+        """
+        steps = wheel_scroll_steps(self._res_canvas, event)
+        if not steps:
+            return "break"
         if event.state & 0x1:  # Shift 按下：横向看更多指标列
-            self._res_canvas.xview_scroll(_n, "units")
+            self._res_canvas.xview_scroll(-steps, "units")
         else:
-            self._res_canvas.yview_scroll(_n, "units")
+            self._res_canvas.yview_scroll(-steps, "units")
+        return "break"
 
     def _append_result_row(self, wide_vals, fail_flags):
         """追加一行数据：写入内存 + 只渲染可视行（Canvas 原生 item，不创建控件）。
@@ -11191,17 +13806,64 @@ class App(tk.Tk):
                 self.run_log.write(" | ".join(str(x) for x in it.get("wide", [])))
 
     # ---------------- 关闭 ----------------
+    def _recover_leftover_checkpoint(self):
+        """启动时若发现上次未跑完的断点，后台重建一份带图的 *_recovered.xlsx。
+
+        针对「掉电/任务管理器强杀」这类来不及执行关闭逻辑的情况：数据本身在
+        jsonl 里没丢，但没人看得懂，这里自动转成正常 xlsx（含结果图示）。
+        与自动续测互不影响：续测仍从断点继续，恢复报告只是给当前已完成部分留档。
+        """
+        try:
+            st = read_checkpoint()
+        except Exception:
+            return
+        if not st or int(st.get("done") or 0) <= 0:
+            return
+        # 已有不比断点旧的恢复报告就不重复生成（每次启动都重建太浪费）
+        try:
+            _rep = os.path.join(RESULT_DIR, "LTE_%s_recovered.xlsx"
+                                % (st.get("stamp") or ""))
+            if os.path.isfile(_rep) and \
+                    os.path.getmtime(_rep) >= os.path.getmtime(checkpoint_path()):
+                return
+        except OSError:
+            pass
+
+        def _job():
+            try:
+                export_checkpoint_report("检测到未完成的断点，启动时恢复", log=self.log)
+            except Exception as exc:
+                try:
+                    self.log("[恢复] 启动恢复报告失败：%s" % exc)
+                except Exception:
+                    pass
+
+        try:
+            threading.Thread(target=_job, daemon=True).start()
+        except Exception:
+            pass
+
     def _on_close(self):
         if self.busy:
-            # 直接关窗口是唯一的中止方式：断点已在每个组合结束时落盘，这里只留痕，
-            # 让用户知道下次启动会自动接着测（而不是以为这轮白跑了）
+            # 直接关窗口是唯一的中止方式：断点已在每个组合结束时落盘。
+            # 这里再补一份带「结果图示」的 *_recovered.xlsx，保证关掉后马上能看
+            # 完成部分的曲线（不必等下次启动、也不必手工读断点）。
+            try:
+                self._set_status("正在导出完成部分的恢复报告…")
+                self.update_idletasks()
+                self._export_live_recovery("测量中关闭工具")
+            except Exception as exc:
+                try:
+                    self.log("[导出] 关闭时应急导出失败：%s" % exc)
+                except Exception:
+                    pass
             try:
                 _st = read_checkpoint()
                 if _st:
-                    self.log("[断点续测] 测量中关闭工具：已完成 %d/%d 的断点已保存，"
+                    self.log("[断点] 测量中关闭工具：已完成 %d/%d 的断点已保存，"
                              "下次启动会自动接着测" % (_st["done"], _st["total"]))
                 else:
-                    self.log("[断点续测] 测量中关闭工具：还没有完成的组合，无断点可续")
+                    self.log("[断点] 测量中关闭工具：还没有完成的组合，无断点可续")
             except Exception:
                 pass
         self.save_settings()
@@ -11228,6 +13890,18 @@ _VAR_MAP = {
 
 def main():
     app = App()
+
+    def _recover_on_exit():
+        # 兜底：窗口关闭逻辑没走到（主线程异常 / 解释器退出）时，进程退出前
+        # 再试一次带图应急导出；_on_close 已成功导出过就不重复写
+        try:
+            if getattr(app, "busy", False) and \
+                    not getattr(app, "_recovery_written", False):
+                app._export_live_recovery("进程异常退出")
+        except Exception:
+            pass
+
+    atexit.register(_recover_on_exit)
     app.mainloop()
 
 
@@ -11283,6 +13957,28 @@ if __name__ == "__main__":
                     _f.write(recommend_loss_report(_ref) + "\n")
             except Exception:
                 pass
+    elif "--enhance-xlsx" in sys.argv:
+        # 给旧版导出的结果报告补「空值标橙 + 超限标红 + 分频段灵敏度图表」，
+        # 默认另存为 *_enhanced.xlsx，不覆盖原文件、不重跑测量。
+        _i = sys.argv.index("--enhance-xlsx")
+        _paths = [a for a in sys.argv[_i + 1:] if not a.startswith("--")]
+        if not _paths:
+            print("用法: python cmw500_lte_tx_tool.py --enhance-xlsx <xlsx> [xlsx ...]")
+            sys.exit(2)
+        _results = [enhance_existing_xlsx(p) for p in _paths]
+        for _ok, _msg in _results:
+            print("%s %s" % ("OK  " if _ok else "FAIL", _msg))
+        if getattr(sys, "frozen", False):
+            try:
+                _dir = os.path.join(APP_DIR, "temp")
+                os.makedirs(_dir, exist_ok=True)
+                with open(os.path.join(_dir, "enhance_result.txt"), "w",
+                          encoding="utf-8") as _f:
+                    _f.write("\n".join("%s %s" % ("OK" if _o else "FAIL", _m)
+                                       for _o, _m in _results) + "\n")
+            except Exception:
+                pass
+        sys.exit(0 if all(_o for _o, _m in _results) else 1)
     elif "--demo" in sys.argv:
         run_demo()
     else:
