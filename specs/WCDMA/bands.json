@@ -1,0 +1,1145 @@
+{
+  "1": {
+    "band": "I",
+    "number": 1,
+    "f_ul_low": 1922.4,
+    "f_ul_high": 1977.6,
+    "f_dl_low": 2112.4,
+    "f_dl_high": 2167.6,
+    "uarfcn": {
+      "ul": {
+        "segments": [
+          {
+            "kind": "general",
+            "f_offs": 0,
+            "n_min": 9612,
+            "n_max": 9888
+          }
+        ],
+        "n_min": 9612,
+        "n_max": 9888
+      },
+      "dl": {
+        "segments": [
+          {
+            "kind": "general",
+            "f_offs": 0,
+            "n_min": 10562,
+            "n_max": 10838
+          }
+        ],
+        "n_min": 10562,
+        "n_max": 10838
+      }
+    },
+    "duplex": "FDD"
+  },
+  "2": {
+    "band": "II",
+    "number": 2,
+    "f_ul_low": 1852.4,
+    "f_ul_high": 1907.6,
+    "f_dl_low": 1932.4,
+    "f_dl_high": 1987.6,
+    "uarfcn": {
+      "ul": {
+        "segments": [
+          {
+            "kind": "general",
+            "f_offs": 0,
+            "n_min": 9262,
+            "n_max": 9538
+          },
+          {
+            "kind": "additional",
+            "f_offs": 1850.1,
+            "n_min": 12,
+            "n_max": 287,
+            "step": 25,
+            "values": [
+              12,
+              37,
+              62,
+              87,
+              112,
+              137,
+              162,
+              187,
+              212,
+              237,
+              262,
+              287
+            ]
+          }
+        ],
+        "n_min": 12,
+        "n_max": 9538
+      },
+      "dl": {
+        "segments": [
+          {
+            "kind": "general",
+            "f_offs": 0,
+            "n_min": 9662,
+            "n_max": 9938
+          },
+          {
+            "kind": "additional",
+            "f_offs": 1850.1,
+            "n_min": 412,
+            "n_max": 687,
+            "step": 25,
+            "values": [
+              412,
+              437,
+              462,
+              487,
+              512,
+              537,
+              562,
+              587,
+              612,
+              637,
+              662,
+              687
+            ]
+          }
+        ],
+        "n_min": 412,
+        "n_max": 9938
+      }
+    },
+    "duplex": "FDD"
+  },
+  "3": {
+    "band": "III",
+    "number": 3,
+    "f_ul_low": 1712.4,
+    "f_ul_high": 1782.6,
+    "f_dl_low": 1807.4,
+    "f_dl_high": 1877.6,
+    "uarfcn": {
+      "ul": {
+        "segments": [
+          {
+            "kind": "general",
+            "f_offs": 1525,
+            "n_min": 937,
+            "n_max": 1288
+          }
+        ],
+        "n_min": 937,
+        "n_max": 1288
+      },
+      "dl": {
+        "segments": [
+          {
+            "kind": "general",
+            "f_offs": 1575,
+            "n_min": 1162,
+            "n_max": 1513
+          }
+        ],
+        "n_min": 1162,
+        "n_max": 1513
+      }
+    },
+    "duplex": "FDD"
+  },
+  "4": {
+    "band": "IV",
+    "number": 4,
+    "f_ul_low": 1712.4,
+    "f_ul_high": 1752.6,
+    "f_dl_low": 2112.4,
+    "f_dl_high": 2152.6,
+    "uarfcn": {
+      "ul": {
+        "segments": [
+          {
+            "kind": "general",
+            "f_offs": 1450,
+            "n_min": 1312,
+            "n_max": 1513
+          },
+          {
+            "kind": "additional",
+            "f_offs": 1380.1,
+            "n_min": 1662,
+            "n_max": 1862,
+            "step": 25,
+            "values": [
+              1662,
+              1687,
+              1712,
+              1737,
+              1762,
+              1787,
+              1812,
+              1837,
+              1862
+            ]
+          }
+        ],
+        "n_min": 1312,
+        "n_max": 1862
+      },
+      "dl": {
+        "segments": [
+          {
+            "kind": "general",
+            "f_offs": 1805,
+            "n_min": 1537,
+            "n_max": 1738
+          },
+          {
+            "kind": "additional",
+            "f_offs": 1735.1,
+            "n_min": 1887,
+            "n_max": 2087,
+            "step": 25,
+            "values": [
+              1887,
+              1912,
+              1937,
+              1962,
+              1987,
+              2012,
+              2037,
+              2062,
+              2087
+            ]
+          }
+        ],
+        "n_min": 1537,
+        "n_max": 2087
+      }
+    },
+    "duplex": "FDD"
+  },
+  "5": {
+    "band": "V",
+    "number": 5,
+    "f_ul_low": 826.4,
+    "f_ul_high": 846.6,
+    "f_dl_low": 871.4,
+    "f_dl_high": 891.6,
+    "uarfcn": {
+      "ul": {
+        "segments": [
+          {
+            "kind": "general",
+            "f_offs": 0,
+            "n_min": 4132,
+            "n_max": 4233
+          },
+          {
+            "kind": "additional",
+            "f_offs": 670.1,
+            "n_min": 782,
+            "n_max": 862,
+            "step": 25,
+            "values": [
+              782,
+              787,
+              807,
+              812,
+              837,
+              862
+            ]
+          }
+        ],
+        "n_min": 782,
+        "n_max": 4233
+      },
+      "dl": {
+        "segments": [
+          {
+            "kind": "general",
+            "f_offs": 0,
+            "n_min": 4357,
+            "n_max": 4458
+          },
+          {
+            "kind": "additional",
+            "f_offs": 670.1,
+            "n_min": 1007,
+            "n_max": 1087,
+            "step": 25,
+            "values": [
+              1007,
+              1012,
+              1032,
+              1037,
+              1062,
+              1087
+            ]
+          }
+        ],
+        "n_min": 1007,
+        "n_max": 4458
+      }
+    },
+    "duplex": "FDD"
+  },
+  "6": {
+    "band": "VI",
+    "number": 6,
+    "f_ul_low": 832.4,
+    "f_ul_high": 837.6,
+    "f_dl_low": 877.4,
+    "f_dl_high": 882.6,
+    "uarfcn": {
+      "ul": {
+        "segments": [
+          {
+            "kind": "general",
+            "f_offs": 0,
+            "n_min": 4162,
+            "n_max": 4188
+          },
+          {
+            "kind": "additional",
+            "f_offs": 670.1,
+            "n_min": 812,
+            "n_max": 837,
+            "step": 25,
+            "values": [
+              812,
+              837
+            ]
+          }
+        ],
+        "n_min": 812,
+        "n_max": 4188
+      },
+      "dl": {
+        "segments": [
+          {
+            "kind": "general",
+            "f_offs": 0,
+            "n_min": 4387,
+            "n_max": 4413
+          },
+          {
+            "kind": "additional",
+            "f_offs": 670.1,
+            "n_min": 1037,
+            "n_max": 1062,
+            "step": 25,
+            "values": [
+              1037,
+              1062
+            ]
+          }
+        ],
+        "n_min": 1037,
+        "n_max": 4413
+      }
+    },
+    "duplex": "FDD"
+  },
+  "7": {
+    "band": "VII",
+    "number": 7,
+    "f_ul_low": 2502.4,
+    "f_ul_high": 2567.6,
+    "f_dl_low": 2622.4,
+    "f_dl_high": 2687.6,
+    "uarfcn": {
+      "ul": {
+        "segments": [
+          {
+            "kind": "general",
+            "f_offs": 2100,
+            "n_min": 2012,
+            "n_max": 2338
+          },
+          {
+            "kind": "additional",
+            "f_offs": 2030.1,
+            "n_min": 2362,
+            "n_max": 2687,
+            "step": 25,
+            "values": [
+              2362,
+              2387,
+              2412,
+              2437,
+              2462,
+              2487,
+              2512,
+              2537,
+              2562,
+              2587,
+              2612,
+              2637,
+              2662,
+              2687
+            ]
+          }
+        ],
+        "n_min": 2012,
+        "n_max": 2687
+      },
+      "dl": {
+        "segments": [
+          {
+            "kind": "general",
+            "f_offs": 2175,
+            "n_min": 2237,
+            "n_max": 2563
+          },
+          {
+            "kind": "additional",
+            "f_offs": 2105.1,
+            "n_min": 2587,
+            "n_max": 2912,
+            "step": 25,
+            "values": [
+              2587,
+              2612,
+              2637,
+              2662,
+              2687,
+              2712,
+              2737,
+              2762,
+              2787,
+              2812,
+              2837,
+              2862,
+              2887,
+              2912
+            ]
+          }
+        ],
+        "n_min": 2237,
+        "n_max": 2912
+      }
+    },
+    "duplex": "FDD"
+  },
+  "8": {
+    "band": "VIII",
+    "number": 8,
+    "f_ul_low": 882.4,
+    "f_ul_high": 912.6,
+    "f_dl_low": 927.4,
+    "f_dl_high": 957.6,
+    "uarfcn": {
+      "ul": {
+        "segments": [
+          {
+            "kind": "general",
+            "f_offs": 340,
+            "n_min": 2712,
+            "n_max": 2863
+          }
+        ],
+        "n_min": 2712,
+        "n_max": 2863
+      },
+      "dl": {
+        "segments": [
+          {
+            "kind": "general",
+            "f_offs": 340,
+            "n_min": 2937,
+            "n_max": 3088
+          }
+        ],
+        "n_min": 2937,
+        "n_max": 3088
+      }
+    },
+    "duplex": "FDD"
+  },
+  "9": {
+    "band": "IX",
+    "number": 9,
+    "f_ul_low": 1752.4,
+    "f_ul_high": 1782.4,
+    "f_dl_low": 1847.4,
+    "f_dl_high": 1877.4,
+    "uarfcn": {
+      "ul": {
+        "segments": [
+          {
+            "kind": "general",
+            "f_offs": 0,
+            "n_min": 8762,
+            "n_max": 8912
+          }
+        ],
+        "n_min": 8762,
+        "n_max": 8912
+      },
+      "dl": {
+        "segments": [
+          {
+            "kind": "general",
+            "f_offs": 0,
+            "n_min": 9237,
+            "n_max": 9387
+          }
+        ],
+        "n_min": 9237,
+        "n_max": 9387
+      }
+    },
+    "duplex": "FDD"
+  },
+  "10": {
+    "band": "X",
+    "number": 10,
+    "f_ul_low": 1712.4,
+    "f_ul_high": 1767.6,
+    "f_dl_low": 2112.4,
+    "f_dl_high": 2167.6,
+    "uarfcn": {
+      "ul": {
+        "segments": [
+          {
+            "kind": "general",
+            "f_offs": 1135,
+            "n_min": 2887,
+            "n_max": 3163
+          },
+          {
+            "kind": "additional",
+            "f_offs": 1075.1,
+            "n_min": 3187,
+            "n_max": 3462,
+            "step": 25,
+            "values": [
+              3187,
+              3212,
+              3237,
+              3262,
+              3287,
+              3312,
+              3337,
+              3362,
+              3387,
+              3412,
+              3437,
+              3462
+            ]
+          }
+        ],
+        "n_min": 2887,
+        "n_max": 3462
+      },
+      "dl": {
+        "segments": [
+          {
+            "kind": "general",
+            "f_offs": 1490,
+            "n_min": 3112,
+            "n_max": 3388
+          },
+          {
+            "kind": "additional",
+            "f_offs": 1430.1,
+            "n_min": 3412,
+            "n_max": 3687,
+            "step": 25,
+            "values": [
+              3412,
+              3437,
+              3462,
+              3487,
+              3512,
+              3537,
+              3562,
+              3587,
+              3612,
+              3637,
+              3662,
+              3687
+            ]
+          }
+        ],
+        "n_min": 3112,
+        "n_max": 3687
+      }
+    },
+    "duplex": "FDD"
+  },
+  "11": {
+    "band": "XI",
+    "number": 11,
+    "f_ul_low": 1430.4,
+    "f_ul_high": 1445.4,
+    "f_dl_low": 1478.4,
+    "f_dl_high": 1493.4,
+    "uarfcn": {
+      "ul": {
+        "segments": [
+          {
+            "kind": "general",
+            "f_offs": 733,
+            "n_min": 3487,
+            "n_max": 3562
+          }
+        ],
+        "n_min": 3487,
+        "n_max": 3562
+      },
+      "dl": {
+        "segments": [
+          {
+            "kind": "general",
+            "f_offs": 736,
+            "n_min": 3712,
+            "n_max": 3787
+          }
+        ],
+        "n_min": 3712,
+        "n_max": 3787
+      }
+    },
+    "duplex": "FDD"
+  },
+  "12": {
+    "band": "XII",
+    "number": 12,
+    "f_ul_low": 701.4,
+    "f_ul_high": 713.6,
+    "f_dl_low": 731.4,
+    "f_dl_high": 743.6,
+    "uarfcn": {
+      "ul": {
+        "segments": [
+          {
+            "kind": "general",
+            "f_offs": -22,
+            "n_min": 3617,
+            "n_max": 3678
+          },
+          {
+            "kind": "additional",
+            "f_offs": -39.9,
+            "n_min": 3707,
+            "n_max": 3767,
+            "step": 25,
+            "values": [
+              3707,
+              3732,
+              3737,
+              3762,
+              3767
+            ]
+          }
+        ],
+        "n_min": 3617,
+        "n_max": 3767
+      },
+      "dl": {
+        "segments": [
+          {
+            "kind": "general",
+            "f_offs": -37,
+            "n_min": 3842,
+            "n_max": 3903
+          },
+          {
+            "kind": "additional",
+            "f_offs": -54.9,
+            "n_min": 3932,
+            "n_max": 3992,
+            "step": 25,
+            "values": [
+              3932,
+              3957,
+              3962,
+              3987,
+              3992
+            ]
+          }
+        ],
+        "n_min": 3842,
+        "n_max": 3992
+      }
+    },
+    "duplex": "FDD"
+  },
+  "13": {
+    "band": "XIII",
+    "number": 13,
+    "f_ul_low": 779.4,
+    "f_ul_high": 784.6,
+    "f_dl_low": 748.4,
+    "f_dl_high": 753.6,
+    "uarfcn": {
+      "ul": {
+        "segments": [
+          {
+            "kind": "general",
+            "f_offs": 21,
+            "n_min": 3792,
+            "n_max": 3818
+          },
+          {
+            "kind": "additional",
+            "f_offs": 11.1,
+            "n_min": 3842,
+            "n_max": 3867,
+            "step": 25,
+            "values": [
+              3842,
+              3867
+            ]
+          }
+        ],
+        "n_min": 3792,
+        "n_max": 3867
+      },
+      "dl": {
+        "segments": [
+          {
+            "kind": "general",
+            "f_offs": -55,
+            "n_min": 4017,
+            "n_max": 4043
+          },
+          {
+            "kind": "additional",
+            "f_offs": -64.9,
+            "n_min": 4067,
+            "n_max": 4092,
+            "step": 25,
+            "values": [
+              4067,
+              4092
+            ]
+          }
+        ],
+        "n_min": 4017,
+        "n_max": 4092
+      }
+    },
+    "duplex": "FDD"
+  },
+  "14": {
+    "band": "XIV",
+    "number": 14,
+    "f_ul_low": 790.4,
+    "f_ul_high": 795.6,
+    "f_dl_low": 760.4,
+    "f_dl_high": 765.6,
+    "uarfcn": {
+      "ul": {
+        "segments": [
+          {
+            "kind": "general",
+            "f_offs": 12,
+            "n_min": 3892,
+            "n_max": 3918
+          },
+          {
+            "kind": "additional",
+            "f_offs": 2.1,
+            "n_min": 3942,
+            "n_max": 3967,
+            "step": 25,
+            "values": [
+              3942,
+              3967
+            ]
+          }
+        ],
+        "n_min": 3892,
+        "n_max": 3967
+      },
+      "dl": {
+        "segments": [
+          {
+            "kind": "general",
+            "f_offs": -63,
+            "n_min": 4117,
+            "n_max": 4143
+          },
+          {
+            "kind": "additional",
+            "f_offs": -72.9,
+            "n_min": 4167,
+            "n_max": 4192,
+            "step": 25,
+            "values": [
+              4167,
+              4192
+            ]
+          }
+        ],
+        "n_min": 4117,
+        "n_max": 4192
+      }
+    },
+    "duplex": "FDD"
+  },
+  "19": {
+    "band": "XIX",
+    "number": 19,
+    "f_ul_low": 832.4,
+    "f_ul_high": 842.6,
+    "f_dl_low": 877.4,
+    "f_dl_high": 887.6,
+    "uarfcn": {
+      "ul": {
+        "segments": [
+          {
+            "kind": "general",
+            "f_offs": 770,
+            "n_min": 312,
+            "n_max": 363
+          },
+          {
+            "kind": "additional",
+            "f_offs": 755.1,
+            "n_min": 387,
+            "n_max": 437,
+            "step": 25,
+            "values": [
+              387,
+              412,
+              437
+            ]
+          }
+        ],
+        "n_min": 312,
+        "n_max": 437
+      },
+      "dl": {
+        "segments": [
+          {
+            "kind": "general",
+            "f_offs": 735,
+            "n_min": 712,
+            "n_max": 763
+          },
+          {
+            "kind": "additional",
+            "f_offs": 720.1,
+            "n_min": 787,
+            "n_max": 837,
+            "step": 25,
+            "values": [
+              787,
+              812,
+              837
+            ]
+          }
+        ],
+        "n_min": 712,
+        "n_max": 837
+      }
+    },
+    "duplex": "FDD"
+  },
+  "20": {
+    "band": "XX",
+    "number": 20,
+    "f_ul_low": 834.4,
+    "f_ul_high": 859.6,
+    "f_dl_low": 793.4,
+    "f_dl_high": 818.6,
+    "uarfcn": {
+      "ul": {
+        "segments": [
+          {
+            "kind": "general",
+            "f_offs": -23,
+            "n_min": 4287,
+            "n_max": 4413
+          }
+        ],
+        "n_min": 4287,
+        "n_max": 4413
+      },
+      "dl": {
+        "segments": [
+          {
+            "kind": "general",
+            "f_offs": -109,
+            "n_min": 4512,
+            "n_max": 4638
+          }
+        ],
+        "n_min": 4512,
+        "n_max": 4638
+      }
+    },
+    "duplex": "FDD"
+  },
+  "21": {
+    "band": "XXI",
+    "number": 21,
+    "f_ul_low": 1450.4,
+    "f_ul_high": 1460.4,
+    "f_dl_low": 1498.4,
+    "f_dl_high": 1508.4,
+    "uarfcn": {
+      "ul": {
+        "segments": [
+          {
+            "kind": "general",
+            "f_offs": 1358,
+            "n_min": 462,
+            "n_max": 512
+          }
+        ],
+        "n_min": 462,
+        "n_max": 512
+      },
+      "dl": {
+        "segments": [
+          {
+            "kind": "general",
+            "f_offs": 1326,
+            "n_min": 862,
+            "n_max": 912
+          }
+        ],
+        "n_min": 862,
+        "n_max": 912
+      }
+    },
+    "duplex": "FDD"
+  },
+  "22": {
+    "band": "XXII",
+    "number": 22,
+    "f_ul_low": 3412.4,
+    "f_ul_high": 3487.6,
+    "f_dl_low": 3512.4,
+    "f_dl_high": 3587.6,
+    "uarfcn": {
+      "ul": {
+        "segments": [
+          {
+            "kind": "general",
+            "f_offs": 2525,
+            "n_min": 4437,
+            "n_max": 4813
+          }
+        ],
+        "n_min": 4437,
+        "n_max": 4813
+      },
+      "dl": {
+        "segments": [
+          {
+            "kind": "general",
+            "f_offs": 2580,
+            "n_min": 4662,
+            "n_max": 5038
+          }
+        ],
+        "n_min": 4662,
+        "n_max": 5038
+      }
+    },
+    "duplex": "FDD"
+  },
+  "25": {
+    "band": "XXV",
+    "number": 25,
+    "f_ul_low": 1852.4,
+    "f_ul_high": 1912.6,
+    "f_dl_low": 1932.4,
+    "f_dl_high": 1992.6,
+    "uarfcn": {
+      "ul": {
+        "segments": [
+          {
+            "kind": "general",
+            "f_offs": 875,
+            "n_min": 4887,
+            "n_max": 5188
+          },
+          {
+            "kind": "additional",
+            "f_offs": 639.1,
+            "n_min": 6067,
+            "n_max": 6367,
+            "step": 25,
+            "values": [
+              6067,
+              6092,
+              6117,
+              6142,
+              6167,
+              6192,
+              6217,
+              6242,
+              6267,
+              6292,
+              6317,
+              6342,
+              6367
+            ]
+          }
+        ],
+        "n_min": 4887,
+        "n_max": 6367
+      },
+      "dl": {
+        "segments": [
+          {
+            "kind": "general",
+            "f_offs": 910,
+            "n_min": 5112,
+            "n_max": 5413
+          },
+          {
+            "kind": "additional",
+            "f_offs": 674.1,
+            "n_min": 6292,
+            "n_max": 6592,
+            "step": 25,
+            "values": [
+              6292,
+              6317,
+              6342,
+              6367,
+              6392,
+              6417,
+              6442,
+              6467,
+              6492,
+              6517,
+              6542,
+              6567,
+              6592
+            ]
+          }
+        ],
+        "n_min": 5112,
+        "n_max": 6592
+      }
+    },
+    "duplex": "FDD"
+  },
+  "26": {
+    "band": "XXVI",
+    "number": 26,
+    "f_ul_low": 816.4,
+    "f_ul_high": 846.6,
+    "f_dl_low": 861.4,
+    "f_dl_high": 891.6,
+    "uarfcn": {
+      "ul": {
+        "segments": [
+          {
+            "kind": "general",
+            "f_offs": -291,
+            "n_min": 5537,
+            "n_max": 5688
+          },
+          {
+            "kind": "additional",
+            "f_offs": -325.9,
+            "n_min": 5712,
+            "n_max": 5862,
+            "step": 25,
+            "values": [
+              5712,
+              5737,
+              5762,
+              5767,
+              5787,
+              5792,
+              5812,
+              5817,
+              5837,
+              5842,
+              5862
+            ]
+          }
+        ],
+        "n_min": 5537,
+        "n_max": 5862
+      },
+      "dl": {
+        "segments": [
+          {
+            "kind": "general",
+            "f_offs": -291,
+            "n_min": 5762,
+            "n_max": 5913
+          },
+          {
+            "kind": "additional",
+            "f_offs": -325.9,
+            "n_min": 5937,
+            "n_max": 6087,
+            "step": 25,
+            "values": [
+              5937,
+              5962,
+              5987,
+              5992,
+              6012,
+              6017,
+              6037,
+              6042,
+              6062,
+              6067,
+              6087
+            ]
+          }
+        ],
+        "n_min": 5762,
+        "n_max": 6087
+      }
+    },
+    "duplex": "FDD"
+  },
+  "32": {
+    "band": "XXXII",
+    "number": 32,
+    "f_ul_low": null,
+    "f_ul_high": null,
+    "f_dl_low": 1454.4,
+    "f_dl_high": 1493.6,
+    "uarfcn": {
+      "ul": {
+        "segments": [],
+        "n_min": null,
+        "n_max": null
+      },
+      "dl": {
+        "segments": [
+          {
+            "kind": "general",
+            "f_offs": 131,
+            "n_min": 6617,
+            "n_max": 6813
+          },
+          {
+            "kind": "additional",
+            "f_offs": 87.1,
+            "n_min": 6837,
+            "n_max": 7012,
+            "step": 25,
+            "values": [
+              6837,
+              6862,
+              6887,
+              6912,
+              6937,
+              6962,
+              6987,
+              7012
+            ]
+          }
+        ],
+        "n_min": 6617,
+        "n_max": 7012
+      }
+    },
+    "duplex": "SDL"
+  }
+}

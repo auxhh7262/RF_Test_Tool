@@ -212,4 +212,4 @@ FDC 校准口：TX = RF3C / RF4C，RX = RF3C。
    RF3+RF1 / RF3+RF2 / RF3+RF4 上行走 RF3COM/RFRX2。上行口不同不可混用数据。
 3. **断点续测受组合影响**：断点指纹包含 `rf_port_combo`。切换组合后，之前按另一套口径测出的
    数据不可续测（工具会拒绝自动续测），需要从头测或改回原组合。
-4. 六套预设的展开逻辑与自检断言均在 `cmw500_lte_tx_tool.py` 中，可用 `--selftest` 验证路由命令。
+4. 六套预设的展开逻辑与自检断言均在 `cmw500_multirat_tool.py` 中，可用 `--selftest` 验证路由命令。

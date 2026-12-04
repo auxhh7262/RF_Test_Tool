@@ -1,12 +1,14 @@
 # -*- mode: python ; coding: utf-8 -*-
 
+# 多制式工具（LTE / WCDMA / GSM）。公共层与 LTE 版同源，制式命令由
+# rat_drivers.py 提供；specs 下含 LTE/GSM/WCDMA 三套频段数据。
 
 a = Analysis(
-    ['cmw500_lte_tx_tool.py'],
+    ['cmw500_multirat_tool.py'],
     pathex=[],
     binaries=[],
     datas=[('specs', 'specs')],
-    hiddenimports=[],
+    hiddenimports=['rat_drivers'],
     hookspath=[],
     hooksconfig={},
     runtime_hooks=[],
@@ -22,7 +24,7 @@ exe = EXE(
     a.binaries,
     a.datas,
     [],
-    name='CMW500_LTE_Tool',
+    name='CMW500_MultiRAT_Tool',
     debug=False,
     bootloader_ignore_signals=False,
     strip=False,

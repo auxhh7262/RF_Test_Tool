@@ -1,0 +1,191 @@
+{
+  "GSM_450": {
+    "name": "GSM 450",
+    "duplex": "FDD",
+    "spacing_mhz": 10,
+    "segments": [
+      {
+        "n_min": 259,
+        "n_max": 293,
+        "f_ul_start": 450.6,
+        "f_dl_start": 460.6
+      }
+    ],
+    "f_ul_low": 450.6,
+    "f_ul_high": 457.4,
+    "f_dl_low": 460.6,
+    "f_dl_high": 467.4,
+    "n_min": 259,
+    "n_max": 293
+  },
+  "GSM_480": {
+    "name": "GSM 480",
+    "duplex": "FDD",
+    "spacing_mhz": 10,
+    "segments": [
+      {
+        "n_min": 306,
+        "n_max": 340,
+        "f_ul_start": 479,
+        "f_dl_start": 489
+      }
+    ],
+    "f_ul_low": 479,
+    "f_ul_high": 485.8,
+    "f_dl_low": 489,
+    "f_dl_high": 495.8,
+    "n_min": 306,
+    "n_max": 340
+  },
+  "GSM_850": {
+    "name": "GSM 850",
+    "duplex": "FDD",
+    "spacing_mhz": 45,
+    "segments": [
+      {
+        "n_min": 128,
+        "n_max": 251,
+        "f_ul_start": 824.2,
+        "f_dl_start": 869.2
+      }
+    ],
+    "f_ul_low": 824.2,
+    "f_ul_high": 848.8,
+    "f_dl_low": 869.2,
+    "f_dl_high": 893.8,
+    "n_min": 128,
+    "n_max": 251
+  },
+  "ER_GSM_900": {
+    "name": "ER-GSM 900",
+    "duplex": "FDD",
+    "spacing_mhz": 45,
+    "segments": [
+      {
+        "n_min": 0,
+        "n_max": 124,
+        "f_ul_start": 890,
+        "f_dl_start": 935
+      },
+      {
+        "n_min": 940,
+        "n_max": 1023,
+        "f_ul_start": 873.2,
+        "f_dl_start": 918.2
+      }
+    ],
+    "f_ul_low": 873.2,
+    "f_ul_high": 914.8,
+    "f_dl_low": 918.2,
+    "f_dl_high": 959.8,
+    "n_min": 0,
+    "n_max": 1023
+  },
+  "R_GSM_900": {
+    "name": "R-GSM 900",
+    "duplex": "FDD",
+    "spacing_mhz": 45,
+    "segments": [
+      {
+        "n_min": 0,
+        "n_max": 124,
+        "f_ul_start": 890,
+        "f_dl_start": 935
+      },
+      {
+        "n_min": 955,
+        "n_max": 1023,
+        "f_ul_start": 876.2,
+        "f_dl_start": 921.2
+      }
+    ],
+    "f_ul_low": 876.2,
+    "f_ul_high": 914.8,
+    "f_dl_low": 921.2,
+    "f_dl_high": 959.8,
+    "n_min": 0,
+    "n_max": 1023
+  },
+  "E_GSM_900": {
+    "name": "E-GSM 900",
+    "duplex": "FDD",
+    "spacing_mhz": 45,
+    "segments": [
+      {
+        "n_min": 0,
+        "n_max": 124,
+        "f_ul_start": 890,
+        "f_dl_start": 935
+      },
+      {
+        "n_min": 975,
+        "n_max": 1023,
+        "f_ul_start": 880.2,
+        "f_dl_start": 925.2
+      }
+    ],
+    "f_ul_low": 880.2,
+    "f_ul_high": 914.8,
+    "f_dl_low": 925.2,
+    "f_dl_high": 959.8,
+    "n_min": 0,
+    "n_max": 1023
+  },
+  "P_GSM_900": {
+    "name": "P-GSM 900",
+    "duplex": "FDD",
+    "spacing_mhz": 45,
+    "segments": [
+      {
+        "n_min": 1,
+        "n_max": 124,
+        "f_ul_start": 890.2,
+        "f_dl_start": 935.2
+      }
+    ],
+    "f_ul_low": 890.2,
+    "f_ul_high": 914.8,
+    "f_dl_low": 935.2,
+    "f_dl_high": 959.8,
+    "n_min": 1,
+    "n_max": 124
+  },
+  "DCS 1800": {
+    "name": "DCS 1800",
+    "duplex": "FDD",
+    "spacing_mhz": 95,
+    "segments": [
+      {
+        "n_min": 512,
+        "n_max": 885,
+        "f_ul_start": 1710.2,
+        "f_dl_start": 1805.2
+      }
+    ],
+    "f_ul_low": 1710.2,
+    "f_ul_high": 1784.8,
+    "f_dl_low": 1805.2,
+    "f_dl_high": 1879.8,
+    "n_min": 512,
+    "n_max": 885
+  },
+  "PCS 1900": {
+    "name": "PCS 1900",
+    "duplex": "FDD",
+    "spacing_mhz": 80,
+    "segments": [
+      {
+        "n_min": 512,
+        "n_max": 810,
+        "f_ul_start": 1850.2,
+        "f_dl_start": 1930.2
+      }
+    ],
+    "f_ul_low": 1850.2,
+    "f_ul_high": 1909.8,
+    "f_dl_low": 1930.2,
+    "f_dl_high": 1989.8,
+    "n_min": 512,
+    "n_max": 810
+  }
+}

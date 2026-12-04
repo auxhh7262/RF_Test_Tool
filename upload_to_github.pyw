@@ -4,8 +4,8 @@
 用途：把本项目的必要文件上传到 GitHub，且不误传运行数据。
 铁律：
   1) 只暂存 git 已跟踪文件的改动 + 未跟踪但"安全"的新文件；
-  2) config.json（含真实仪表 IP）、exe、logs/、result/、state/、PDF 手册等
-     永远不进暂存区；即使已误暂存，提交前还会再拦一次；
+  2) config.json（含真实仪表 IP）、exe、logs/、result/、state/、legacy_lte/、
+     PDF 手册等永远不进暂存区；即使已误暂存，提交前还会再拦一次；
   3) 提交和上传都必须点击按钮，工具不会自动 push；
   4) 上传可走代理：默认使用浏览器/系统保存的代理，也可切换环境变量、自定义或直连。
      代理设置只写本地 upload_settings.json，不上传。
@@ -30,8 +30,8 @@ BLOCKED_EXACT = {
     "config.json", "selftest_result.txt", "upload_settings.json",
 }
 BLOCKED_PREFIX = (
-    "logs/", "result/", "state/", "dist/", "build/", "temp/", ".venv", ".git/",
-    ".workbuddy/",
+    "logs/", "result/", "state/", "legacy_lte/",
+    "dist/", "build/", "temp/", ".venv", ".git/", ".workbuddy/",
 )
 BLOCKED_SUFFIX = (
     ".exe", ".pdf", ".pyc", ".pyd", ".pdb", ".zip", ".7z",
