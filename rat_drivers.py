@@ -822,7 +822,8 @@ class WcdmaProfile(object):
         """
         p = self.sig_root    # WCDM:SIGN
         m = self.meas_root   # WCDM:MEAS
-        c = ["*RST", "*CLS"]
+        # 复位由主流程 _init_worker 连接后统一做（build_reset_commands），此处不重复
+        c = []
 
         def f(key, default=0.0):
             try:
@@ -1266,7 +1267,8 @@ class GsmProfile(object):
         p = self.sig_root
         m = self.meas_root
         code = gsm_cmw_band(band) if band else ""
-        c = ["*RST", "*CLS", "SOUR:%s:CELL:STAT OFF" % p]
+        # 复位由主流程 _init_worker 连接后统一做（build_reset_commands），此处不重复
+        c = ["SOUR:%s:CELL:STAT OFF" % p]
         # 清残留呼叫（参考工具每轮建小区前都发一次 ACTion DISCONNECT）：
         # 上一轮的 CS 连接若还挂在那里，新小区起来后 UE 会卡在旧状态机里，
         # 表现为 CS 一直 ON 或 CONN 后回落 ON。失败只记日志，不阻断建小区。

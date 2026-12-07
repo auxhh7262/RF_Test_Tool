@@ -137,9 +137,14 @@ _ensure_specs_dir()
 
 
 class RunLogger:
-    """每次运行生成独立日志文件，写入脚本目录 logs/ 下；线程安全、行缓冲即时落盘。"""
+    """每轮测试一个日志文件，统一写在 logs/ 下；线程安全、行缓冲即时落盘。
 
-    def __init__(self, base_dir=None, prefix="cmw500", path=None):
+    文件名一律 <制式>_<stamp>.log：GUI 启动时按当前制式建文件（写 AT 探测/
+    初始化），点开始测试时把同一个文件改名到本轮 stamp 后继续追加，不再
+    另建 cmw500_*.log。第二轮起才另起新文件，避免把上一轮内容带进新一轮。
+    """
+
+    def __init__(self, base_dir=None, prefix=None, path=None):
         if path:
             self.dir = os.path.dirname(path)
             os.makedirs(self.dir, exist_ok=True)
@@ -147,6 +152,8 @@ class RunLogger:
         else:
             self.dir = os.path.join(base_dir or APP_DIR, "logs")
             os.makedirs(self.dir, exist_ok=True)
+            if prefix is None:
+                prefix = rat_file_prefix()
             stamp = datetime.datetime.now().strftime("%Y%m%d_%H%M%S")
             path = os.path.join(self.dir, "%s_%s.log" % (prefix, stamp))
             n = 1
@@ -155,21 +162,53 @@ class RunLogger:
                 n += 1
             self.path = path
         self._lock = threading.Lock()
+        self._bound_round = False       # 首轮改名续写，第二轮起另起文件
         self._f = open(self.path, "w", encoding="utf-8", buffering=1)
         self._f.write("启动时间: %s\n" % datetime.datetime.now().isoformat(timespec="seconds"))
 
     def restart(self, path):
-        """关闭当前日志并新建指定文件（每次点击开始测试时调用）。"""
+        """新一轮测试：首轮把启动日志改名续写，之后每轮另起新文件。
+
+        一轮只留一个 <制式>_<stamp>.log：启动阶段（AT 探测/初始化）和测量
+        阶段写在同一文件里；改名发生在点开始测试时，所以 stamp 与报告一致。
+        """
         with self._lock:
             try:
-                self._f.write("日志切换（新一轮测试开始）\n")
+                self._f.flush()
                 self._f.close()
             except Exception:
                 pass
-            self.dir = os.path.dirname(path)
+            target = os.path.abspath(path)
+            if not getattr(self, "_bound_round", False):
+                # 首轮：当前文件还是启动日志 -> 改名后追加，内容一点不丢
+                try:
+                    os.makedirs(os.path.dirname(target), exist_ok=True)
+                    if os.path.abspath(self.path) != target:
+                        if os.path.exists(target):
+                            base, ext = os.path.splitext(target)
+                            n = 1
+                            while os.path.exists("%s_%02d%s" % (base, n, ext)):
+                                n += 1
+                            target = "%s_%02d%s" % (base, n, ext)
+                        os.rename(self.path, target)
+                    self.path = target
+                    self.dir = os.path.dirname(target)
+                    self._bound_round = True
+                    self._f = open(target, "a", encoding="utf-8", buffering=1)
+                    self._f.write("\n===== 本轮测试开始 %s =====\n" %
+                                  datetime.datetime.now().isoformat(timespec="seconds"))
+                    return
+                except Exception:
+                    # 改名失败（跨盘/权限）时退回原文件追加，绝不丢日志
+                    self._bound_round = True
+                    self._f = open(self.path, "a", encoding="utf-8", buffering=1)
+                    self._f.write("\n===== 本轮测试开始（改名失败，沿用原文件）=====\n")
+                    return
+            # 第二轮起：上一轮日志已定型，新建独立文件
+            self.dir = os.path.dirname(target)
             os.makedirs(self.dir, exist_ok=True)
-            self.path = path
-            self._f = open(path, "w", encoding="utf-8", buffering=1)
+            self.path = target
+            self._f = open(target, "w", encoding="utf-8", buffering=1)
             self._f.write("启动时间: %s\n" %
                           datetime.datetime.now().isoformat(timespec="seconds"))
 
@@ -3919,9 +3958,8 @@ def build_signaling_init(cfg, band="", bw=""):
         except (TypeError, ValueError):
             return 0.0
 
-    # 系统复位
-    c.append("*RST")
-    c.append("*CLS")
+    # 复位已在 _init_worker 连接后统一完成（build_reset_commands），此处不再
+    # 重复 *RST/*CLS，避免二次复位把已建立的确定态又清掉。
 
     # 路由（手册 p.1741~1743）：按接收路径模式选 SCEL 单路或 MIMO22 双路
     c.extend(build_rx_route_commands(cfg))
@@ -3975,9 +4013,13 @@ def build_signaling_init(cfg, band="", bw=""):
         _init_rb = "N%d" % (6 if bw == "B014"
                             else int(BW_TO_MHZ.get(bw, 10) * 5))
     c.extend(build_dl_rmc_commands(cfg, _init_rb, cfg["dl_mod"]))
-    # UL RMC 按 ul_cfg 的 LCRB@RBstart 下发（15MHz→N20+P11、20MHz→N20+P16），
-    # 与 ASRrun 参考工具一致；RBstart>0 时 N 必须与 start 配套（不能用满 RB）。
-    _ul_cmd, _rbp_cmd = ul_rmc_ul_cmds(band, bw, full_rb=_init_rb.lstrip("N"))
+    # UL RMC 初始化按 TX 口径（满 RB + LOW）下发：TX 指标依 36.521-1 §6
+    # 一律满 RB；ul_cfg 的 20@11 / 25@25 是 §7 灵敏度口径，只在 RX 测量段
+    # 单独下发。真机 17:31 log 初始化用了 B5 10MHz 的 25@25 → N25+P25，
+    # 一建小区就是部分 RB，与后续 TX 满 RB 口径不一致（用户 17:50 指出）。
+    _ul_cmd, _rbp_cmd = ul_rmc_ul_cmds(band, bw,
+                                       full_rb=_init_rb.lstrip("N"),
+                                       for_tx=True)
     c.append(_ul_cmd)
     c.append(_rbp_cmd)
 
@@ -4607,6 +4649,20 @@ def ensure_tx_meas_ready(scpi, cfg, band, bw, earfcn, power_mode, log=None,
     return check_scpi_errors(scpi, log, "TX就绪 %s" % (ctx or ""))
 
 
+def build_reset_commands(kind="cmw"):
+    """连接后先把设备复位到确定态（上电前原始状态未知）。
+
+    kind="cmw"：仪表复位，*RST 清掉上一次残留的小区/路由/测量配置；
+    kind="psu"：电源不再复位。2026-12-04 现场多轮实证：*RST 关输出让 UE
+    断电，开机后 COM 口要重新枚举（先出下载口 COM4、几秒后才出 COM13），
+    AT 探测落在这个窗口就会拿到"全无回显"，进而误跳过 CFUN/锁网。
+    SYST:REM 已由 _connect_psu() 连接时下发，无需重复。
+    """
+    if kind == "psu":
+        return []
+    return ["*RST", "*CLS"]
+
+
 def build_psu_voltage_commands(cfg):
     """电源输出电压并开启，按型号走两套不同的 SCPI 语法。
     - E36312A：SOUR:VOLT x,(@n) + OUTP ON,(@n)（E36300 编程指南 p.5/p.69）。
@@ -4956,6 +5012,32 @@ def conn_cest(state_text):
     return any(t in {"CEST", "CESTABLISHED"} for t in tokens)
 
 
+def wait_att_then_cest(scpi, log, conn_q, act_cmd, reg_ok, reg_st,
+                       att_timeout=10.0, cest_timeout=8.0):
+    """初始化建链：盯住 ATT，一到就重发 ACT CONN，尽快推到 CEST。
+
+    真机 2026-12-04 17:15 那轮：注册阶段停滞在 ON 退出后发过一次 ACT CONN
+    就撒手，UE 3s 后到 ATT 却无人再推，初始化只能报「尚无业务信道」。
+    测量线程已有 ensure_connected() 做 ATT→CEST，初始化路径缺这一段——
+    本函数补上。reg_ok 为真说明注册阶段已到 ATT/CEST，跳过等待直接确认。
+    """
+    if not reg_ok:
+        att_ok, att_st = wait_for(
+            scpi, conn_q, conn_ready, att_timeout, 0.4, log,
+            query_timeout=2.0, expect=RE_PSW,
+            stall_s=8.0, stall_states=("SIGN", "ON"))
+        if att_ok and att_st and "CEST" not in att_st.upper():
+            scpi.write(act_cmd)
+            if log:
+                log("[SCPI] " + act_cmd)
+                log("[连接] 检测到 %s → 立即重发 ACT CONN 推进 CEST" % att_st)
+    ok, st = wait_for(
+        scpi, conn_q, lambda s: "CEST" in (s or "").upper(),
+        cest_timeout, 0.5, log, query_timeout=2.0, expect=RE_PSW,
+        stall_s=5.0, stall_states=("ATT", "SIGN", "ON"))
+    return ok, st
+
+
 def conn_registered(state_text):
     """UE 是否已驻留/已注册（**不要求**业务信道 CEST）。
 
@@ -5159,7 +5241,8 @@ def pick_at_port(ports):
 # 换到探测口并落盘，初始化/测量侧再用 resolved_at_port() 统一解析。
 _AT_PROBE = {"port": "", "ok": False, "ts": 0.0}
 _AT_PROBE_LOCK = threading.Lock()
-AT_PROBE_TIMEOUT = 1.2        # 单口等回显的时间（s）
+AT_PROBE_TIMEOUT = 3.0        # 单口等回显的时间（s）。2026-12-04 现场：1.2s 太短，
+# 模组被 DTR 上升沿唤醒后要几秒才回 OK，手动串口助手等得久就有 OK。
 AT_PROBE_MAX_PORTS = 8        # 最多探几个口，防一堆虚拟口拖慢启动
 
 
@@ -5176,10 +5259,25 @@ def at_probe_store(port, ok):
         _AT_PROBE = {"port": str(port or ""), "ok": bool(ok), "ts": time.time()}
 
 
+def is_download_port(desc):
+    """是不是模组下载口（bootloader/9008），不是 AT 口。
+
+    真机 2026-12-04 17:31 log：UE 刚上电先枚举 COM4
+    "ASR Serial Download Device"（无 AT 回显），几秒后下载口消失、COM13
+    "ASR Modem Device" 才出现。下载口描述里同样带 "asr"，旧排序因此把它
+    当成候选口探了一遍，还差点被当成「枚举到的新口」就结束等待。
+    """
+    d = str(desc or "").lower()
+    return any(k in d for k in ("download", "qdloader", "9008", "bootloader",
+                                "edl", "diag"))
+
+
 def _at_rank_key(item):
-    """AT 口优先级：modem device（非 device2）> modem/asr 关键词 > 其它。"""
+    """AT 口优先级：modem device > modem/asr 关键词 > 其它 > 下载口。"""
     dev, desc = item
     d = str(desc or "").lower()
+    if is_download_port(d):
+        return (3, dev)          # 下载口排最后，有真 modem 口时优先真口
     secondary = bool(re.search(r"device\s*[\(\[]?\s*[2-9]", d))
     if "modem device" in d and not secondary:
         return (0, dev)
@@ -5199,36 +5297,55 @@ def rank_at_ports(ports, prefer=""):
 
 
 def _probe_one_at_port(dev, timeout=AT_PROBE_TIMEOUT):
-    """打开单个串口发一条 AT，有回显即认为该口可用。"""
+    """打开单个串口探测 AT 回显，有 OK 即认为该口可用。
+
+    2026-12-04 现场实证：手动串口助手打开 COM13 发 AT 有 OK，但工具探测全
+    "无回显"（同一台机器、同一波特率）。差异是这类模组（ASR/域格/移远）的
+    DTR 语义：DTR=0 让 UART TX 静默/睡眠，0→1 上升沿触发内部复位，复位后
+    要几秒才响应 AT。旧探测只等 0.3s + 1.2s，模组还没醒就判死了。
+    现在：DTR/RTS 置位后等 1s 唤醒，读超时 3s，并连发 3 条 AT（首条常被
+    复位丢掉）——与串口助手"打开后等一会、连发几条"的行为一致。
+    """
     if not serial:
         return False
     ser = None
     try:
-        ser = serial.Serial(dev, AT_PORT_BAUD, timeout=0.2, write_timeout=0.5)
+        ser = serial.Serial(dev, AT_PORT_BAUD, timeout=0.3, write_timeout=0.5)
     except Exception:
         return False
     try:
+        # 必须与 at_send_sequence 一致：部分模组 DTR/RTS 未置位就不响应 AT。
+        ser.dtr = True
+        ser.rts = True
+        time.sleep(1.0)          # 给 DTR 上升沿唤醒后的模组复位留时间
         try:
             ser.reset_input_buffer()
         except Exception:
             pass
-        ser.write(b"AT\r\n")
-        try:
-            ser.flush()
-        except Exception:
-            pass
         buf = ""
-        end = time.time() + max(0.4, float(timeout))
-        while time.time() < end:
+        # 连发 3 条 AT：模组刚被唤醒时首条常在复位中丢失，后几条才回 OK。
+        # 3 条共享一个总窗口（不每条各等满 3s）：1.5s 无回显就补发下一条，
+        # 总耗时约 1s 唤醒 + timeout，避免多口探测把启动拖到半分钟。
+        end = time.time() + max(1.0, float(timeout))
+        for i in range(3):
             try:
-                chunk = ser.read(64)
+                ser.write(b"AT\r\n")
+                ser.flush()
             except Exception:
                 break
-            if chunk:
-                buf += chunk.decode("ascii", "ignore")
-                if "OK" in buf.upper():
-                    return True
-            time.sleep(0.05)
+            next_send = time.time() + 1.5
+            while time.time() < min(end, next_send):
+                try:
+                    chunk = ser.read(64)
+                except Exception:
+                    break
+                if chunk:
+                    buf += chunk.decode("ascii", "ignore")
+                    if "OK" in buf.upper():
+                        return True
+                time.sleep(0.05)
+            if time.time() >= end:
+                break
         return "OK" in buf.upper()
     finally:
         try:
@@ -5270,6 +5387,33 @@ def resolved_at_port(cfg, probed_port="", probed_ok=False):
     if probed_ok and probed_port:
         return str(probed_port)
     return cur
+
+
+def resolve_at_port_checked(cfg, probed_port="", probed_ok=False, log=None,
+                            available=None):
+    """在 resolved_at_port 基础上核对配置口是否还在当前串口列表里。
+
+    探测失败时 resolved_at_port 会回退到配置口。但 UE 尚未开机 / COM 号变了 /
+    线松时配置口可能根本不在枚举列表（真机 2026-12-04 17:15 的 COM13
+    → FileNotFoundError），硬打只会白等两轮再熔断。available 可传枚举到的
+    口集合；传 None 时现场枚举。
+    """
+    final = resolved_at_port(cfg, probed_port, probed_ok)
+    if probed_ok or not final:
+        return final
+    if available is None:
+        try:
+            available = {p.device for p in serial.tools.list_ports.comports()}
+        except Exception:
+            available = set()
+    if available and final not in available:
+        if log:
+            log("[AT] 配置口 %s 不在当前串口列表（UE 未开机/COM 号变了/线松）"
+                 " → 本轮跳过 AT；请等 UE 开机后点【检测】重选" % final)
+        cfg["at_port"] = ""          # 仅内存态失效，避免后续再取到无效口
+        cfg["at_port_detected"] = ""
+        return None
+    return final
 
 
 def _at_port_for(cfg):
@@ -5467,7 +5611,7 @@ def at_rat_lock(cfg, log=None):
             log("[AT锁网] AT 口已熔断（连续零回显），跳过 %s 锁定" % name)
         return False
     if log:
-        log("[AT锁网] 建小区前把模组锁到 %s：%s（口 %s）" % (name, "; ".join(cmds), port))
+        log("[AT锁网] 小区就绪后把模组锁到 %s：%s（口 %s）" % (name, "; ".join(cmds), port))
     ok = False
     if _AT_SER_LOCK.acquire(timeout=8):
         try:
@@ -5689,18 +5833,19 @@ GSM_CEST_WAIT_S = 25.0   # 拨号后等 CEST 的上限（参考工具 6s 到 CES
 
 
 def gsm_cold_start_at(port, log=None, off_s=GSM_COLD_OFF_S,
-                      ready_s=GSM_COLD_READY_S):
+                      ready_s=GSM_COLD_READY_S, tag="[GSM冷启]"):
     """AT+CFUN=0 → 等 off_s → AT+CFUN=1 → 等 +CPIN: READY（最多 ready_s）。
 
     不冷启动时模组会带着上一轮的制式/频段缓存扫网，仪表侧只看得到小区
     ON,ADJ，UE 永远不 SYNC。返回 True 表示 CFUN=1 已送达（READY 没来也继续，
-    部分模组 CFUN 后不主动报 CPIN）。
+    部分模组 CFUN 后不主动报 CPIN）。tag 按调用制式传，避免 LTE/WCDMA 流程
+    里出现误导性的 [GSM冷启] 标签。
     """
     if not serial or not port:
         return False
     if at_breaker_open():
         if log:
-            log("[GSM冷启] AT 口已熔断（连续零回显），跳过 CFUN 冷启动")
+            log("%s AT 口已熔断（连续零回显），跳过 CFUN 冷启动" % tag)
         return False
     ser = None
     any_resp = [False]
@@ -5712,7 +5857,7 @@ def gsm_cold_start_at(port, log=None, off_s=GSM_COLD_OFF_S,
                 break
             except Exception as e:
                 if log:
-                    log("[GSM冷启] %s 打不开: %s" % (port, e))
+                    log("%s %s 打不开: %s" % (tag, port, e))
                 if attempt == 1:
                     return False
                 time.sleep(0.8)
@@ -5733,7 +5878,7 @@ def gsm_cold_start_at(port, log=None, off_s=GSM_COLD_OFF_S,
             ser.reset_input_buffer()
             ser.write((cmd + "\r\n").encode())
             if log:
-                log("[GSM冷启] %s > %s" % (port, cmd))
+                log("%s %s > %s" % (tag, port, cmd))
             deadline = time.time() + wait
             got_ready = False
             seen_ok = False
@@ -5747,7 +5892,7 @@ def gsm_cold_start_at(port, log=None, off_s=GSM_COLD_OFF_S,
                     continue
                 any_resp[0] = True
                 if log:
-                    log("[GSM冷启] %s < %s" % (port, line))
+                    log("%s %s < %s" % (tag, port, line))
                 _u = line.upper()
                 if track_detach and ("ME DETACH" in _u
                                      or "RADIOPOWER: 0" in _u
@@ -5786,15 +5931,16 @@ def gsm_cold_start_at(port, log=None, off_s=GSM_COLD_OFF_S,
         # URC 只代表模组侧脱网，不代表协议栈已清理可重新干净附着，故不再据此提前。
         _off_wait = max(0.0, float(off_s))
         if log:
-            log("[GSM冷启] 等 %.1fs 让模组彻底脱网（CFUN=0%s）"
-                % (_off_wait, "，已见 DETACH，仍等满供协议栈清理"
+            log("%s 等 %.1fs 让模组彻底脱网（CFUN=0%s）"
+                % (tag, _off_wait, "，已见 DETACH，仍等满供协议栈清理"
                    if detach_seen[0] else ""))
         time.sleep(_off_wait)
         _raise_if_stopped()
         ready, seen_ok = put("AT+CFUN=1", wait=max(3.0, float(ready_s)),
                              want_ready=True)
         if log:
-            log("[GSM冷启] %s" % (
+            log("%s %s" % (
+                tag,
                 "模组已回 +CPIN: READY（协议栈重启完成）" if ready else
                 ("CFUN=1 已收到 OK，未见 +CPIN: READY（继续按已重启处理）"
                  if seen_ok else "CFUN=1 无回显")))
@@ -5804,7 +5950,7 @@ def gsm_cold_start_at(port, log=None, off_s=GSM_COLD_OFF_S,
         raise
     except Exception as e:
         if log:
-            log("[GSM冷启] 异常: %s %s" % (type(e).__name__, e))
+            log("%s 异常: %s %s" % (tag, type(e).__name__, e))
         return False
     finally:
         if not _skip:
@@ -8442,10 +8588,12 @@ def _build_fail_flags(wide_values, combo_label, cfg, headers=None,
         }
     except Exception:
         lims = {}
-    # combo 列：LTE/WCDMA 固定 3 列（band/bw/chan）；GSM 多一列 PCL。
-    # 指标列全由 active_columns 管理，UL RB / sens_limit 无判定方向（None），
-    # 循环里自然跳过。
-    prefix = 4 if is_gsm_rat() else 3
+    # combo 列数 = wide_headers() 的组合列数，指标列从这之后开始。
+    # 2026-12-04 截图 bug：这里曾写 GSM=4 / 其它=3，漏了 Frequency 列
+    # （表头是 Band/BW/Channel/Frequency[+PCL] 共 4/5 列），导致所有指标
+    # flag 错位一格——Power(20.67) 被当 ACLR(20.67<30) 标红、UTRA2-R(49.33)
+    # 被当 EVM(49.33>17.5) 标红。必须与 wide_headers 的组合列严格一致。
+    prefix = 5 if is_gsm_rat() else 4
     # GSM 频差/相差走 3GPP 固定限值（45.010 0.1ppm 随 ARFCN 缩放 / 45.005
     # 相位 RMS 5°），不用 LTE 的 freq_lim 配置（那是给 LTE FreqError 的）
     _gsm_lims = gsm_combo_cell_limits(combo_label) if is_gsm_rat() else None
@@ -10580,7 +10728,7 @@ def run_selftest():
     cfg.update({"band": "OB2", "eatt": 2.0, "tpc_settle": "0"})
     cmds, meta = build_signaling_init(cfg, band="OB2", bw="B100")
     joined = "\n".join(cmds)
-    for token in ("*RST", "ROUT:LTE:SIGN:SCEN:SCEL RF1C,RX1,RF1C,TX1",
+    for token in ("ROUT:LTE:SIGN:SCEN:SCEL RF1C,RX1,RF1C,TX1",
                   "CONF:LTE:SIGN:BAND OB2", "CONF:LTE:SIGN:CELL:BAND:DL B100",
                   "CONF:LTE:SIGN:UL:PMAX 23.0", "CONF:LTE:SIGN:CONN:UET RMC",
                   "CONF:LTE:SIGN:CONN:STYP RMC", "CONF:LTE:SIGN:RFS:ENPMode ULPC",
@@ -10646,6 +10794,13 @@ def run_selftest():
     # RBP 固定 LOW（ASRrun 参考流程），避免切带宽/STYP 后位置残留
     assert "CONF:LTE:SIGN:CONN:RMC:RBP:DL LOW" in joined, "RBP DL"
     assert "CONF:LTE:SIGN:CONN:RMC:RBP:UL LOW" in joined, "RBP UL"
+    # 初始化 UL 一律 TX 口径满 RB：B5 10MHz 的 ul_cfg 是 25@25（RX 灵敏度口径），
+    # 初始化不能用它，否则 N25+P25 与后续 TX 满 RB 不一致（真机 17:31 log）
+    _c5, _ = build_signaling_init(dict(cfg), band="OB5", bw="B100")
+    _c5j = "\n".join(_c5)
+    assert "CONF:LTE:SIGN:CONN:RMC:UL N50,QPSK,KEEP" in _c5j, _c5j
+    assert "CONF:LTE:SIGN:CONN:RMC:RBP:UL LOW" in _c5j, _c5j
+    assert "RMC:RBP:UL P25" not in _c5j, _c5j
     # 首组合带宽决定初始化满 RB：1.4MHz→N6（不能沿用 cfg 默认 N50）
     _c14, _ = build_signaling_init(dict(cfg), band="OB5", bw="B014")
     assert "CONF:LTE:SIGN:CONN:RMC:DL N6,QPSK,KEEP" in "\n".join(_c14), "RB B014"
@@ -11087,6 +11242,14 @@ def run_selftest():
     assert rank_at_ports(_ports, prefer="COM1")[0][0] == "COM1", \
         "配置口要排最前先探（否则永远不知道该换掉它）"
     assert rank_at_ports(_ports, prefer="com1")[0][0] == "COM1", "prefer 大小写不敏感"
+    # 下载口即使带 asr 关键词也必须排最后（真机 17:31 COM4 抢在 COM13 前面）
+    _dl_ports = [("COM4", "ASR Serial Download Device (COM4)"),
+                 ("COM1", "通信端口 (COM1)"),
+                 ("COM13", "ASR Modem Device (COM13)")]
+    assert is_download_port("ASR Serial Download Device (COM4)") is True
+    assert is_download_port("ASR Modem Device (COM13)") is False
+    assert rank_at_ports(_dl_ports)[0][0] == "COM13", rank_at_ports(_dl_ports)
+    assert rank_at_ports(_dl_ports)[-1][0] == "COM4", rank_at_ports(_dl_ports)
     # 探测结果 → 实际用哪个口
     assert resolved_at_port({"at_port": "COM1"}, "COM18", True) == "COM18"
     assert resolved_at_port({"at_port": "COM1"}, "COM1", True) == "COM1"
@@ -11095,14 +11258,64 @@ def run_selftest():
     assert resolved_at_port({"at_port": "auto", "at_port_detected": "COM7"},
                             "COM7", True) == "COM7"
     assert resolved_at_port({}, "", False) == ""
+    # 上电后重探：配置口已不在枚举列表时必须跳过，不再硬打（真机 17:15 COM13）
+    _cfg_gone = {"at_port": "COM13"}
+    _gone_log = []
+    assert resolve_at_port_checked(_cfg_gone, "", False, _gone_log.append,
+                                   {"COM18"}) is None
+    assert _cfg_gone["at_port"] == ""
+    assert any("不在当前串口列表" in s for s in _gone_log), _gone_log
+    # 配置口仍在列表里时照常回退（探测无回显，但模组可能再过几秒就起来）
+    assert resolve_at_port_checked({"at_port": "COM18"}, "", False, None,
+                                   {"COM18"}) == "COM18"
+    # 探测确认的口优先（即使配置口不在列表里）
+    assert resolve_at_port_checked({"at_port": "COM13"}, "COM18", True, None,
+                                   {"COM18"}) == "COM18"
     # 探测缓存读写（GUI 探测线程写、初始化线程读）
     at_probe_store("COM18", True)
     assert at_probe_result()[0] == "COM18" and at_probe_result()[1] is True
     at_probe_store("", False)
     assert at_probe_result() == ("", False, at_probe_result()[2])
+    # 探测全无回显 → 初始化段跳过 CFUN/锁网的判据（17:57/17:59 实证）
+    _pp, _pok, _pts = at_probe_result()
+    assert not (_pok and _pp), "全无回显时不应进入 CFUN/锁网分支"
+    at_probe_store("COM13", True)
+    _pp, _pok, _pts = at_probe_result()
+    assert _pok and _pp, "探测有回显时应进入 CFUN/锁网分支"
+    at_probe_store("", False)
+    # 冷启动日志标签按制式传，LTE 流程不再出现 [GSM冷启]
+    import inspect as _inspect
+    assert "tag=" in str(_inspect.signature(gsm_cold_start_at)), \
+        "gsm_cold_start_at 应支持 tag 参数"
     if serial is not None:
         # 不存在的口：探测必须立刻返回 False，不能抛异常/不能卡住
         assert _probe_one_at_port("COM_NOT_EXIST", timeout=0.4) is False
+        # 探测必须置 DTR/RTS（与 at_send_sequence 一致）：缺这两行会把有回显的口
+        # 误判成死口（2026-12-04 18:31 那轮 COM13 一直在设备里却全无回显）。
+        _real_serial_cls = serial.Serial
+        _dtr_seen = {}
+        class _DtrProbeSerial(object):
+            def __init__(self, *a, **kw):
+                _dtr_seen.clear()
+            def __setattr__(self, k, v):
+                _dtr_seen[k] = v
+            def reset_input_buffer(self):
+                pass
+            def write(self, b):
+                pass
+            def flush(self):
+                pass
+            def read(self, n):
+                return b"AT OK\r\n"
+            def close(self):
+                pass
+        try:
+            serial.Serial = _DtrProbeSerial
+            assert _probe_one_at_port("COM_MOCK_DTR", timeout=0.4) is True
+            assert _dtr_seen.get("dtr") is True and _dtr_seen.get("rts") is True, \
+                "AT 探测必须置 DTR/RTS，与实际发命令一致"
+        finally:
+            serial.Serial = _real_serial_cls
         assert probe_at_port([], prefer="") == ("", [])    # --- wait_for 轮询日志降噪（2026-12-01：35 万行日志里 14.5 万行是重复的
     #     `EBLer:STAT? -> RUN`，22MB 里约 9MB 纯噪音）---
     # 驻留确认：无 AT 口必须立刻返回，不能抛异常也不能卡住
@@ -11241,6 +11454,20 @@ def run_selftest():
     _cl4 = []
     assert ensure_connected(_cs4, log=_cl4.append, timeout=1) == "ON"
     assert _cs4.writes == [], _cs4.writes
+    # 初始化建链：注册停滞在 ON → ATT 一到就重发 ACT CONN → CEST
+    # （真机 2026-12-04 17:15 那轮旧逻辑只发一次，UE 后来到 ATT 无人再推）
+    _cs5 = _ConnScpi(["ON", "ON", "ATT", "ATT", "CEST", "CEST"])
+    _cl5 = []
+    _ok5, _st5 = wait_att_then_cest(_cs5, _cl5.append, "Q", "ACT CONN",
+                                    False, "ON", att_timeout=3, cest_timeout=3)
+    assert _ok5 and _st5 == "CEST", (_ok5, _st5, _cl5)
+    assert _cs5.writes == ["ACT CONN"], _cs5.writes
+    assert any("立即重发 ACT CONN" in s for s in _cl5), _cl5
+    # 注册阶段已成功（ATT）时不重复等 ATT、也不重发 ACT CONN
+    _cs6 = _ConnScpi(["CEST"])
+    _ok6, _st6 = wait_att_then_cest(_cs6, None, "Q", "ACT CONN",
+                                    True, "ATT", att_timeout=1, cest_timeout=1)
+    assert _ok6 and _st6 == "CEST" and _cs6.writes == [], (_ok6, _st6, _cs6.writes)
     # --- 暂停/停止探针：模块级长等待（AT 恢复 CFUN、切 TDD 前 AT 序列）靠它中断 ---
     set_run_stop_probe(None)
     assert run_stop_mode_now() == ""
@@ -11782,6 +12009,10 @@ def run_selftest():
     # Desense = 大功率灵敏度 - 小功率灵敏度
     assert abs(float(wide_both[-1]) -
                (float(wide_both[-3]) - float(wide_both[-2]))) <= 0.11, wide_both
+    # 连接后复位命令：仪表 *RST/*CLS；电源不再复位（避免 UE 断电重新枚举 COM 口）
+    assert build_reset_commands("cmw") == ["*RST", "*CLS"]
+    assert build_reset_commands("psu") == []
+    assert build_reset_commands("other") == ["*RST", "*CLS"]
     # 电源命令：E36312A 用 (@n)，E3631A 用 APPL/OUTP，不能混用
     pv = build_psu_voltage_commands(dict(cfg, psu_enable=True, psu_voltage="3.8", psu_channel="P6V"))
     assert "SOUR:VOLT 3.8000,(@1)" in pv and "OUTP ON,(@1)" in pv
@@ -12008,6 +12239,38 @@ def run_selftest():
                          metrics=_metrics_all)
     hdr_all = wide_headers(_metrics_all)
     assert len(wide) == len(hdr_all)
+    # 单元格标红列对齐：prefix 必须与 wide_headers 组合列数严格一致。
+    # 2026-12-04 bug：少算 Frequency 列 → Power(20.67<30) 和
+    # UTRA2-R(49.33>17.5) 被误标红。用真实档位的合成行回归。
+    _fail_cfg = {"metrics": dict(_metrics_all), "evm_lim": "17.5",
+                 "aclr_lim": "30", "freq_lim": "100", "psu_enable": True}
+    _fh = wide_headers(_metrics_all, "high", True, ["high"])
+    _fi = {h.replace("\n", " "): i for i, h in enumerate(_fh)}
+    _fw = [""] * len(_fh)
+    for _name, _val in (("Band", "B5"), ("BW", "1.4MHz"),
+                        ("UL Channel", "CH20407"), ("UL Frequency (MHz)", 824.7),
+                        ("Voltage (V)", 3.8), ("Current@Pmax (mA)", 341.6),
+                        ("Power@Pmax (dBm)", 20.67),
+                        ("E-UTRA1-L@Pmax (dB)", 44.55),
+                        ("E-UTRA1-R@Pmax (dB)", 45.25),
+                        ("UTRA1-L@Pmax (dB)", 45.32),
+                        ("UTRA1-R@Pmax (dB)", 45.65),
+                        ("UTRA2-L@Pmax (dB)", 49.66),
+                        ("UTRA2-R@Pmax (dB)", 49.33),
+                        ("EVM RMS@Pmax (%)", 1.3),
+                        ("Freq Error@Pmax (Hz)", 12)):
+        if _name in _fi:
+            _fw[_fi[_name]] = _val
+    _ff = _build_fail_flags(_fw, "B5", _fail_cfg, power_modes=["high"])
+    assert not _ff[_fi["Power@Pmax (dBm)"]], "Power 不该被 ACLR 限值误标红"
+    assert not _ff[_fi["UTRA2-R@Pmax (dB)"]], "UTRA2-R 不该被 EVM 限值误标红"
+    assert not _ff[_fi["EVM RMS@Pmax (%)"]], "合格 EVM 不该标红"
+    # 真超限仍须标红：把 UTRA2-L 压到 25(<30) 与 EVM 抬到 20(>17.5)
+    _fw[_fi["UTRA2-L@Pmax (dB)"]] = 25.0
+    _fw[_fi["EVM RMS@Pmax (%)"]] = 20.0
+    _ff2 = _build_fail_flags(_fw, "B5", _fail_cfg, power_modes=["high"])
+    assert _ff2[_fi["UTRA2-L@Pmax (dB)"]], "ACLR 真超限必须标红"
+    assert _ff2[_fi["EVM RMS@Pmax (%)"]], "EVM 真超限必须标红"
     # TX+RX 都勾 → 信道列并列 "UL / DL"（B1 中信道 DL 300 → UL 18300），
     # 频率列紧随其后并列 UL / DL 频率（1927.5 / 2120.0 MHz）
     assert wide[0] == "B1" and wide[1] == "10MHz"
@@ -12221,17 +12484,25 @@ def run_selftest():
     # conn_cest 比 conn_ready 严格：ATT 不算、CEST 才算
     assert conn_cest("ATT") is False and conn_cest("CEST") is True
     assert conn_ready("ATT") is True
-    # 运行日志：每轮测试可重建到指定文件名（与结果文件同名）
+    # 运行日志：首轮改名续写（启动+测量一个文件），第二轮另起新文件
     import tempfile, shutil
     td_log = tempfile.mkdtemp(prefix="cmw_log_")
     lg = RunLogger(base_dir=td_log)
+    _orig_lp = lg.path
     _lp = os.path.join(td_log, "logs", "LTE_20260101_000000.log")
     lg.restart(_lp)
     lg.write("round-check")
+    assert not os.path.exists(_orig_lp), "首轮必须改名续写，不留旧前缀日志"
+    _lp2 = os.path.join(td_log, "logs", "LTE_20260102_000000.log")
+    lg.restart(_lp2)
+    lg.write("second-round")
     lg.close()
     _lt = open(_lp, encoding="utf-8").read()
-    assert os.path.basename(lg.path) == "LTE_20260101_000000.log"
-    assert "round-check" in _lt and "启动时间" in _lt
+    _lt2 = open(_lp2, encoding="utf-8").read()
+    assert os.path.basename(lg.path) == "LTE_20260102_000000.log"
+    assert "round-check" in _lt and "启动时间" in _lt and "本轮测试开始" in _lt
+    assert os.path.isfile(_lp) and os.path.isfile(_lp2)
+    assert "second-round" in _lt2 and "round-check" not in _lt2
     shutil.rmtree(td_log, ignore_errors=True)
     # 导出
     td = tempfile.mkdtemp(prefix="cmw_self_")
@@ -16625,31 +16896,40 @@ class App(tk.Tk):
 
         threading.Thread(target=worker, daemon=True).start()
 
-    def _resolve_at_port_for_run(self, cfg, wait_s=8.0, probe_if_missing=True):
+    def _resolve_at_port_for_run(self, cfg, wait_s=8.0, probe_if_missing=True,
+                                 force_probe=False):
         """本轮开跑前确定真正能用的 AT 口（初始化与测量线程都先过这一关）。
 
         1) 等启动那次主动探测跑完（最多 wait_s；正常 1~3s 就好）；
         2) 探测说配置口没回显 → 改用探测到的口，同步界面+落盘，清 AT 熔断；
-        3) 从来没探测过（刚打开就点初始化）→ 这里同步补探一次。
+        3) 从来没探测过（刚打开就点初始化）→ 这里同步补探一次；
+        4) force_probe=True：忽略旧缓存强制重探。UE 开机过程中 COM 口会变化
+           （先下载口后 modem 口），启动时探到的结果可能过期（2026-12-04
+           17:15 那轮 COM13 就是因为探测发生在上电前、之后不再重探而漏掉）。
         返回最终使用的口（可能为 None）。会原地改 cfg["at_port"]。
         """
         _t0 = time.time()
         while getattr(self, "_at_probing", False) and time.time() - _t0 < wait_s:
             time.sleep(0.2)
         probed, ok, ts = at_probe_result()
-        if not ts and probe_if_missing and serial is not None:
+        if (force_probe or not ts) and probe_if_missing and serial is not None:
             try:
                 cur = _at_port_for(cfg) or ""
                 ports = [(p.device, (p.description or "").strip())
                          for p in serial.tools.list_ports.comports()]
                 if ports:
-                    probed, _hits = probe_at_port(ports, prefer=cur, log=None)
+                    probed, _hits = probe_at_port(ports, prefer=cur, log=self.log)
                     ok = bool(probed)
                     at_probe_store(probed, ok)
-                    self.log("[AT] 开跑前补做一次 AT 口探测：%s"
-                             % (("%s 有回显" % probed) if ok else "全部无回显"))
+                    self.log("[AT] %sAT 口探测：%s（枚举 %d 口）"
+                             % ("上电后重新做一次" if force_probe else "开跑前补做一次",
+                                ("%s 有回显" % probed) if ok else "全部无回显",
+                                len(ports)))
+                elif force_probe:
+                    self.log("[AT] 上电后仍未枚举到任何 COM 口（检查 DUT USB/驱动）")
             except Exception as _exc:
-                self.log("[AT] 开跑前探测失败：%s" % _exc)
+                self.log("[AT] %s探测失败：%s"
+                         % ("上电后" if force_probe else "开跑前", _exc))
         cur = _at_port_for(cfg) or ""
         # 用户开跑前可能手动换过口：先单独验它自己有没有回显，有就尊重用户选择，
         # 不要拿旧探测结果硬顶（否则「我刚选了 COM25，一点初始化又跳回 COM18」）。
@@ -16661,7 +16941,7 @@ class App(tk.Tk):
                     at_probe_store(cur, True)
             except Exception:
                 pass
-        final = resolved_at_port(cfg, probed, ok)
+        final = resolve_at_port_checked(cfg, probed, ok, self.log)
         if ok and final and final.upper() != cur.upper():
             self.log("[AT] 配置的 AT 口 %s 无 AT 回显 → 本轮改用探测口 %s"
                      "（已同步界面并保存）" % (cur or "（空）", final))
@@ -17289,12 +17569,24 @@ class App(tk.Tk):
             # 修改了带宽勾选（真机 180539.log：init 按 10MHz 建小区，
             # 测量首组合却是 1.4MHz，快速路径未重配 RMC → MEV 全 INV）。
             self.cell_actual = (band, bw)
-            # AT 口必须在建小区前定下来：启动探测若发现配置口（常常是主板 COM1）
-            # 没有 AT 回显，这里就换成真正应答的口，否则后面 CFUN/AT*BAND/ATD112
-            # 全是零回显白等（2026-12-03 08:59 那轮 20s 白等 + GSM 无业务信道）。
-            self._resolve_at_port_for_run(cfg)
+            # AT 口探测放在「上电 + 小区 ON,ADJ」之后、CFUN 之前（见步骤 ②.7）。
+            # 电源已不再复位，COM 口全程都在设备管理器里，不需要记录上电前口集合
+            # 去等新口枚举。
             scpi = self._connect_scpi()
             psu = self._connect_psu()
+
+            # --- 步骤 ⓪：复位仪表（原始状态未知，先回到确定态）---
+            # 仪表 *RST 清掉上一次残留的小区/路由/测量配置，必须在上电/建小区之前。
+            # 电源不再复位：*RST 会关输出让 UE 断电，开机时 COM4 下载口先出、
+            # COM13 modem 口几秒后才出，AT 探测落在窗口里会误判"全无回显"
+            # （2026-12-04 现场多轮实证）。电源连接时已下发 SYST:REM。
+            self.msg_queue.put(("init_progress", "初始化 0/4：正在复位仪表…"))
+            for cmd in build_reset_commands("cmw"):
+                scpi.write(cmd)
+                self.log("[SCPI] %s（连接后复位）" % cmd)
+            time.sleep(0.3)   # 给 *RST 落地时间，避免后续命令排进复位前
+            if psu:
+                self.log("[PSU] 跳过复位（保留 UE 供电，避免重新枚举 COM 口）")
 
             # --- 步骤 ①：PSU 上电 ---
             # 先给 DUT 上电，再打开小区：UE 必须在信号发出前已开机，才有机会
@@ -17365,6 +17657,14 @@ class App(tk.Tk):
                             raise ScpiError("Cell 重启后仍未 ON,ADJ: %s" % st)
                         self.log("[Cell重启] OK — 小区重新 ON,ADJ，信号已生效")
 
+            # --- 步骤 ②.7：上电后强制探测 AT 口 ---
+            # 电源不再复位，COM 口全程在设备管理器里，不需要"等新口枚举"的
+            # 12s 窗口。启动时那次探测模组的 DTR/RTS 可能没就绪，这里在小区
+            # ON,ADJ 之后重探一次即可（探测函数已补 DTR/RTS 置位）。
+            # 配置口若已失效会由 resolve_at_port_checked 跳过 AT，不硬打不熔断。
+            self.msg_queue.put(("init_progress", "初始化 2/4：正在确认 AT 串口…"))
+            self._resolve_at_port_for_run(cfg, force_probe=True)
+
             # --- 步骤 ③：CFUN=0→1 冷启动 + 步骤 ④：AT*BAND=N 锁制式 ---
             # 参考工具 log 15:27:47~15:27:55 完整时序：
             #   ON,ADJ → Cell OFF→ON（必要时）→ at+cfun=0（等 Detach）→ at+cfun=1
@@ -17373,22 +17673,33 @@ class App(tk.Tk):
             self.msg_queue.put(("init_progress", "初始化 2/4：小区已就绪，正在重启模组…"))
             _rat_key = RAT.key if RAT is not None else "LTE"
             _at_port_any = _at_port_for(cfg) or ""
-            if _at_port_any:
-                _cold_ok = gsm_cold_start_at(
-                    _at_port_any, self.log,
-                    off_s=float(cfg.get("at_cold_off_s", GSM_COLD_OFF_S)
-                                or GSM_COLD_OFF_S),
-                    ready_s=float(cfg.get("at_cold_ready_s", GSM_COLD_READY_S)
-                                  or GSM_COLD_READY_S),
-                )
-                self.log("[AT冷启] %s %s" % (
-                    _rat_key, "已完成 CFUN=0→1" if _cold_ok else "CFUN 无回显（继续）"))
-            else:
-                self.log("[AT冷启] 未配置/未探测到 AT 口，跳过 CFUN 冷启动")
+            # 2026-12-04 17:57/17:59 两轮实证：COM13/COM15 已枚举但 AT 全无回显，
+            # 继续硬打 CFUN=0→1 + AT*BAND 有风险——CFUN=0 可能已让模组脱网、
+            # CFUN=1 无回显拉不回，UE 永久停在 ON 注册不上（那两轮 27s 仍 ON）；
+            # 而 17:31 那轮 AT 整段跳过、UE 自然注册 3s 就到 CEST。
+            # 只有探测明确有回显口时才做 CFUN/锁网；全无回显则整段跳过，
+            # 让 UE 靠小区信号自然注册，不打扰模组。
+            _probed, _probed_ok, _probed_ts = at_probe_result()
+            if _probed_ok and _probed:
+                if _at_port_any:
+                    _cold_ok = gsm_cold_start_at(
+                        _at_port_any, self.log,
+                        off_s=float(cfg.get("at_cold_off_s", GSM_COLD_OFF_S)
+                                    or GSM_COLD_OFF_S),
+                        ready_s=float(cfg.get("at_cold_ready_s", GSM_COLD_READY_S)
+                                      or GSM_COLD_READY_S),
+                        tag="[%s冷启]" % _rat_key)
+                    self.log("[AT冷启] %s %s" % (
+                        _rat_key, "已完成 CFUN=0→1" if _cold_ok else "CFUN 无回显（继续）"))
+                else:
+                    self.log("[AT冷启] 未配置/未探测到 AT 口，跳过 CFUN 冷启动")
 
-            # CFUN=1 之后再锁制式：模组刚重启完射频协议栈，紧接着发 AT*BAND
-            # 让它按指定制式扫网——此时小区信号已稳定，秒级注册。
-            at_rat_lock(cfg, self.log)
+                # CFUN=1 之后再锁制式：模组刚重启完射频协议栈，紧接着发 AT*BAND
+                # 让它按指定制式扫网——此时小区信号已稳定，秒级注册。
+                at_rat_lock(cfg, self.log)
+            else:
+                self.log("[AT冷启] 本轮 AT 口全部无回显 → 跳过 CFUN/锁网，"
+                         "让 UE 靠小区信号自然注册（避免 CFUN=0 打飞模组后拉不回）")
 
             # --- AT*BAND=N 之后的「扫网缓冲期」（关键！参考工具实证）---
             # 参考工具 ASRrun V2.0.8 log 15:27:55~15:28:00：
@@ -17444,21 +17755,22 @@ class App(tk.Tk):
                            else "FETC:LTE:SIGN:PSW:STAT?")
                 self.log("[连接] %s（小区已 ON,ADJ，等待 UE 注册后仪表 ACT CONN）"
                          % _conn_act)
-                # 先等 UE 扫网注册（REG/ATT），再发 ACT CONN → CEST
+                # 先等 UE 扫网注册（ATT/CEST），再发 ACT CONN → CEST
                 self.msg_queue.put(("init_progress", "初始化 3/4：模组已重启，等待 UE 注册…"))
                 _reg_ok, _reg_st = wait_for(
                     scpi, _conn_q, conn_ready, 15.0, 0.6, self.log,
                     query_timeout=2.0, expect=RE_PSW,
                     stall_s=6.0, stall_states=("SIGN", "ON"))
-                self.log("[连接态] %s（UE 注册）" % (_reg_st or "无响应"))
-                self.msg_queue.put(("init_progress", "初始化 4/4：UE 已注册，正在建立业务信道…"))
+                self.log("[连接态] %s（%s）" % (
+                    _reg_st or "无响应",
+                    "UE 已注册" if _reg_ok else "未等到注册，继续尝试建链"))
+                self.msg_queue.put(("init_progress", "初始化 4/4：正在建立业务信道…"))
                 scpi.write(_conn_act)
                 self.log("[SCPI] " + _conn_act)
-                _conn_ok, st = wait_for(
-                    scpi, _conn_q,
-                    lambda s: "CEST" in (s or "").upper(),
-                    10.0, 0.5, self.log, query_timeout=2.0, expect=RE_PSW,
-                    stall_s=5.0, stall_states=("ATT", "SIGN", "ON"))
+                # 注册没等到（停滞在中间态）时盯住 ATT，一到就重发 ACT CONN
+                # 推进 CEST；注册已成功则直接确认 CEST。
+                _conn_ok, st = wait_att_then_cest(
+                    scpi, self.log, _conn_q, _conn_act, _reg_ok, _reg_st)
                 self.log("[连接态] %s（CONN 建链）"
                          % ("已进入 CEST" if _conn_ok else
                             ("当前 %s" % (st or "无响应"))))
@@ -17856,6 +18168,8 @@ class App(tk.Tk):
         # 每轮测试独立日志：与即将导出的结果文件共用同一时间戳（一一匹配）。
         # 前缀跟制式走（LTE_/WCDMA_/GSM_），否则测 GSM 也生成 LTE_xxx.log/xlsx，
         # 事后按文件名分不出制式。整轮固定下来，日志/快照/报告都用它。
+        # 首轮 restart 会把启动日志改名到这个文件后继续追加，所以 AT 探测/
+        # 初始化记录也在同一文件，不再另产 cmw500_*.log。
         _pfx = rat_file_prefix(cfg.get("rat"))
         self._run_prefix = _pfx
         _base_stamp = _start_dt.strftime("%Y%m%d_%H%M%S")
@@ -19742,7 +20056,8 @@ class App(tk.Tk):
                     # AT 口连续零回显 → 已熔断：日志 + 红字状态栏 + 非模态提示。
                     # 不弹模态框：测量还在跑，不能让人工确认卡住主线程。
                     _txt = str(payload or "")
-                    self.log("[AT熔断] " + _txt)
+                    # 熔断函数 _at_note_result() 已用同一份 log 打过 [AT熔断]，
+                    # 这里只做界面提示，不再重复写一遍日志（2026-12-04 两轮日志重复）。
                     try:
                         self.status_label.config(style="Alert.TLabel")
                     except Exception:
