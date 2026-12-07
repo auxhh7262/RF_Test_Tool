@@ -9142,7 +9142,11 @@ def make_wide_row(combo_label, data, limits=None, metrics=None,
         elif kind == "low":
             src = psu_m or psu_lo or (psu if len(modes) == 1 else {})
         else:
-            src = psu_m
+            # custom（闭环功率）档：多档场景由补测块写入 _psu_by_mode[pm]；
+            # 单档 custom 没有补测块（run_modes[1:] 为空），_psu_by_mode 始终为空，
+            # 但该档电流已随循环前快照存进 psu/psu_high（采集端 else 分支），
+            # 此时回退取它，否则 CLOOP 场景报告电流列空白（142529/135410 log 实证）。
+            src = psu_m or (psu_hi or psu if len(modes) == 1 else {})
         ckey = ("current_" + pm) if kind == "custom" else \
             ("current_pmax" if kind == "high" else "current_pmin")
         vals[ckey] = fmt(src.get("current"), 1)
@@ -12361,6 +12365,29 @@ def run_selftest():
     assert _w_bad[h_both_tx.index("EVM RMS@Pmin\n(%)")] == "无效(Rel3)", _w_bad
     assert _w_bad[h_both_tx.index("Power@Pmax\n(dBm)")] == "22.80", _w_bad
     assert xlsx_highlight_kind("Power@Pmin", "无效(Rel3)") == "empty"
+    # CLOOP（custom 单档闭环功率）电流：采集端把该档电流存在 psu/psu_high，
+    # 但没有补测块 → _psu_by_mode 为空。make_wide_row 必须回退取 psu 的电流，
+    # 否则报告 Current 列空白（2026-12-07 142529/135410 两份 log 实证 12/12 全空）。
+    _d_cl = dict(d)
+    _d_cl["psu"] = {"current": 95.5, "voltage": 5.0}
+    _d_cl.pop("psu_high", None)
+    _d_cl.pop("_psu_by_mode", None)
+    _h_cl = wide_headers(_metrics_all, "custom:-20", True, ["custom:-20"])
+    _w_cl = make_wide_row("B20 / 5MHz / 低(CH24175)", _d_cl, None,
+                          metrics=_metrics_all, power_modes=["custom:-20"])
+    assert len(_w_cl) == len(_h_cl)
+    assert _w_cl[_h_cl.index("Current@-20dBm\n(mA)")] == "95.5", \
+        (_w_cl, _h_cl)
+    # 多档场景 custom 有专属快照时优先用它，不回退到 psu（那是首档电流）
+    _d_cl2 = dict(_d_cl)
+    _d_cl2["psu"] = {"current": 350.0, "voltage": 5.0}
+    _d_cl2["_psu_by_mode"] = {"custom:-20": {"current": 95.2, "voltage": 5.0}}
+    _h_cl2 = wide_headers(_metrics_all, "high", True, ["high", "custom:-20"])
+    _w_cl2 = make_wide_row("B20 / 5MHz / 低(CH24175)", _d_cl2, None,
+                           metrics=_metrics_all,
+                           power_modes=["high", "custom:-20"])
+    assert _w_cl2[_h_cl2.index("Current@-20dBm\n(mA)")] == "95.2", \
+        (_w_cl2, _h_cl2)
     # MEV 结果有效性：全 INV 应判 valid=False（UE 未注册场景）
     class _FakeScpi:
         def __init__(self, resp):
