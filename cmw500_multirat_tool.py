@@ -1187,7 +1187,7 @@ GSM_TX_COLUMNS = {
 }
 # GSM TX 指标的展示顺序：功率 → 频差 → 相差。
 # 开关谱/调制谱**不进宽表**：仪表给的是 41 槽数组（20 负 + 载波 + 20 正，
-# 真正有值的是频偏表里的点：调制谱 11 点、开关谱 7 点，每点还分 ±两侧），
+# 真正有值的是频偏表里的点：调制谱 11 点、开关谱 4 点，每点还分 ±两侧），
 # 结果表一个格子只能放一个最差值，界面放不下；
 # 改为固定测量 + 全量写入报告（txt 的【开关谱/调制谱】章节、
 # xlsx 的「开关谱」「调制谱」两页），界面不显示这两列。
@@ -1323,6 +1323,9 @@ SENS_POWER_LABELS = {
 # 的自定义按闭环功率目标(dBm)展开成额外结果列，见 power_scenario_modes()。
 POWER_SCENARIO_KEYS = ("high", "low", "custom")
 POWER_SCENARIO_LABELS = {"high": "Pmax", "low": "Pmin", "custom": "自定义"}
+# GSM 的场景按 PCL 档称呼（PCLmax/PCLmin），与 LTE/WCDMA 的功率档 Pmax/Pmin
+# 区分开；仅用于 2G 场景复选框与状态栏文案，其它制式仍用 POWER_SCENARIO_LABELS。
+GSM_POWER_SCENARIO_LABELS = {"high": "PCLmax", "low": "PCLmin", "custom": "自定义"}
 
 # 自定义闭环功率里的"全局"频段项：频段键 '*' + 带宽键 '*' = 对所有频段、
 # 所有带宽统一生效（个别频段自己设了值时优先用自己的）。
@@ -2239,6 +2242,287 @@ def _pcl_range_groups(val):
     elif isinstance(val, int):
         out.append((val, val))
     return out
+
+
+# 本轮 GSM 的 PCL 展示上下文。列后缀不用绝对 PCL 号，而用「语义档」：
+#   max  = 该频段配置里功率最高的档（PCL 号最小）
+#   min  = 该频段配置里功率最低的档（PCL 号最大）
+#   c1.. = 中间自定义档（按 PCL 升序排，跨频段按序号对齐）
+# 这样 900 族的 PCL5/12 与 DCS/PCS 的 PCL0/7 都落在 @PCLmax / @PCLmin
+# 两列，不再因为绝对号不同而出现 4 列、互相错列。
+_GSM_PCL_TAGS = []
+_GSM_PCL_TAG_MAP = {}
+
+
+def gsm_pcls_for_cfg(cfg, bands=None):
+    """本轮 GSM 所有选中频段会测的 PCL 全集（升序去重，绝对 PCL 号）。
+
+    用于日志/摘要；展示层的列后缀请用 gsm_pcl_tags_for_cfg()。
+    """
+    cfg = cfg or {}
+    picked = set()
+    for b in (bands if bands is not None else (cfg.get("bands") or [])):
+        try:
+            for p in (gsm_pcl_list_for(b, cfg) or []):
+                picked.add(int(p))
+        except (TypeError, ValueError):
+            continue
+    return sorted(picked)
+
+
+def gsm_pcl_source_for_band(band, cfg):
+    """某频段每个待测 PCL 的来源场景：{pcl: 'high'|'low'|'custom'}。
+
+    与 gsm_pcl_list_for() 同源同优先级，只是保留「这个 PCL 是 Pmax / Pmin /
+    自定义里的哪一档」。标签语义档必须按来源打，不能按 PCL 数值位置猜：
+    勾自定义时那个 PCL 可能恰好是该频段最小 PCL，按位置会被错标成 min。
+    老配置（无 power_scenarios）返回 {}，由调用方走位置兜底。
+    """
+    cfg = cfg or {}
+    if not cfg.get("power_scenarios"):
+        return {}
+    modes = normalize_power_scenarios(cfg["power_scenarios"])
+    src = {}
+    if "high" in modes:
+        try:
+            src[int(rat_drivers.gsm_maxpower_pcl(band))] = "high"
+        except (TypeError, ValueError):
+            pass
+    if "low" in modes:
+        try:
+            src[int(rat_drivers.gsm_minpower_pcl(band))] = "low"
+        except (TypeError, ValueError):
+            pass
+    if "custom" in modes:
+        groups = (cfg.get("gsm_pcl_ranges") or {}).get(band)
+        if not groups:
+            # 与 gsm_pcl_list_for 一致：未设范围的频段按 Pmax 测
+            try:
+                p = int(rat_drivers.gsm_maxpower_pcl(band))
+                src.setdefault(p, "custom")
+            except (TypeError, ValueError):
+                pass
+        else:
+            try:
+                a_lo, a_hi = rat_drivers.gsm_pcl_allowed(band)
+            except Exception:
+                a_lo, a_hi = 0, 999
+            for lo, hi in _pcl_range_groups(groups):
+                try:
+                    lo, hi = int(lo), int(hi)
+                except (TypeError, ValueError):
+                    continue
+                if lo > hi:
+                    lo, hi = hi, lo
+                for p in range(max(lo, a_lo), min(hi, a_hi) + 1):
+                    # high/low 与自定义重叠时，归到 high/low（显式场景优先）
+                    src.setdefault(p, "custom")
+    return src
+
+
+def gsm_pcl_tags_for_cfg(cfg, bands=None):
+    """返回 (列后缀列表, {频段: {绝对PCL: 语义档}})。
+
+    语义档按「场景来源」打（2026-12-09 修正）：
+      high = Pmax → max；low = Pmin → min；custom = 自定义 → c1..cN。
+    不再按 PCL 数值位置猜首/末档——勾自定义时那档可能恰是该频段最小 PCL，
+    按位置会被错标成 PCLmin（用户 2026-12-09 反馈）。cN 在所有频段间按
+    档位序号对齐（900 族自定义 PCL12 与 DCS 自定义 PCL7 都落 @PCLc1）。
+    老配置（无 power_scenarios）保留按位置兜底：首=max、末=min、中间=cN。
+    """
+    cfg = cfg or {}
+    tag_map = {}
+    used = set()
+    new_scenarios = bool(cfg.get("power_scenarios"))
+    for b in (bands if bands is not None else (cfg.get("bands") or [])):
+        try:
+            pcls = sorted({int(p) for p in (gsm_pcl_list_for(b, cfg) or [])})
+        except (TypeError, ValueError):
+            pcls = []
+        m = {}
+        src = gsm_pcl_source_for_band(b, cfg) if new_scenarios else {}
+        if src:
+            # 按来源打标签：high→max / low→min / custom→cN（PCL 升序）
+            custom_sorted = [p for p in pcls if src.get(p) == "custom"]
+            for p in pcls:
+                kind = src.get(p)
+                if kind == "high":
+                    tag = "max"
+                elif kind == "low":
+                    tag = "min"
+                elif kind == "custom":
+                    tag = "c%d" % (custom_sorted.index(p) + 1)
+                else:
+                    # 理论上不会发生；按位置兜底避免丢档
+                    tag = "max" if p == pcls[0] else "min"
+                m[p] = tag
+                used.add(tag)
+        else:
+            # 老配置/无来源信息：按位置兜底
+            for i, p in enumerate(pcls):
+                if len(pcls) == 1:
+                    old_min = (str(cfg.get("gsm_pcl_mode", "max") or "max").lower()
+                               == "min")
+                    tag = "min" if old_min else "max"
+                elif i == 0:
+                    tag = "max"
+                elif i == len(pcls) - 1:
+                    tag = "min"
+                else:
+                    tag = "c%d" % i
+                m[p] = tag
+                used.add(tag)
+        tag_map[b] = m
+    order = [t for t in (["max", "min"] +
+                         ["c%d" % i for i in range(1, len(used) + 1)])
+             if t in used]
+    return order, tag_map
+
+
+def set_gsm_pcl_context(pcls, cfg=None):
+    """刷新模块级 PCL 展示上下文（开测/导出/自检调用）。
+
+    传 (tags, map) 可直接设语义档；传数字 PCL 列表时按 cfg（若有）推导。
+    """
+    global _GSM_PCL_TAGS, _GSM_PCL_TAG_MAP
+    if isinstance(pcls, tuple) and len(pcls) == 2 and isinstance(pcls[1], dict):
+        _GSM_PCL_TAGS, _GSM_PCL_TAG_MAP = pcls[0], pcls[1]
+    else:
+        tags, mapping = gsm_pcl_tags_for_cfg(cfg or {},
+                                             bands=(list((cfg or {}).get("bands") or [])
+                                                    if cfg else None))
+        if cfg and any(str(x).isdigit() for x in (pcls or [])):
+            # cfg 存在但调用方传了绝对 PCL：按 map 里的映射挑实际用到的档
+            pool = set()
+            for m in mapping.values():
+                for p, t in m.items():
+                    if p in {int(x) for x in pcls}:
+                        pool.add(t)
+            tags = [t for t in tags if t in pool]
+        else:
+            # 自检/老调用只给数字且无 cfg：退化为按号排序的语义档（字符串化）
+            tags = [str(x) for x in (pcls or [])]
+        _GSM_PCL_TAGS, _GSM_PCL_TAG_MAP = tags, mapping
+    return list(_GSM_PCL_TAGS)
+
+
+def gsm_pcls_resolve(pcls=None, cfg=None):
+    """显式语义档列表优先，其次从 cfg 算，最后回退到模块级上下文。
+
+    老调用传数字 PCL（如 [5,19]）时，优先按已登记的 band→PCL→档 映射换成
+    语义档；没有登记则按位置兜底（第 1 档=max、最后=min、中间=cN）。
+    """
+    if pcls is None and cfg is not None:
+        return gsm_pcl_tags_for_cfg(cfg)[0]
+    if pcls is None:
+        return list(_GSM_PCL_TAGS)
+    vals = [str(x) for x in (pcls or [])]
+    if vals and all(v.isdigit() for v in vals):
+        mapped = []
+        for v in vals:
+            n = int(v)
+            t = next((m[n] for m in _GSM_PCL_TAG_MAP.values() if n in m), None)
+            mapped.append(t or v)
+        if any(str(x).isdigit() for x in mapped):
+            n = len(mapped)
+            mapped = ["max" if i == 0 else "min" if i == n - 1 else "c%d" % i
+                      for i in range(n)] if n > 1 else ["max"]
+        vals = mapped
+    return vals
+
+
+def gsm_pcl_tag_for(band, pcl, cfg=None):
+    """绝对 PCL → 语义档（max/min/cN）；未登记时退回数字字符串。"""
+    if pcl is None:
+        return None
+    raw = str(band or "").strip()
+    key = rat_drivers.gsm_band_key_by_label(raw)
+    m = _GSM_PCL_TAG_MAP.get(raw) or _GSM_PCL_TAG_MAP.get(key)
+    if m is None and cfg:
+        mp = gsm_pcl_tags_for_cfg(cfg)[1]
+        m = mp.get(raw) or mp.get(key)
+    if m and int(pcl) in m:
+        return m[int(pcl)]
+    return str(int(pcl))
+
+
+def gsm_pcl_tag_from_combo(combo_label, cfg=None):
+    """组合名 → 语义档（从频段段 + PCL 段解析）。"""
+    parts = [p.strip() for p in str(combo_label or "").split("/")]
+    band = parts[0] if parts else ""
+    return gsm_pcl_tag_for(band, gsm_pcl_from_combo(combo_label), cfg)
+
+
+def gsm_pcl_from_combo(combo_label):
+    """从组合显示名里取 PCL 号；没有就返回 None。"""
+    for p in str(combo_label or "").split("/")[3:]:
+        m = re.match(r"^\s*PCL\s*(\d+)\s*$", p)
+        if m:
+            return int(m.group(1))
+    return None
+
+
+def gsm_channel_key(combo_label):
+    """组合 → (频段, 带宽, 信道) 展示行 key（去掉 PCL，供同信道合并）。"""
+    parts = [p.strip() for p in str(combo_label or "").split("/")]
+    band = parts[0] if parts else ""
+    bw = parts[1] if len(parts) > 1 else ""
+    chan = parts[2] if len(parts) > 2 else ""
+    m = re.search(r"CH\s*(\d+)", chan)
+    if m:
+        chan = "CH" + m.group(1)
+    return (band, bw, chan)
+
+
+def gsm_channel_label(combo_label):
+    """逐 PCL 组合 → 不带 PCL 的展示组合名（频段 / 带宽 / 位置(CH)）。"""
+    parts = [p.strip() for p in str(combo_label or "").split("/")]
+    return " / ".join([p for p in parts[:3] if p])
+
+
+def gsm_merge_wide(base, add):
+    """把逐 PCL 的 wide 行并入同信道展示行：空/'—' 不覆盖已有值。
+
+    '—' 表示该 PCL 对这个频段不适用（如 DCS 没有 PCL5），不是"没测到"，
+    所以既不能覆盖别的 PCL 的值，也不该被标成红色/橙色。
+    """
+    out = list(base or [])
+    for i, v in enumerate(add or []):
+        if i >= len(out):
+            break
+        s = str(v).strip() if v is not None else ""
+        cur = str(out[i]).strip() if out[i] is not None else ""
+        if s and s != "—" and (not cur or cur == "—"):
+            out[i] = v
+    return out
+
+
+def gsm_display_items(items, cfg=None, metrics=None, psu_enable=True,
+                      power_modes=None, gsm_pcls=None, sens_power_mode="high"):
+    """GSM 逐 PCL items → 「同一信道一行」的展示行（供 GUI/xlsx/txt/图表共用）。
+
+    断点里的 wide 列可能是旧版（PCL 独立列）布局，所以这里不直接复用它，
+    而是从 data 重新组装成当前表头，再按 (频段,带宽,信道) 合并多 PCL。
+    原始 items 仍然保留给灵敏度探底明细与开关谱/调制谱章节，续测兼容不变。
+    """
+    pcls = gsm_pcls_resolve(gsm_pcls, cfg)
+    cfg = cfg or {}
+    groups = {}
+    for it in items or []:
+        label = it.get("combo") or ""
+        key = gsm_channel_key(label)
+        d = it.get("data") or {}
+        wide = make_wide_row(label, d, metrics=metrics,
+                             psu_enable=psu_enable, power_modes=power_modes,
+                             gsm_pcls=pcls, sens_power_mode=sens_power_mode)
+        g = groups.get(key)
+        if g is None:
+            groups[key] = {"combo": gsm_channel_label(label),
+                           "wide": list(wide), "data": d, "items": [it]}
+        else:
+            g["wide"] = gsm_merge_wide(g["wide"], wide)
+            g["items"].append(it)
+    return list(groups.values())
 
 
 def normalize_gsm_pcl_ranges(raw):
@@ -3169,8 +3453,30 @@ CONFIG_DEFAULTS = {
     #   max = Pmax（900 族 PCL5/33dBm，DCS·PCS PCL0/30dBm）
     #   min = Pmin（900 族 PCL19/5dBm，DCS·PCS PCL15/0dBm）
     #   range = 自定义 PCL 范围（按频段单独设置，见 gsm_pcl_ranges）
-    # 每个 PCL 单独一行结果。
+    # 每个功率档在结果表占一组 @PCLmax/@PCLmin 指标列（同一信道一行）。
     "gsm_pcl_mode": "max",
+    # GSM 跨频段优先走 CMW500 连接态 handover（全程不 CFUN / 不重新注册）：
+    # 任意两 band 可切；1800↔1900 必须回到 850（优先）/900 中转，在该 band
+    # 上改 Band Indicator 再切目标（在 900 上改 UE 会掉回 G085、上行全 INV）。
+    # 失败自动回退整小区重建。
+    # 现场确认这套流程正确；若某台仪表不兼容置 "0" 强制走重建。
+    "gsm_band_handover": "1",
+    "gsm_handover_wait": "12",
+    # 1800↔1900 两段 handover 之间的稳定等待（秒，默认 2）。手动切换时
+    # 「切到中转 band」→「改 indicator」→「切目标」每步之间都有数秒间隔，
+    # 让 UE 在安全 band 上稳定并重读 SI6；自动流程若在同一秒连发，UE
+    # 来不及消化 indicator 变化，1900 上行会全 INV。置 0 可关掉等待。
+    "gsm_handover_indicator_settle": "2",
+    # handover 时是否显式把 RFS 的 BCCH/TCH 设到目标频段（默认 1）。
+    # 是否在 handover 前尝试把 BCCH 频段也切到目标 band（让仪表界面跟随）。
+    # 官方定义 CONF:...:BAND:BCCH 只能在小区关闭时改，连接态下发可能被拒/
+    # 掉线 → CEST 判据兜底回退重建；默认 0 = 只切 TCH（快、不重新注册，
+    # 界面显示原 BCCH 频段属正常现象）。置 1 前会先写 BAND 再写 RFS 信道，
+    # 避免越界下发。
+    "gsm_handover_bcch": "0",
+    # handover 建立的连接若上行仍无效，是否改走「重建 + 中转改 indicator」
+    # 重试本组合（默认 1）。这是 1900 的兜底路径。
+    "gsm_tx_invalid_rebuild": "1",
     # 自定义 PCL 范围：{频段: [[首PCL, 末PCL], ...]}，仅 mode=range 时生效。
     # 同一频段可设多组（如 GSM_850: [[5,7],[15,19]] 只测这两段，中间不测），
     # 重叠/相邻的组会自动合并；也接受单组老写法 {频段: [首,末]}。
@@ -7061,8 +7367,13 @@ def _retune_cell_multirat(scpi, cfg, band, bw, earfcn, log=None):
             scode = 0
         w("CONF:%s:CELL:CARR:SCOD #H%X" % (p, scode))
     else:
-        # GSM 必须下发频段代号（G09/G18/G85…），中文名 "DCS 1800" 仪表不认
-        code = rat_drivers.gsm_cmw_band(band) if RAT.key == "GSM" else str(band)
+        # GSM 必须下发频段代号（G09/G18/G85…），中文名 "DCS 1800" 仪表不认。
+        # 注意 rat_drivers.gsm_cmw_band() 对 850/900 的**显示名**会原样返回
+        # （'GSM 850' → 'GSM 850'、'P-GSM 900' → 'P-GSM 900'），只有配置键
+        # （GSM_850 / P_GSM_900）和 1800/1900 的显示名才映射到 G085/G09。
+        # 直接用它会在重建到 850/900 时下发 `BAND GSM 850` —— 仪表 -222、
+        # 小区起不来。必须走 gsm_band_code() 归一（显示名/配置键都能解析）。
+        code = (gsm_band_code(band) if RAT.key == "GSM" else str(band))
         w("CONF:%s:BAND %s" % (p, code))
         if RAT.key == "GSM":
             # BINDicator 只认 DCS1800/PCS1900（G09/G85 会被回 -141，见驱动注释）
@@ -7072,8 +7383,11 @@ def _retune_cell_multirat(scpi, cfg, band, bw, earfcn, log=None):
             # （E-GSM900 的 BCCH24 → DCS1800）直接落到非法 ARFCN；而切信道时
             # 不能动它（同一小区广播信道固定）。这里按新频段现算并先于 TCH 下发，
             # 避免出现「新频段 + 旧 BCCH」的非法中间态。
+            # gsm_bcch_for() 按 band **配置键**查 ARFCN 范围，传显示名会退化成
+            # 全范围 0~1023（+24 恒成立）→ 可能算出该频段外的非法 BCCH，故归一。
             try:
-                _bcch = rat_drivers.gsm_bcch_for(band, int(earfcn))
+                _bkey = rat_drivers.gsm_band_key_by_label(band)
+                _bcch = rat_drivers.gsm_bcch_for(_bkey, int(earfcn))
             except (TypeError, ValueError):
                 _bcch = None
             if _bcch is not None:
@@ -7109,6 +7423,410 @@ def _retune_cell_multirat(scpi, cfg, band, bw, earfcn, log=None):
     ok, st = wait_for(scpi, conn_query(), conn_ready, 40.0, 0.5, log,
                       query_timeout=2.0, expect=RE_PSW)
     return ok
+
+
+# GSM 频段切换的正确模型（2026-12-08 现场确认 + 3GPP TS 05.05 / CMW 手册）：
+#   · ARFCN 512~810 被 DCS1800 与 PCS1900 共用，归属由 BCCH 里 1 bit 的
+#     Band Indicator 决定（0=1800 / 1=1900），CS 通话下 UE 可从 SI6 实时读到，
+#     所以**改 indicator 不需要断链/重新注册**。
+#   · 测哪个 band，BCCH 和 TCH 都要切到该 band 的合法信道，否则注册不上
+#     （现场 CMW 指引）。BCCH 不能停在旧频段。
+#   · 因此 1800↔1900 必须经 900（或 850）中转：先在 900 上把 BINDicator
+#     改成目标值（900 的 ARFCN 1~124/975~1023 不与 512~810 重叠，改 indicator
+#     不影响 UE 驻留），再从 900 切到 1900。直接从 1800 切 1900，UE 侧
+#     indicator 仍是 1800，把 512~810 解析成 DCS1800 → 掉线。
+#   · 其它任意两 band（含 900↔850、900↔1800、850↔1900）可直接 handover。
+# 全程走 CMW500 连接态 handover，不需要 CFUN 重新注册；失败才回退重建。
+GSM_HANDOVER_INDICATOR = {"G18": "G18", "G19": "G19"}
+# 1800↔1900 的中转候选。现场规则（2026-12-09）：先回到与初始化 BCCH 相同的
+# 850（默认按频率顺序勾选时它就是第一个 band），在那里改 indicator 再切 1900；
+# 只有未勾选 850 时才退到 900。实测在 900 上改 indicator 后 UE 掉回 G085、
+# 上行 Reliability=4（logs/GSM_20261209_091513.log 第 404 行回读可证）。
+GSM_HANDOVER_TRANSIT_BANDS = ("G085", "G09")
+
+
+def gsm_band_code(band):
+    """band 名（显示名或配置键）→ CMW 代号 G085/G09/G18/G19。
+
+    cfg["bands"] 里存的是显示名（如 "P-GSM 900"），而 gsm_cmw_band 只认
+    配置键（"P_GSM_900"）；必须先经 gsm_band_key_by_label 归一化，否则
+    handover/中转判定会全部落空（实测 1800→1900 因选不到中转而回退重建）。
+    """
+    if not band:
+        return ""
+    # 先把显示名/配置键统一归一成 bands.json 键，再查 CMW 代号表。**不要**
+    # 依赖 gsm_cmw_band() 的「未登记则原样返回」分支来判别：那会让本函数在
+    # 「表里查不到键」时把键名本身当成代号返回（如 'P_GSM 900'），中转 band
+    # 判定随之失效。gsm_band_key_by_label 已能处理混合写法（P_GSM 900）。
+    try:
+        key = rat_drivers.gsm_band_key_by_label(band)
+        code = rat_drivers.gsm_cmw_band(key)
+        if code and code != str(key):
+            return code
+    except Exception:
+        pass
+    try:
+        code = rat_drivers.gsm_cmw_band(band)
+        if code and code != str(band):
+            return code
+    except Exception:
+        pass
+    return ""
+
+
+def gsm_indicator_code(band):
+    """该 band 下 CELL:BINDicator 应设的值；只有 1800/1900 有意义。
+
+    BINDicator 是独立状态（决定重叠 ARFCN 512~810 归属），不是当前 band：
+    在 G09/G085 上也能下发 G18/G19 —— 这正是 1800↔1900 中转的理论基础。
+    """
+    return GSM_HANDOVER_INDICATOR.get(gsm_band_code(band))
+
+
+def gsm_transit_band(cfg, exclude=()):
+    """挑一个可作 indicator 中转的 band（优先 850，其次 900）。
+
+    只从本轮勾选的 band 里选：handover 目标必须是仪表认识且 UE 能驻留的
+    band。返回 (band_name, cmw_code)；没有可用中转返回 (None, None)。
+
+    为什么 850 优先：默认按频率顺序勾选时，850 是初始化建小区的 band，
+    仪表 BCCH 就在 G085。1800→1900 必须回到这个 band 改 indicator
+    （UE 从当前 BCCH 的 SI6 读 indicator），在 900 上改后 UE 会掉回
+    G085（2026-12-09 现场 log 第 404 行回读实证），上行全 INV。
+    """
+    bands = (cfg or {}).get("bands") or []
+    for code in GSM_HANDOVER_TRANSIT_BANDS:
+        for b in bands:
+            if str(b) in exclude or gsm_band_code(b) in exclude:
+                continue
+            if gsm_band_code(b) == code:
+                return b, code
+    return None, None
+
+
+def gsm_handover_pair_ok(from_band, to_band):
+    """两频段能否走 CMW500 连接态 handover（不重新注册）。
+
+    除 1800↔1900 需经中转外，任意两个 GSM band 都能直接 handover；
+    1800↔1900 由 gsm_band_handover 内部拆成两段（经 G09/G085）完成。
+    """
+    if RAT is None or RAT.key != "GSM" or not from_band or not to_band:
+        return False
+    return bool(gsm_band_code(from_band)) and bool(gsm_band_code(to_band))
+
+
+def gsm_band_readback(scpi, log=None, tag=""):
+    """回读仪表当前的 GSM 频段状态（band/BCCH/TCH/BINDicator）并写日志。
+
+    CMW500 官方文档只说 PREP:...:HANDover:TARGet 决定 TCH/PDCH 的目标
+    频段，没写 handover 之后 BCCH/BAND 是否跟随。实跑（2026-12-08 11:18
+    logs/GSM_20261208_111811.log）PCS1900 handover 后 CS=CEST 成立，但
+    上行连续 3 次 Reliability=4 欠载 —— 根因就卡在「仪表与 UE 到底在不在
+    1900」。这个回读是现场唯一能区分「仪表没切过去」与「UE 不发射」的手段，
+    故只在测量失败时调用（常态不查，避免给每段 handover 叠加查询开销）。
+    """
+    p = RAT.sig_root if RAT is not None else "GSM:SIGN"
+    vals = {}
+    for key, cmd in (("band", "CONF:%s:BAND?" % p),
+                     ("bcch", "CONF:%s:RFS:CHAN:BCCH?" % p),
+                     ("tch", "CONF:%s:RFS:CHAN:TCH?" % p),
+                     ("tch_band", "SENSe:%s:BAND:TCH?" % p),
+                     ("bind", "CONF:%s:CELL:BINDicator?" % p)):
+        try:
+            v = scpi.query(cmd, timeout=1.5)
+        except Exception:
+            v = ""
+        vals[key] = str(v or "").strip()
+    if log:
+        log("[频段状态] 回读%s：BCCH频段=%s TCH频段(实际)=%s BCCH信道=%s "
+            "TCH信道=%s BINDicator=%s"
+            % (tag, vals.get("band", ""), vals.get("tch_band", ""),
+               vals.get("bcch", ""), vals.get("tch", ""),
+               vals.get("bind", "")))
+    return vals
+
+
+def gsm_rebuild_with_transit(scpi, cfg, band, bw, earfcn, pcl=None, log=None):
+    """重建小区换频段；目标带 Band Indicator 时先经 900/850 中转改一次。
+
+    handover 路径实测（2026-12-08 11:19 logs/GSM_20261208_111811.log）：
+    PCS1900 handover 后 CS=CEST 成立（仪表与 UE 的 TCH 都已在 1900），但上行
+    连续 3 次 Reliability=4 欠载 —— 连接态切换拿不到目标频段的 BCCH/SI6，
+    UE 侧 band indicator 更新不了，仍把 512~810 按 DCS1800 解释、不在 1900
+    上发射。此时唯一可靠路径是「重建小区 + UE 重新注册」。
+
+    重建必须**带中转**：上一轮 10:28 直接从 G18 重建到 G19（未中转）同样 30s
+    无驻留（+CREG:3,0 / +CSQ:99,99）；先重建到 900、在 900 上把 BINDicator
+    改成 G19，再重建到 1900，UE 重新注册时读到的才是 1900 的 SI6。参考工具
+    （ASRrun）切 band 顺序 DCS→…→900→…→PCS 也是这个道理。
+
+    返回 True 表示重建并重新建链成功。
+    """
+    p = RAT.sig_root if RAT is not None else "GSM:SIGN"
+    code = gsm_band_code(band)
+    want_ind = gsm_indicator_code(band)
+
+    def w(cmd):
+        scpi.write(cmd)
+        if log:
+            log("[SCPI] " + cmd)
+
+    if want_ind:
+        via_band, via_code = gsm_transit_band(cfg, exclude=(code,))
+        _via_tch = None
+        if via_band:
+            try:
+                _rec = rat_drivers.load_band_data(rat_drivers.RAT_GSM)[0].get(
+                    rat_drivers.gsm_band_key_by_label(via_band)) or {}
+                _chans = rat_drivers.gsm_channel_positions(_rec, 3)
+                _via_tch = int(_chans[len(_chans) // 2][1]) if _chans else None
+            except Exception:
+                _via_tch = None
+        if via_band and _via_tch is not None:
+            if log:
+                log("[频段快切] 重建路径：先重建到中转频段 %s，改 Band "
+                    "Indicator 为 %s，再重建到 %s" % (via_band, want_ind, band))
+            try:
+                if not retune_cell(scpi, cfg, via_band, bw, _via_tch, log,
+                                   for_tx=True):
+                    if log:
+                        log("[频段快切] 中转频段 %s 重建/建链失败 → 放弃重建兜底"
+                            % via_band)
+                    return False
+            except Exception as exc:
+                if log:
+                    log("[频段快切] 中转频段 %s 重建异常（%s）→ 放弃重建兜底"
+                        % (via_band, type(exc).__name__))
+                return False
+            w("CONF:%s:CELL:BINDicator %s" % (p, want_ind))
+            if log:
+                log("[频段快切] 中转频段 %s 上 Band Indicator 已设为 %s"
+                    % (via_band, want_ind))
+        elif log:
+            log("[频段快切] 重建路径：无可用中转频段，直接重建到 %s"
+                "（Band Indicator 随目标频段下发）" % band)
+    try:
+        ok = retune_cell(scpi, cfg, band, bw, earfcn, log, for_tx=True)
+    except Exception as exc:
+        if log:
+            log("[频段快切] 重建到 %s 失败（%s）" % (band, type(exc).__name__))
+        return False
+    return bool(ok)
+
+
+def gsm_band_handover(scpi, cfg, from_band, band, earfcn, pcl=None, log=None):
+    """连接态 handover 到目标频段，全程不 CFUN / 不重新注册。
+
+    CMW500 官方定义：CONF:...:BAND:BCCH 选 BCCH 频段（初始也是 TCH 频段），
+    handover 只把 TCH/PDCH 切到目标 band，BCCH 频段不变（文档明确写
+    "After a handover, this band can differ from the BCCH band"）。因此仪表
+    主界面显示的 BCCH 频段不会随 handover 变化，这是正常现象；实际测量通道
+    由 SENSe:...:BAND:TCH? 回读确认（本函数成功后会写一条日志）。UE 走切换
+    流程而非重新扫网，故省掉每次换 band 的 CELL OFF/ON + CFUN=0→4s→1 +
+    ATD112（约 25~30s）。若确实需要界面/BCCH 一起跟随，只能用重建路径
+    （gsm_band_handover=0），代价是每次重新注册。
+
+    Band Indicator（决定重叠 ARFCN 512~810 归 1800 还是 1900）是关键：
+      · 目标 1800/1900 而当前 indicator 不同 → 必须在 G09/G085（ARFCN 不
+        与 512~810 重叠，改 indicator 不影响驻留）上先设好目标 indicator。
+      · 1800↔1900：先 handover 到 900（或 850）中转，改 indicator，再
+        handover 到目标；直接从 1800 切 1900 会因 UE 侧 indicator 仍是
+        1800、把 512~810 解析成 DCS1800 而掉线（现场实证）。
+      · 900/850↔1800/1900：源端已是安全频段，直接改 indicator 再 handover。
+      · 900↔850：都不占重叠 ARFCN，indicator 不影响，直接 handover。
+    任一段失败返回 False，让调用方回退整小区重建。
+    """
+    if not gsm_handover_pair_ok(from_band, band):
+        return False
+    p = RAT.sig_root
+    code = gsm_band_code(band)
+    from_code = gsm_band_code(from_band)
+    if not code or not from_code:
+        return False
+
+    def w(cmd):
+        scpi.write(cmd)
+        if log:
+            log("[SCPI] " + cmd)
+
+    # 是否尝试把 BCCH 频段也切到目标 band（会让界面跟随，但 CMW500 的
+    # CONF:...:BAND 只能在小区关闭时改，连接态下发可能被拒/掉线 → 自动回退
+    # 重建）。默认 0：只走官方 handover（TCH 切频段、BCCH 留在原频段），
+    # 这是「不重新注册」快路径，仪表主界面显示的 BCCH 频段不跟随是正常现象。
+    try:
+        _bcch_on = str((cfg or {}).get("gsm_handover_bcch", "0")) == "1"
+    except Exception:
+        _bcch_on = False
+
+    def _set_rfs_band_channels(target_band, tch, tag=""):
+        """把 RFS 的 BCCH/TCH 显式设到目标频段的合法信道。
+
+        CMW500 的 PREP:...:HANDover:TARGet 只决定 TCH/PDCH 的目标频段
+        （官方文档原文：destination band/network used for TCH/PDCH），不含
+        BCCH；只有重建路径 CELL OFF→CONF:...:BAND→TCH→CELL ON 才会让 CMW
+        自动把 BCCH 挪到新频段（参考日志 2026-12-07 18:05:49 切 G19 时只
+        发了 BAND + TCH、没有 BCCH）。走 handover 时 BCCH 留在旧频段，
+        UE 从旧 BCCH 的 SI6 读 band indicator —— 1800↔1900 这类重叠频段
+        就会把 512~810 仍按 DCS1800 解释，UE 不在 1900 上发射（实测
+        2026-12-08 11:19：PCS1900 handover 后 CS=CEST，但上行 3 次
+        Reliability=4 欠载）。现场指引同样要求「测哪个 band，BCCH 就要
+        调整到相应 band」。故这里显式下发，与重建路径用同一套
+        gsm_bcch_for()（+24 启发式，越界反向取 -24）。
+        """
+        try:
+            _key = rat_drivers.gsm_band_key_by_label(target_band)
+        except Exception:
+            _key = target_band
+        _bcch = None
+        try:
+            _bcch = rat_drivers.gsm_bcch_for(_key, int(tch))
+        except (TypeError, ValueError):
+            _bcch = None
+        # RFS 信道合法范围由「已选 BCCH 频段」决定（官方 Channel/Tch 文档），
+        # 直接把 1900 的 512 写进仍选着 G085 的仪表会越界。要同步 BCCH
+        # 就必须先改 BAND（仪表要求小区关闭，连接态可能被拒 → 由 CEST
+        # 判据兜底回退重建）。
+        try:
+            _code = gsm_band_code(target_band)
+        except Exception:
+            _code = ""
+        if _code:
+            w("CONF:%s:BAND %s" % (p, _code))
+        if _bcch is not None:
+            w("CONF:%s:RFS:CHAN:BCCH %d" % (p, _bcch))
+        w("CONF:%s:RFS:CHAN:TCH %d" % (p, int(tch)))
+        if log:
+            log("[频段快切] %s：RFS 信道已设到目标频段 BCCH=%s TCH=%d"
+                % (tag, _bcch, int(tch)))
+
+    try:
+        _tch = int(earfcn)
+    except (TypeError, ValueError):
+        if log:
+            log("[频段快切] 目标信道无效（%s），回退重建小区" % earfcn)
+        return False
+    try:
+        _pcl = int(pcl) if pcl is not None else None
+    except (TypeError, ValueError):
+        _pcl = None
+    try:
+        _lev = float((cfg or {}).get("rsrp", -85) or -85)
+    except (TypeError, ValueError):
+        _lev = -85.0
+    try:
+        _to = float((cfg or {}).get("gsm_handover_wait", 12) or 12)
+    except (TypeError, ValueError):
+        _to = 12.0
+    _to = max(3.0, min(_to, 60.0))
+
+    def ho_step(target_code, tch, pcl_val, label, target_band=None):
+        """单段 handover：设 RFS 目标频段信道 → TARGet/CHAN/PCL/LEV → STARt → 等 CEST。
+
+        target_band 给出时先把 RFS 的 BCCH/TCH 显式设到该频段（handover
+        不会像重建路径那样自动挪 BCCH；见 _set_rfs_band_channels 说明）。
+        """
+        if target_band and _bcch_on:
+            _set_rfs_band_channels(target_band, tch, label)
+        w("PREP:%s:HAND:TARG %s" % (p, target_code))
+        w("PREP:%s:HAND:CHAN:TCH %d" % (p, tch))
+        if pcl_val is not None:
+            w("PREP:%s:HAND:PCL %d" % (p, pcl_val))
+        w("PREP:%s:HAND:LEV:TCH %.1f" % (p, _lev))
+        w("CALL:%s:HAND:STARt" % p)
+        if log:
+            log("[频段快切] %s：handover → %s CH%d（不重启小区/不重新注册）"
+                % (label, target_code, tch))
+        ok, st = wait_for(scpi, conn_query(), conn_ready, _to, 0.5, log,
+                          query_timeout=2.0, expect=RE_PSW)
+        if log:
+            log("[频段快切] %s 后 CS=%s%s" % (label, st,
+                "（已到 CEST）" if ok else "（未到 CEST）"))
+        return ok
+
+    def set_indicator(ind, where):
+        if not ind:
+            return
+        w("CONF:%s:CELL:BINDicator %s" % (p, ind))
+        if log:
+            log("[频段快切] 在 %s 上把 Band Indicator 设为 %s"
+                "（该 band 的 ARFCN 不与 512~810 重叠，改 indicator 不掉线）"
+                % (where, ind))
+
+    # 改 Band Indicator 后必须留稳定时间（单段/中转两条路径都要）。现场
+    # 手动切换时「改 indicator」→「切目标 band」之间有数秒人为间隔，让 UE
+    # 消化 indicator 变化并重读 SI6；自动流程若在同一秒连发，UE 会把
+    # 512~810 仍按旧 indicator 解释，切到 1900 后掉回 850（2026-12-09
+    # 09:52 现场 log：850+1900 单段 ho 无等待 → TX 全 Rel=4 → 重建兜底；
+    # 09:51 四 band 中转 ho 有 2s 等待 → 1900 一次通过）。
+    try:
+        _settle = float((cfg or {}).get(
+            "gsm_handover_indicator_settle", 2.0) or 0)
+    except (TypeError, ValueError):
+        _settle = 2.0
+    _settle = max(0.0, min(_settle, 10.0))
+
+    def indicator_settle(msg, *args):
+        if _settle:
+            if log:
+                log("[频段快切] " + (msg % ((_settle,) + args)))
+            time.sleep(_settle)
+
+    want_ind = gsm_indicator_code(band)
+    from_ind = gsm_indicator_code(from_band)
+    # 1800↔1900：两端 indicator 不同且都非 None → 经 900/850 中转。
+    if from_ind and want_ind and from_ind != want_ind:
+        via_band, via_code = gsm_transit_band(cfg, exclude=(code, from_code))
+        if not via_band:
+            if log:
+                log("[频段快切] 1800↔1900 需要中转 band，但本轮未勾选 G085/G09"
+                    " → 回退重建小区")
+            return False
+        try:
+            _rec = rat_drivers.load_band_data(rat_drivers.RAT_GSM)[0].get(
+                rat_drivers.gsm_band_key_by_label(via_band)) or {}
+            _chans = rat_drivers.gsm_channel_positions(_rec, 3)
+            _via_tch = int(_chans[len(_chans) // 2][1]) if _chans else None
+        except Exception:
+            _via_tch = None
+        if _via_tch is None:
+            if log:
+                log("[频段快切] 中转 band %s 取不到合法信道 → 回退重建小区" % via_band)
+            return False
+        if not ho_step(via_code, _via_tch, 5, "中转段 %s" % via_band,
+                       via_band):
+            if log:
+                log("[频段快切] 中转 handover 失败 → 回退重建小区")
+            return False
+        # 两段 handover 之间必须留稳定时间（同 indicator_settle 说明）。
+        indicator_settle("中转段后等待 %.1fs（UE 在 %s 上稳定，"
+                         "模拟手动切换间隔）", via_band)
+        set_indicator(want_ind, via_band)
+        indicator_settle("改 indicator 后等待 %.1fs（UE 重读 SI6）")
+        ok = ho_step(code, _tch, _pcl, "目标段 %s" % band, band)
+    else:
+        # 900/850 → 1800/1900：源端已是安全频段，先改 indicator 再 handover。
+        if want_ind and not from_ind:
+            set_indicator(want_ind, from_band)
+            # 单段路径同样要等 UE 消化 indicator 变化。2026-12-09 09:52
+            # 现场 log：850+1900 两频段单段 ho，改 G19 后立即切 G19，
+            # UE 掉回 850、TX 全 Rel=4 → 重建兜底；而 09:51 四 band 走
+            # 中转 + 2s 等待则 1900 一次通过。两条路径必须一致。
+            indicator_settle("改 indicator 后等待 %.1fs（UE 重读 SI6）")
+        ok = ho_step(code, _tch, _pcl, "目标段 %s" % band, band)
+
+    if ok and log:
+        log("[频段快切] handover 成功（CS=CEST），全程未 CFUN / 未重新注册")
+        # 仪表主界面显示的是 BCCH 频段，handover 按官方设计只改 TCH 频段，
+        # 所以界面「不跟随」是预期现象。回读 TCH 频段写日志，便于现场确认
+        # 实际测量通道确实已落在目标 band（只读 1 条，开销可忽略）。
+        try:
+            _tch_band = str(scpi.query("SENSe:%s:BAND:TCH?" % p,
+                                       timeout=1.5)).strip()
+        except Exception:
+            _tch_band = ""
+        log("[频段快切] 实际 TCH 频段=%s（仪表主界面显示的 BCCH 频段不会随 "
+            "handover 变化，属 CMW500 正常行为）" % (_tch_band or "回读失败"))
+    return bool(ok)
 
 
 def retune_cell(scpi, cfg, band, bw, earfcn, log=None, for_tx=False):
@@ -8561,7 +9279,7 @@ def _col_metric(key):
 
 
 def _build_fail_flags(wide_values, combo_label, cfg, headers=None,
-                      power_modes=None):
+                      power_modes=None, gsm_pcls=None):
     """返回一个与 wide_values 等长的 bool 列表：True=该单元格需标红，False=正常。
 
     用每列独立 FAIL flag 代替 Treeview 的行级 tag，实现单元格级标红。
@@ -8576,6 +9294,7 @@ def _build_fail_flags(wide_values, combo_label, cfg, headers=None,
             cfg.get("sens_power_mode", "high"),
             bool(cfg.get("psu_enable", True)),
             power_modes=power_modes,
+            gsm_pcls=gsm_pcls,
         )
     except Exception:
         return [False] * len(wide_values)
@@ -8593,7 +9312,8 @@ def _build_fail_flags(wide_values, combo_label, cfg, headers=None,
     # （表头是 Band/BW/Channel/Frequency[+PCL] 共 4/5 列），导致所有指标
     # flag 错位一格——Power(20.67) 被当 ACLR(20.67<30) 标红、UTRA2-R(49.33)
     # 被当 EVM(49.33>17.5) 标红。必须与 wide_headers 的组合列严格一致。
-    prefix = 5 if is_gsm_rat() else 4
+    # GSM 的 PCL 已改成指标列后缀（Power@PCL5 等），组合列与 LTE 一样是 4 列。
+    prefix = 4
     # GSM 频差/相差走 3GPP 固定限值（45.010 0.1ppm 随 ARFCN 缩放 / 45.005
     # 相位 RMS 5°），不用 LTE 的 freq_lim 配置（那是给 LTE FreqError 的）
     _gsm_lims = gsm_combo_cell_limits(combo_label) if is_gsm_rat() else None
@@ -8622,12 +9342,12 @@ def _build_fail_flags(wide_values, combo_label, cfg, headers=None,
             if lim:
                 try: fail = abs(fv) > float(lim)
                 except ValueError: pass
-        elif col_key == "freq" and _gsm_lims is not None:
+        elif col_key.startswith("freq") and _gsm_lims is not None:
             # GSM FreqErr：TS 45.010 §6.1 0.1 ppm × 上行载波（随组合 ARFCN 缩放）
             lim_f = _gsm_lims.get("freq")
             if lim_f is not None:
                 fail = abs(fv) > float(lim_f)
-        elif col_key == "phase" and _gsm_lims is not None:
+        elif col_key.startswith("phase") and _gsm_lims is not None:
             # GSM PhaseErr(RMS)：TS 45.005 §4.6.1 ≤ 5°
             fail = abs(fv) > float(_gsm_lims.get("phase") or 0.0)
         elif col_key.startswith("freqerr") or col_key == "freq":
@@ -8674,9 +9394,22 @@ def _tx_col_label(label, mode):
     return label + tag
 
 
+def _pcl_col_label(label, tag):
+    """GSM 指标列标注：'Power\\n(dBm)' + max → 'Power@PCLmax\\n(dBm)'。"""
+    tag = "@PCL%s" % tag
+    if "\n" in label:
+        head, unit = label.split("\n", 1)
+        return head + tag + "\n" + unit
+    return label + tag
+
+
 # 形如 "Power@Pmax" / "Sens@Pmin" 的场景后缀（只认 Pmax/Pmin，
 # 避免误伤 "LCRB @ RBstart" 这类本身含 @ 的正常列名）
-_SCEN_SUFFIX_RE = re.compile(r"^(.*[^@\s])@(Pmax|Pmin|-?[0-9]+(?:\.[0-9]+)?dBm)$")
+# GSM 的 PCL 走语义后缀（Power@PCLmax / Sens@PCLmin），让表头换行、
+# Limit 列识别、GUI 显示与 LTE 的 @Pmax/@Pmin 完全一致。
+_SCEN_SUFFIX_RE = re.compile(
+    r"^(.*[^@\s])@(Pmax|Pmin|PCL(?:max|min|c\d+|\d+)|max|min|c\d+|"
+    r"-?[0-9]+(?:\.[0-9]+)?dBm)$")
 
 
 def header_display(label):
@@ -8703,7 +9436,7 @@ def header_display(label):
 
 
 def active_columns(metrics=None, sens_power_mode="high", psu_enable=True,
-                   power_modes=None):
+                   power_modes=None, gsm_pcls=None):
     """按当前勾选指标 + 灵敏度功率档，返回应显示的宽表列定义。
 
     - 未勾选的指标列不显示（电压/电流随电源，不属于勾选项）。
@@ -8714,7 +9447,7 @@ def active_columns(metrics=None, sens_power_mode="high", psu_enable=True,
     - GSM：走 _gsm_active_columns（无 @Pmax/@Pmin 双列概念，PCL 即功率场景）。
     """
     if is_gsm_rat():
-        return _gsm_active_columns(metrics, psu_enable)
+        return _gsm_active_columns(metrics, psu_enable, gsm_pcls)
     # WCDMA：没有 E-UTRA 邻道（只有 UTRA1/UTRA2），且 TX 只有 @Pmax 档
     _is_wcdma = (RAT is not None and RAT.key == "WCDMA")
     if metrics is None:
@@ -8815,28 +9548,47 @@ def active_columns(metrics=None, sens_power_mode="high", psu_enable=True,
     return cols
 
 
-def _gsm_active_columns(metrics, psu_enable):
-    """GSM 宽表列：Voltage/Current → 功率/频差/相差 → Sens。
+def _gsm_active_columns(metrics, psu_enable, gsm_pcls=None):
+    """GSM 宽表列：与 LTE 同构，PCL 做语义列后缀（不单列、不单行）。
 
-    无 @Pmax/@Pmin 双列：GSM 的功率场景就是 PCL，每个 PCL 单独一行。
-    开关谱/调制谱不出列（GSM_TX_ORDER 固定三项）：41 槽频谱放不进一格，
-    全量写报告（xlsx「开关谱」「调制谱」两页 + txt 章节），勾选框悬停有提示。
+    Pmax/Pmin/自定义档展开成 @PCLmax / @PCLmin / @PCLc1 后缀，
+    900 族与 1800 族按"配置里的功率高低"对齐，不再按绝对 PCL 号错列：
+      Voltage | Current@PCLmax | Current@PCLmin | Power@PCLmax ...
+      | FreqErr@PCLmax ... | Sens limit | Sens@PCLmax | Sens@PCLmin
+    同一信道只占一行，多个档位的指标横向铺开。开关谱/调制谱不出列（41 槽
+    频谱放不进一格），全量写 xlsx「开关谱」「调制谱」两页 + txt 章节。
     """
     if metrics is None:
-        metrics = {k: True for k in METRIC_KEYS}
-    tx_keys = tx_metric_keys_now()
-    has_tx = any(metrics.get(k) for k in tx_keys)
+        # METRIC_KEYS 是 LTE 键集；GSM 未指定指标时按当前制式全勾选展开，
+        # 否则 wide_headers(gsm_pcls=[...]) 只会出灵敏度列、丢掉 TX 指标。
+        metrics = {k: True for k in all_metric_keys_now()}
+    has_tx = any(metrics.get(k) for k in tx_metric_keys_now())
     has_sens = bool(metrics.get("sensitivity"))
+    tags = gsm_pcls_resolve(gsm_pcls)
     cols = []
     if psu_enable and has_tx:
         cols.append(("voltage", "Voltage\n(V)", "", None))
-        cols.append(("current_pmax", "Current\n(mA)", "", None))
+        for t in tags:
+            cols.append(("current_pcl%s" % t,
+                         _pcl_col_label("Current\n(mA)", t), "", None))
     for k in GSM_TX_ORDER:
-        if metrics.get(k):
-            cols.append(GSM_TX_COLUMNS[k])
+        if not metrics.get(k):
+            continue
+        base = GSM_TX_COLUMNS[k]
+        if tags:
+            for t in tags:
+                cols.append(("pcl%s_%s" % (t, k),
+                             _pcl_col_label(base[1], t), "", None))
+        else:
+            cols.append(base)
     if has_sens:
         cols.append(("sens_limit", "Sens limit\n(dBm)", "", None))
-        cols.append(("sensitivity", "Sens\n(dBm)", "", None))
+        if tags:
+            for t in tags:
+                cols.append(("sensitivity_pcl%s" % t,
+                             _pcl_col_label("Sens\n(dBm)", t), "", None))
+        else:
+            cols.append(("sensitivity", "Sens\n(dBm)", "", None))
     return cols
 
 
@@ -8859,6 +9611,16 @@ def channel_header(metrics=None):
         if _tx and _rx:
             return "UL/DL Channel"
         return "UL Channel" if _tx else "DL Channel"
+    if RAT.key == "GSM":
+        # GSM ARFCN 上下行共用同一个信道号，但按勾选区分看的是 UL 还是 DL，
+        # 表头与 LTE 保持一致（UL / DL / UL/DL Channel）。
+        if metrics is None:
+            return "ARFCN"
+        _tx = any(metrics.get(k) for k in tx_metric_keys_now())
+        _rx = bool(metrics.get("sensitivity"))
+        if _tx and _rx:
+            return "UL/DL Channel"
+        return "UL Channel" if _tx else "DL Channel"
     return "UARFCN" if RAT.key == "WCDMA" else "ARFCN"
 
 
@@ -8872,6 +9634,14 @@ def channel_freq_header(metrics=None):
         if _tx and _rx:
             return "UL/DL Frequency\n(MHz)"
         return "UL Frequency\n(MHz)" if _tx else "DL Frequency\n(MHz)"
+    if RAT.key == "GSM":
+        if metrics is None:
+            return "Frequency\n(MHz)"
+        _tx = any(metrics.get(k) for k in tx_metric_keys_now())
+        _rx = bool(metrics.get("sensitivity"))
+        if _tx and _rx:
+            return "UL/DL Frequency\n(MHz)"
+        return ("UL Frequency\n(MHz)" if _tx else "DL Frequency\n(MHz)")
     return "Frequency\n(MHz)"
 
 
@@ -8941,57 +9711,93 @@ def _lte_chan_freq_display(band, dl_earfcn, metrics, pos_txt=""):
 
 
 def wide_headers(metrics=None, sens_power_mode="high", psu_enable=True,
-                 power_modes=None):
-    """宽表表头：[Band, BW, Channel(, PCL)] + active_columns 输出的指标列。"""
-    cols = active_columns(metrics, sens_power_mode, psu_enable, power_modes)
+                 power_modes=None, gsm_pcls=None):
+    """宽表表头：[Band, BW, Channel, Frequency] + 按场景展开的指标列。
+
+    GSM 的 PCL 与 LTE 的 Pmax/Pmin 一样做指标列后缀（Power@PCL5 等），不再
+    单独占一列——同一信道只出现一行，四个组合列与其它制式完全对齐。
+    """
+    cols = active_columns(metrics, sens_power_mode, psu_enable, power_modes,
+                          gsm_pcls)
     # 本工具实际写入的是下行信道号：LTE EARFCN，WCDMA UARFCN，GSM ARFCN；
-    # TDD 频段 UL/DL 同频，仍按 DL 口径标记。GSM 每个组合还带 PCL 列。
-    # 信道列之后紧跟一列频率（对应 UL 或 DL 信道）。
+    # TDD 频段 UL/DL 同频，仍按 DL 口径标记。信道列之后紧跟一列频率，
+    # UL/DL 由勾选的指标决定（只勾 TX→UL、只勾 RX→DL、都勾→并列）。
     combo_cols = ["Band", "BW", channel_header(metrics),
                   channel_freq_header(metrics)]
-    if is_gsm_rat():
-        combo_cols.append("PCL")
     return combo_cols + [c[1] for c in cols] + [c[1] for c in VERDICT_COLUMNS]
 
 
-def _make_wide_row_gsm(combo_label, data, metrics=None, psu_enable=True):
-    """GSM 宽表一行：Band/BW/CH/PCL + 功率/频差/相差/开关谱/调制谱 + Sens。
+def _gsm_chan_freq_display(band, arfcn, metrics):
+    """GSM 信道/频率列文本：只勾 TX→UL、只勾 RX→DL、都勾→UL/DL 并列。
 
-    TX 数值来自 measure_tx_rat 解析好的标量（data["power"]/["freq"]/...）；
-    组合标签形如 "GSM 850 / 200kHz / 低(CH128) / PCL5"。
+    GSM 的 ARFCN 上下行共用同一个信道号，所以信道格写 "CH128" 不重复；
+    频率格按勾选写 UL 频率、DL 频率或 "UL / DL"。
+    """
+    if metrics is None:
+        _tx = _rx = True          # 与 wide_headers() 的"未指定=全勾选"一致
+    else:
+        _tx = any(metrics.get(k) for k in tx_metric_keys_now())
+        _rx = bool(metrics.get("sensitivity"))
+    try:
+        _ul = rat_drivers.gsm_arfcn_ul_freq_mhz(band, arfcn)
+        _dl = rat_drivers.gsm_arfcn_dl_freq_mhz(band, arfcn)
+    except (TypeError, ValueError):
+        _ul = _dl = None
+    if _ul is None and _dl is None:
+        _tx = _rx = False
+    ch = ("CH%d" % int(arfcn)) if arfcn is not None else ""
+
+    def _fr(f):
+        return ("%.1f" % f) if f is not None else ""
+
+    if _tx and not _rx:
+        return ch, _fr(_ul if _ul is not None else _dl)
+    if _rx and not _tx:
+        return ch, _fr(_dl if _dl is not None else _ul)
+    if _tx and _rx:
+        parts = [x for x in (_fr(_ul), _fr(_dl)) if x]
+        return ch, " / ".join(dict.fromkeys(parts))
+    return ch, _fr(_dl if _dl is not None else _ul)
+
+
+def _make_wide_row_gsm(combo_label, data, metrics=None, psu_enable=True,
+                       gsm_pcls=None):
+    """GSM 宽表一行：Band/BW/CH/Frequency + 按功率档展开的指标列。
+
+    与 LTE 同形：PCL 只作为语义列后缀（Power@PCLmax / Sens@PCLmin…），
+    不再单独占列。本函数只填本组合自身档位的那些列；其它档位列写 '—' 表示
+    "该频段未配置该档"，聚合时再由同信道的其它 PCL 组合补上。
     """
     psu_hi = data.get("psu_high") or {}
     psu = data.get("psu") or {}
     sens = data.get("sensitivity") or {}
-    parts = [p.strip() for p in combo_label.split("/")]
-    band = parts[0] if len(parts) > 0 else combo_label
+    parts = [p.strip() for p in str(combo_label or "").split("/")]
+    band = parts[0] if parts else str(combo_label or "")
     bw = parts[1] if len(parts) > 1 else ""
-    chan = parts[2] if len(parts) > 2 else ""
-    _m = re.search(r"CH\s*(\d+)", chan)
-    if _m:
-        chan = "CH" + _m.group(1)
-    # 第 4 段是 PCL 标注（"PCL5"）；没有则说明只测一个默认 PCL
-    pcl_txt = ""
-    for p in parts[3:]:
-        _mp = re.match(r"^PCL\s*(\d+)$", p)
-        if _mp:
-            pcl_txt = _mp.group(1)
-            break
+    _m = re.search(r"CH\s*(\d+)", parts[2] if len(parts) > 2 else "")
+    arfcn = int(_m.group(1)) if _m else None
+    tag = gsm_pcl_tag_from_combo(combo_label)
+    chan, freq_txt = _gsm_chan_freq_display(band, arfcn, metrics)
+    tags = gsm_pcls_resolve(gsm_pcls)
+    # 老数据/自检只给数字 PCL 且没有登记映射时，单档直接归到唯一列；
+    # 多档由调用方用 set_gsm_pcl_context 登记 band→PCL→语义档。
+    if (tag is None or str(tag).isdigit()) and len(tags) == 1:
+        tag = tags[0]
+    na = "—"
     vals = {
         "voltage": fmt(psu_hi.get("voltage") or psu.get("voltage"), 3),
-        "current_pmax": fmt(psu_hi.get("current") or psu.get("current"), 1),
-        "power": fmt(data.get("power"), 1),
-        "freq": fmt(data.get("freq"), 1),
-        "phase": fmt(data.get("phase"), 1),
-        "orfs_sw": fmt(data.get("orfs_sw"), 1),
-        "orfs_mod": fmt(data.get("orfs_mod"), 1),
         "sens_limit": data.get("sens_limit") or refsens_limit_from_combo(combo_label),
-        "sensitivity": fmt(sens.get("result"), 1),
     }
-    cols = _gsm_active_columns(metrics, psu_enable)
-    # 信道后紧跟频率列：GSM ARFCN→MHz 需按频段换算表，当前无对应表，
-    # 该列留空（保持列数与表头一致）。
-    row = [band, bw, chan, "", pcl_txt] + [vals.get(c[0], "") for c in cols]
+    for t in tags:
+        hit = (tag == t)
+        vals["current_pcl%s" % t] = (
+            fmt(psu_hi.get("current") or psu.get("current"), 1) if hit else na)
+        vals["pcl%s_power" % t] = fmt(data.get("power"), 1) if hit else na
+        vals["pcl%s_freq" % t] = fmt(data.get("freq"), 1) if hit else na
+        vals["pcl%s_phase" % t] = fmt(data.get("phase"), 1) if hit else na
+        vals["sensitivity_pcl%s" % t] = fmt(sens.get("result"), 1) if hit else na
+    cols = _gsm_active_columns(metrics, psu_enable, gsm_pcls)
+    row = [band, bw, chan, freq_txt] + [vals.get(c[0], "") for c in cols]
     for _key, _label in VERDICT_COLUMNS:
         row.append("")
     return row
@@ -9052,16 +9858,18 @@ def _make_wide_row_wcdma(combo_label, data, metrics=None, psu_enable=True):
 
 
 def make_wide_row(combo_label, data, limits=None, metrics=None,
-                  sens_power_mode="high", psu_enable=True, power_modes=None):
+                  sens_power_mode="high", psu_enable=True, power_modes=None,
+                  gsm_pcls=None):
     """把一个组合的测量数据整理成宽表一行（与 wide_headers 对齐）。
 
     combo_label 形如 "B1 / 10MHz / 低(CH50)"，拆成 频段/带宽/信道 三列。
     只输出当前勾选指标对应的列；判定列已去掉，limits 仅为兼容旧调用保留。
     data["sensitivity"] 为大功率结果，data["sensitivity_low"] 为小功率结果。
-    GSM 走 _make_wide_row_gsm（多一列 PCL，TX 数值为解析好的标量）。
+    GSM 走 _make_wide_row_gsm（PCL 做指标后缀，TX 数值为解析好的标量）。
     """
     if is_gsm_rat():
-        return _make_wide_row_gsm(combo_label, data, metrics, psu_enable)
+        return _make_wide_row_gsm(combo_label, data, metrics, psu_enable,
+                                  gsm_pcls)
     if RAT is not None and RAT.key == "WCDMA":
         return _make_wide_row_wcdma(combo_label, data, metrics, psu_enable)
     ma = data.get("mod_avg") or []
@@ -9181,7 +9989,8 @@ def make_wide_row(combo_label, data, limits=None, metrics=None,
         vals["desense"] = fmt((sens_hi.get("result") - sens_lo.get("result"))
                               if (sens_hi.get("result") is not None and
                                   sens_lo.get("result") is not None) else None, 1)
-    cols = active_columns(metrics, sens_power_mode, psu_enable, power_modes)
+    cols = active_columns(metrics, sens_power_mode, psu_enable, power_modes,
+                          gsm_pcls)
     # combo 列固定 [band, bw, chan] 三列；UL RB + sens Limit 已移入 active_columns，
     # 其值在 vals dict 里提供（下面补齐 ul_rb / sens_limit key）
     vals["ul_rb"] = data.get("ul_rb") or ul_rb_display_from_combo(combo_label)
@@ -9564,71 +10373,56 @@ def write_orfs_sheets(wb, spec_items):
         if ws.max_row > 1:                          # 表头自动筛选
             ws.auto_filter.ref = "A1:%s%d" % (get_column_letter(ncol), ws.max_row)
 
-    # ① 开关谱：只保留 dBm 两列
+    # ① 开关谱：只保留 dBm 两列；备注列已删（2026-12-07 用户要求）
+    # 频偏只测 §4.2-4a 有限值的 400/600/1200/1800k 四点，超限仍按单元格标红。
     ws_sw = wb.create_sheet("开关谱")
     ws_sw.append(["频段", "带宽", "信道", "PCL", "频偏(MHz)",
-                  "Limit(dBm)", "开关谱Neg(dBm)", "开关谱Pos(dBm)", "备注"])
+                  "Limit(dBm)", "开关谱Neg(dBm)", "开关谱Pos(dBm)"])
     for c in ws_sw[1]:
         c.font = Font(bold=True)
     _r = 1
     for combo, d in spec_items:
         _band, _bw, _chan, _pcl = _combo4(combo)
         _nom = combo_nominal_dbm(_band, _pcl)
-        _worst = d.get("orfs_sw_offset_mhz")
         for o, neg, pos in (d.get("orfs_sw_rows") or []):
             _lim = _limit("sw", o, _band, _nom)     # 绝对 dBm，直接和实测比
             _fail_n = (_lim is not None and neg is not None and neg > _lim)
             _fail_p = (_lim is not None and pos is not None and pos > _lim)
-            _mark = []
-            if _worst is not None and abs(abs(o) - abs(_worst)) < 1e-6:
-                _mark.append("最差点")
-            if _lim is None:
-                # 3GPP 表 4.2-4a 只给 400/600/1200/1800 kHz；这些行是"只记录"
-                _mark.append("3GPP无此频偏限值")
-            if _fail_n or _fail_p:
-                _mark.append("超限")
             _r += 1
             ws_sw.append([_band, _bw, _chan, _pcl, round(o, 2),
-                          _num(_lim), _num(neg), _num(pos), " / ".join(_mark)])
+                          _num(_lim), _num(neg), _num(pos)])
             if _fail_n:
                 ws_sw.cell(row=_r, column=7).fill = fail_fill
             if _fail_p:
                 ws_sw.cell(row=_r, column=8).fill = fail_fill
-    _finish(ws_sw, 9)
+    _finish(ws_sw, 8)
 
-    # ② 调制谱：单位 dB（相对载波），限值逐频偏不同
+    # ② 调制谱：单位 dB（相对载波），限值逐频偏不同；备注列已删
     ws_mod = wb.create_sheet("调制谱")
     ws_mod.append(["频段", "带宽", "信道", "PCL", "频偏(MHz)",
-                   "Limit(dB)", "调制谱Neg(dB)", "调制谱Pos(dB)", "备注"])
+                   "Limit(dB)", "调制谱Neg(dB)", "调制谱Pos(dB)"])
     for c in ws_mod[1]:
         c.font = Font(bold=True)
     _r = 1
     for combo, d in spec_items:
         _band, _bw, _chan, _pcl = _combo4(combo)
         _nom = combo_nominal_dbm(_band, _pcl)
-        _worst = d.get("orfs_mod_offset_mhz")
         for o, neg, pos in (d.get("orfs_mod_rows") or []):
             # 限值 = 表 a1)/b1) 相对限值与 §4.2.1.4.1 表 4.2-1 绝对例外中较
-            # 宽松的一条；例外生效（低功率档才发生）时在备注里写明来源
+            # 宽松的一条；例外生效与否不再写备注（备注列已删），Limit 数值本身
+            # 已经反映了最终采用的限值，超限仍按单元格标红。
             _det = rat_drivers.gsm_mod_limit_detail(o, _band, _nom)
             _lim = _det["limit"]
             _fail_n = (_lim is not None and neg is not None and neg > _lim)
             _fail_p = (_lim is not None and pos is not None and pos > _lim)
-            _mark = []
-            if _worst is not None and abs(abs(o) - abs(_worst)) < 1e-6:
-                _mark.append("最差点")
-            if _det.get("floor_applied"):
-                _mark.append("表4.2-1例外%.0fdBm生效" % _det["floor_abs"])
-            if _fail_n or _fail_p:
-                _mark.append("超限")
             _r += 1
             ws_mod.append([_band, _bw, _chan, _pcl, round(o, 2),
-                           _num(_lim), _num(neg), _num(pos), " / ".join(_mark)])
+                           _num(_lim), _num(neg), _num(pos)])
             if _fail_n:
                 ws_mod.cell(row=_r, column=7).fill = fail_fill
             if _fail_p:
                 ws_mod.cell(row=_r, column=8).fill = fail_fill
-    _finish(ws_mod, 9)
+    _finish(ws_mod, 8)
     return [ws_sw, ws_mod]
 
 
@@ -9694,16 +10488,17 @@ def _chart_label_positions(n, intervals=12):
 
 
 def _add_sensitivity_charts(wb, ws=None, exp_headers=None):
-    """新增「灵敏度图示」页：每个 (Band, BW) 一张折线图。
+    """新增「灵敏度图示」页：一行 2 张图，每个频段（GSM）/(Band,BW)（LTE/WCDMA）一张。
 
-    数据直接引用「测试结果」页（不再另建整页辅助数据）：纵轴是灵敏度
-    dBm，图上同时画 limit 参考线；标题就是 "B1 5MHz" 这种 Band+带宽。
-    纵轴按本组数据范围收紧、主刻度 1~2 dB，并去掉网格线，让相邻信道的
-    小幅起伏也能看清。
+    数据来自「测试结果」页；构建一个隐藏辅助数据页，把每张图的 x（信道）与
+    各条 y 曲线（limit + 各 PCL/各功率档）重排成连续块，图表引用这些块。
+    之所以不再直接引用结果表的连续行区间：GSM 同一频段会有多个 PCL，每个 PCL
+    又各有低/中/高信道（组合顺序 = for pcl: for channel），旧逻辑把整个区间
+    画成一条 "Sens" 线，x 轴上 CH128 重复出现、不同功率档混在一起看不出差别。
+    现在每个 PCL 单独一条曲线，x 轴是该频段的信道集，直观对比各功率档。
 
-    横轴标签另存一列在隐藏页「图示标签」里（每张图一列，没选中的位置填
-    空格）：Excel 的类别轴抽稀步长只能取固定值，做不到「首尾都有、中间
-    不糊」，只能自己指定哪几个位置显示标签。
+    辅助页每张图占一个「列块」：第 1 行是块标题，第 2 行是各 series 名，
+    第 3 行起每行一个 x 点（A 列=信道标签，其后每列一条 y 曲线）。
     """
     from openpyxl.chart import LineChart, Reference, Series
     from openpyxl.chart.shapes import GraphicalProperties
@@ -9733,26 +10528,34 @@ def _add_sensitivity_charts(wb, ws=None, exp_headers=None):
         return None
 
     lim_i = header_idx("Senslimit", "灵敏度FullBW", "大功率灵敏度")
-    pmax_i = header_idx("Sens@Pmax")
-    pmin_i = header_idx("Sens@Pmin")
-    sens_i = header_idx("Sens(dBm)")
+    # 灵敏度列按场景后缀动态识别：LTE 的 @Pmax/@Pmin、GSM 的 @PCLmax/@PCLmin、
+    # 老版无后缀的 Sens。每条列就是一根独立曲线。
+    sens_cols = []
+    for i, h in enumerate(headers, 1):
+        n = str(h or "").replace("\n", "").replace(" ", "")
+        core = re.sub(r"\(.*\)$", "", n)
+        m = _SCEN_SUFFIX_RE.match(core)
+        # GSM 表头是 Sens@PCLmax，正则 group(1)="Sens"、group(2)="PCLmax"，
+        # 图例直接用 PCLmax，不再额外补 "@"。
+        if m and m.group(1).split("@")[0] == "Sens":
+            sens_cols.append((i, m.group(2)))
+        elif core == "Sens":
+            sens_cols.append((i, "Sens"))
     # 信道列表头随勾选变化（UL Channel / DL Channel / UL/DL Channel），
     # 逐个匹配；频率列是第 4 列，这里必须优先命中信道列。
     ch_i = header_idx("UL/DLChannel", "ULChannel", "DLChannel", "信道") or 3
-    series_cols = [(i, name, color) for i, name, color in (
-        (lim_i, "limit", "00B050"),  # limit 用绿线，与限值余量区分开
-        (pmax_i, "Sens@Pmax", "C00000"),
-        (pmin_i, "Sens@Pmin", "1F77B4"),
-        (sens_i, "Sens", "2CA02C")) if i]
-    if not series_cols:
+    pcl_i = header_idx("PCL") if _is_gsm_sheet(headers) else None
+    if not (lim_i or sens_cols):
         return
 
-    # 结果表按频段/带宽顺序写入：同一 (Band,BW) 是连续行段，直接按段引用。
-    groups = []
+    # 结果表按 combo 顺序写入。分组 key：GSM 只看频段（带宽固定 200kHz），
+    # 其余制式看 (Band,BW)。组内按行顺序保留，后面再按 PCL/功率档拆曲线。
+    groups = []          # [(key, first, last)]
     cur_key, first = None, None
     for r in range(2, ws.max_row + 1):
-        key = (str(ws.cell(row=r, column=1).value or "").strip(),
-               str(ws.cell(row=r, column=2).value or "").strip())
+        band = str(ws.cell(row=r, column=1).value or "").strip()
+        bw = str(ws.cell(row=r, column=2).value or "").strip()
+        key = band if pcl_i else (band, bw)
         if key != cur_key:
             if cur_key is not None:
                 groups.append((cur_key, first, r - 1))
@@ -9761,130 +10564,159 @@ def _add_sensitivity_charts(wb, ws=None, exp_headers=None):
         groups.append((cur_key, first, ws.max_row))
 
     ws_chart = wb.create_sheet("灵敏度图示")
-    # 隐藏辅助页：每张图占一列，行 2 起逐个放该图的信道文本，只有「要显示」
-    # 的那 13 行是频道号，其余填空格（空标签 Excel 就不画字）。用户看不到
-    # 这一页；删掉它图上的横轴标签会全部消失。
     ws_lab = wb.create_sheet(CHART_LABEL_SHEET)
     ws_lab.sheet_state = "hidden"
+
+    chart_w, chart_h = 15, 10
     for key, first, last in groups:
         if last < first:
             continue
-        vals = []
-        for col, _name, _color in series_cols:
-            for r in range(first, last + 1):
+        # 收集每条曲线的 (分段名, 值) 与 x（信道）。分段名 = PCL 号（GSM）
+        # 或功率档列名（LTE/WCDMA）；无分段信息时统一归到 "Sens"。
+        xs = []
+        series_data = []     # [(name, color, {x: value})]
+        colors = ("C00000", "1F77B4", "2CA02C", "9467BD", "E377C2", "8C564B")
+        seen = {}
+        for r in range(first, last + 1):
+            x = ws.cell(row=r, column=ch_i).value
+            x = "" if x is None else str(x).strip()
+            if x and x not in xs:
+                xs.append(x)
+            if pcl_i:
+                seg = "PCL%s" % str(ws.cell(row=r, column=pcl_i).value or "").strip()
+            else:
+                seg = None
+            for j, (col, sname) in enumerate(sens_cols):
                 v = ws.cell(row=r, column=col).value
-                if v is None or v == "":
+                if v in (None, ""):
                     continue
                 try:
-                    vals.append(float(v))
+                    v = float(v)
                 except (TypeError, ValueError):
-                    pass
+                    continue
+                name = seg if seg else sname
+                if name not in seen:
+                    seen[name] = (colors[len(seen) % len(colors)], {})
+                seen[name][1][x] = v
+        # limit：GSM 结果表有 Sens limit 列，取每个 x 上非空的第一个值；
+        # 若不同 PCL limit 不同则各 PCL 自己那条线会带 limit——这里按 x 取首个。
+        if lim_i:
+            lim_by_x = {}
+            for r in range(first, last + 1):
+                x = ws.cell(row=r, column=ch_i).value
+                x = "" if x is None else str(x).strip()
+                v = ws.cell(row=r, column=lim_i).value
+                if v not in (None, ""):
+                    try:
+                        lim_by_x.setdefault(x, float(v))
+                    except (TypeError, ValueError):
+                        pass
+            if lim_by_x:
+                seen["limit"] = ("00B050", lim_by_x)
+        if not xs or not seen:
+            continue
+
+        # 统一 x 顺序：优先保持出现顺序（低/中/高），limit/各曲线缺的点留空。
+        for name, (color, by_x) in seen.items():
+            series_data.append((name, color, [by_x.get(x) for x in xs]))
+        _show = set(_chart_label_positions(len(xs)))
+        _maxlen = max([len(x) for x in xs] or [0])
+        vals = [v for _n, _c, col in series_data for v in col if v is not None]
         if not vals:
             continue
-        # 横轴标签：只有选中的 13 个位置写频道号，其余填空格（Excel 遇到空格
-        # 就不画字）。每张图一列，列号 = 已加图表数 + 1，与图表锚点顺序一致。
-        _lab_col = len(ws_chart._charts) + 1
-        _n_ch = last - first + 1
-        _show = set(_chart_label_positions(_n_ch))
-        ws_lab.cell(row=1, column=_lab_col, value="%s %s" % key)
-        _maxlen = 0
-        for i in range(_n_ch):
-            _txt = ws.cell(row=first + i, column=ch_i).value
-            _txt = "" if _txt is None else str(_txt).strip()
-            _maxlen = max(_maxlen, len(_txt))
-            ws_lab.cell(row=2 + i, column=_lab_col,
-                        value=_txt if i in _show else " ")
-        ws_lab.column_dimensions[get_column_letter(_lab_col)].width = 14
-        # 上下各留至少 1 dB：limit 线贴着顶边会压住图表标题、曲线贴底边也不好看
         pad = max(1.0, (max(vals) - min(vals)) * 0.10)
         ymin = math.floor(min(vals) - pad)
         ymax = math.ceil(max(vals) + pad)
 
+        # 辅助页块：列块序号 = 已加图表数。每块占 1 + len(series) 列。
+        _n = len(ws_chart._charts)
+        _base = 1 + _n * 12          # 每图最多 10 条曲线 + 标签列，留 12 列间隔
+        _lab_col = _base
+        ws_lab.cell(row=1, column=_lab_col, value=" ".join(
+            str(t) for t in (key if isinstance(key, tuple) else (key,))))
+        ws_lab.cell(row=2, column=_lab_col, value="信道")
+        for i, x in enumerate(xs):
+            ws_lab.cell(row=3 + i, column=_lab_col,
+                        value=x if i in _show else " ")
+        for j, (name, _color, colvals) in enumerate(series_data, 1):
+            ws_lab.cell(row=2, column=_lab_col + j, value=name)
+            for i, v in enumerate(colvals):
+                if v is not None:
+                    ws_lab.cell(row=3 + i, column=_lab_col + j, value=v)
+        ws_lab.column_dimensions[get_column_letter(_lab_col)].width = 14
+
         chart = LineChart()
-        chart.title = "%s %s" % key          # 图表名字 = Band + 带宽
+        chart.title = " ".join(str(t) for t in
+                               (key if isinstance(key, tuple) else (key,)))
         chart.style = 13
-        # 「测试结果」页现在带表头筛选；筛选会把行藏起来，而 Excel 默认
-        # 「只画可见单元格」（openpyxl 的 visible_cells_only=True）→ 一筛选
-        # 图就少几段。图表是整轮全景，必须照全部数据画，所以关掉。
         chart.visible_cells_only = False
-        # 图例放底部；横轴标签用 nextTo（而不是 low），Excel 会先给标签留行，
-        # 图例再排在标签下方。overlay=False 显式要求 Excel 为图例预留空间，
-        # 否则图例会被画在横轴标签同一行里（截图里的重叠）。
         chart.legend.position = "b"
         chart.legend.overlay = False
-        chart.x_axis.title = None    # 标签本身就是 CH 编号，再加标题会挤成两行
-        chart.y_axis.title = None    # dBm 竖排标题总与刻度数字叠在一起，干脆去掉
+        chart.x_axis.title = None
+        chart.y_axis.title = None
         chart.y_axis.scaling.min = ymin
         chart.y_axis.scaling.max = ymax
         chart.y_axis.majorUnit = 1 if (ymax - ymin) <= 12 else 2
-        # 高度 10cm：标题 + 绘图区 + 横轴标签 + 底部图例四层才排得开，
-        # 8cm 时 Excel 会把图例压到标签那一行（就是截图里的重叠）
-        chart.width, chart.height = 14, 10
-        # 只去掉网格线；坐标轴必须显式给实线 + tickLblPos，
-        # 否则 openpyxl 生成的 XML 里既无轴线也无刻度数字（只剩标题）。
-        # 横轴固定在底部（low=标签放最下方）、纵轴在左侧。
+        chart.width, chart.height = chart_w, chart_h
         chart.x_axis.majorGridlines = None
         chart.y_axis.majorGridlines = None
         chart.x_axis.axPos = "b"
         chart.y_axis.axPos = "l"
-        # 纵轴全是负值，autoZero 找不到 0 → Excel 把横轴画到图表顶部（那条黑条），
-        # 显式声明在纵轴最小值处交叉，横轴才会真正出现在底部。
         chart.x_axis.crosses = "min"
         chart.x_axis.delete = False
         chart.y_axis.delete = False
-        # nextTo：Excel 会为标签预留空间；low 会把标签压到图例所在位置，导致重叠
         chart.x_axis.tickLblPos = "nextTo"
         chart.y_axis.tickLblPos = "nextTo"
         chart.x_axis.majorTickMark = "out"
         chart.y_axis.majorTickMark = "out"
-        # Excel 的固定步长抽稀（tickLblSkip）受 (n-1) 因数限制，做不到「首末
-        # 都有、中间不糊」；标签已由隐藏页精确排位 → 固定 1，让 Excel 逐个取，
-        # 取到空格的位置自然不画字。
         chart.x_axis.tickLblSkip = 1
-        # 横纵刻度都用小号字，避免标签相互叠压
         _small = CharacterProperties(sz=800)
         chart.y_axis.txPr = RichText(
             p=[Paragraph(pPr=ParagraphProperties(defRPr=_small),
                          endParaRPr=_small)])
         _tiny = CharacterProperties(sz=700)
-        # 标签横向排不下（13 个 × 频道号位数）时才斜 45°；短标签（CH25）保持水平
         _rot = len(_show) * _maxlen > 55
         _body = RichTextProperties(rot=-2700000) if _rot else None
         chart.x_axis.txPr = RichText(
             bodyPr=_body,
             p=[Paragraph(pPr=ParagraphProperties(defRPr=_tiny),
                          endParaRPr=_tiny)])
-        # 轴线用细灰线：黑色实线在 crosses=min 时会被 Excel 画成一条粗黑带
         axis_line = GraphicalProperties(ln=LineProperties(solidFill="808080",
                                                           w=6350))
         chart.x_axis.spPr = axis_line
         chart.y_axis.spPr = axis_line
-        chart.x_axis.majorTickMark = "none"   # 横轴刻度线也去掉，避免与标签挤在一起
-        for col, name, color in series_cols:
-            if all(ws.cell(row=r, column=col).value in (None, "")
-                   for r in range(first, last + 1)):
-                continue
-            s = Series(Reference(ws, min_col=col, min_row=first,
-                                 max_row=last), title=name)
+        chart.x_axis.majorTickMark = "none"
+        for j, (name, color, _colvals) in enumerate(series_data, 1):
+            # 数值必须只引用第 3 行起的数据区：第 2 行是 series 名称（文本）。
+            # 若从 min_row=2 开始，val 范围比 cat（A3:A{2+n}）多一格，Excel
+            # 渲染时数据整体错位一格 → 曲线从 CH190 才开始、CH128 处出现
+            # 竖直陡降，且图例名字被当成 0 值（2026-12-09 截图实证）。
+            # 图例名已由 title=name 显式给出，辅助页第 2 行仅作人工核对。
+            s = Series(Reference(ws_lab, min_col=_lab_col + j, min_row=3,
+                                 max_row=2 + len(xs)), title=name)
             s.marker.symbol = "none"
             s.graphicalProperties.line.solidFill = color
             s.graphicalProperties.line.width = 13000
             s.smooth = False
             chart.series.append(s)
-        # 类别引用指向隐藏辅助页的标签列。set_categories 只作用于已存在的
-        # series，必须在 append 之后调用，否则 XML 里没有 <cat>，横轴退化成 1/2/3。
-        chart.set_categories(Reference(ws_lab, min_col=_lab_col, min_row=2,
-                                       max_row=_n_ch + 1))
+        chart.set_categories(Reference(ws_lab, min_col=_lab_col, min_row=3,
+                                       max_row=2 + len(xs)))
         if not chart.series:
             continue
-        # 必须用「已添加图表数」做全局序号：若按 (Band,BW) 各自计数，
-        # 每组第一张都是 0 → 12 张图全锚到 A1 重叠，Excel 只看到最后一张。
-        _n = len(ws_chart._charts)
-        # 一行 3 张图：14cm 宽约 8 列 + 1 列空白 → 间隔 9 列。
-        # 10cm 高 ≈ 19 个默认行，行间隔留 24 行，上下两行才不会叠。
-        anchor = "%s%d" % (get_column_letter(1 + (_n % 3) * 9),
-                           1 + (_n // 3) * 24)
+        # 一行 2 张图：15cm 宽约 9 列 + 1 列空白 → 间隔 10 列；
+        # 10cm 高 ≈ 19 行，行间隔留 21 行。
+        anchor = "%s%d" % (get_column_letter(1 + (_n % 2) * 10),
+                           1 + (_n // 2) * 21)
         ws_chart.add_chart(chart, anchor)
+
+
+def _is_gsm_sheet(headers):
+    """结果表是否 GSM：老版 PCL 独立列，或新版 @PCL 指标列后缀。"""
+    for h in headers or []:
+        n = str(h or "").replace("\n", "").replace(" ", "")
+        if n.startswith("PCL") or "@PCL" in n:
+            return True
+    return False
 
 
 def export_results(result, path_xlsx, path_txt, detail=True, charts=None):
@@ -9906,9 +10738,19 @@ def export_results(result, path_xlsx, path_txt, detail=True, charts=None):
     _mode = cfg.get("sens_power_mode", "high")
     _psu_on = bool(cfg.get("psu_enable", True))
     _pmodes = configured_power_modes(cfg)
-    exp_headers = wide_headers(_metrics, _mode, _psu_on, _pmodes)
     _rat_key = (str(cfg.get("rat") or "").strip().upper() or
                 ("GSM" if is_gsm_rat() else "LTE"))
+    # GSM：PCL 展开成语义后缀（@PCLmax / @PCLmin / @PCLc1…），逐 PCL
+    # items 合并成「同一信道一行」；原始 items 仍用于探底明细与 ORFS 章节。
+    _pcls = (gsm_pcl_tags_for_cfg(cfg)[0] if _rat_key == "GSM" else None)
+    if _rat_key == "GSM":
+        set_gsm_pcl_context(gsm_pcl_tags_for_cfg(cfg))
+    exp_headers = wide_headers(_metrics, _mode, _psu_on, _pmodes,
+                               gsm_pcls=_pcls)
+    _disp_items = (gsm_display_items(items, cfg, metrics=_metrics,
+                                     psu_enable=_psu_on, power_modes=_pmodes,
+                                     gsm_pcls=_pcls, sens_power_mode=_mode)
+                   if _rat_key == "GSM" else items)
     # TXT 与 XLSX 的结果表都给有判定口径的指标各留一列 Limit（灵敏度已有 Sens limit）
     exp_headers_full, exp_desc = xlsx_limit_columns(exp_headers, cfg, _rat_key)
 
@@ -9964,7 +10806,7 @@ def export_results(result, path_xlsx, path_txt, detail=True, charts=None):
         lines.append("")
         lines.append("【测试结果（指标按列，一行一个频段/带宽/信道）】")
         lines.append(" | ".join(exp_headers_full))
-        for it in items:
+        for it in _disp_items:
             _wr = _expand_row(it.get("wide") or [], it.get("combo", ""))
             lines.append(" | ".join(str(x) for x in _wr))
         if is_gsm_rat() and any((it.get("data") or {}).get("orfs_mod_rows")
@@ -9973,7 +10815,7 @@ def export_results(result, path_xlsx, path_txt, detail=True, charts=None):
             # 开关谱/调制谱按仪表频偏表逐点给（每点还分左右两侧），汇总表一格放不下，
             # 表里不再列；全量在本文末尾章节 + xlsx 的「开关谱」「调制谱」两页。
             lines.append("注：开关谱/调制谱按仪表频偏表逐点记录（调制谱 11 点、"
-                         "开关谱 7 点，各分左右两侧），不列入上表；全量数据见文末"
+                         "开关谱 4 点，各分左右两侧），不列入上表；全量数据见文末"
                          "【开关谱/调制谱】章节（xlsx 另见「开关谱」「调制谱」两页）。")
         lines.append("")
         # 只有勾选灵敏度时才输出探底明细 section（纯 TX 测试此 section 完全无内容）
@@ -10039,8 +10881,8 @@ def export_results(result, path_xlsx, path_txt, detail=True, charts=None):
             lines.append("  调制谱：§4.2.1.3 表 a1)（900 族）/ 表 b1)（DCS1800），Case 1=GMSK，")
             lines.append("          单位 dB（30 kHz 带宽相对载波），按 MS 功率等级分行的原表值")
             lines.append("  开关谱：§4.2.2 表 4.2-4a（MS），单位 dBm（绝对功率），规范只给")
-            lines.append("          400/600/1200/1800 kHz 四点；800/1000/1400 kHz 3GPP")
-            lines.append("          没有规定限值 → Limit 留空、标「仅记录」，不做插值猜测")
+            lines.append("          400/600/1200/1800 kHz 四点，只测这四点；800/1000/1400 kHz")
+            lines.append("          3GPP 无限值，已从测试项中去掉，不做插值")
 
             def _pv(v):
                 return "  --  " if v is None else "%7.2f" % v
@@ -10142,8 +10984,8 @@ def export_results(result, path_xlsx, path_txt, detail=True, charts=None):
             limits_dict["freq_lim"] = result["cfg"].get("freq_lim", "")
         except (TypeError, KeyError):
             pass
-        # 组合列：LTE = Band/BW/Channel/Frequency（4），GSM 再多一列 PCL（5）
-        _prefix_n = 5 if _rat_key == "GSM" else 4
+        # 组合列统一 4 列：Band/BW/Channel/Frequency。GSM 的 PCL 已做指标列后缀。
+        _prefix_n = 4
 
         def _cell_fill(col_idx, header, val, combo_label):
             """单元格（1-based）是否需要彩色高亮：红=超限、橙=未测到数据。
@@ -10191,17 +11033,17 @@ def export_results(result, path_xlsx, path_txt, detail=True, charts=None):
                     if fill is not None:
                         c.fill = fill
             xlsx_polish(sheet, center=True, max_width=30)
-            # 冻结首行 + 组合列（ GSM 多一列 PCL）
+            # 冻结首行 + 4 个组合列（GSM 的 PCL 已并入指标列）
             sheet.freeze_panes = "%s2" % _gcl(_prefix_n + 1)
             if sheet.max_row > 1:
                 sheet.auto_filter.ref = "A1:%s%d" % (
                     _gcl(len(xlsx_headers)), sheet.max_row)
 
-        _write_result_sheet(ws, items)
+        _write_result_sheet(ws, _disp_items)
         # 按频段拆 sheet：一个频段的所有指标（含 Limit）在同一页；
         # 总表「测试结果」保留，便于跨频段筛选和给「灵敏度图示」供数。
         _band_items = {}
-        for _it in items:
+        for _it in _disp_items:
             _b = combo_label_parts(_it.get("combo", ""))[0]
             _band_items.setdefault(_b, []).append(_it)
         for _b, _sub in _band_items.items():
@@ -10272,7 +11114,7 @@ def export_results(result, path_xlsx, path_txt, detail=True, charts=None):
                                                    ws2.max_row)
         # --- 开关谱 / 调制谱：各一页长表 ---
         # 仪表数组是「20 负 + 载波 + 20 正」41 个槽，真正有值的只有频偏表里的
-        # 那几个点（调制谱 11 点、开关谱 7 点）。按「组合 × 频偏」铺成一行一点，
+        # 那几个点（调制谱 11 点、开关谱 4 点）。按「组合 × 频偏」铺成一行一点，
         # 组合拆成 频段/带宽/信道/PCL 四列 + 首行冻结 + 自动筛选，
         # 想只看「DCS 1800 的 0.4MHz」直接筛三列即可。
         # 限值全部取 3GPP 原表（见 rat_drivers.GSM_MOD_LIMIT_TABLE / GSM_SW_LIMIT_TABLE）：
@@ -10377,7 +11219,7 @@ def export_results(result, path_xlsx, path_txt, detail=True, charts=None):
         with open(alt, "w", newline="", encoding="utf-8-sig") as f:
             w = _csv.writer(f)
             w.writerow(exp_headers)
-            for it in items:
+            for it in _disp_items:
                 w.writerow(it.get("wide") or [])
         return True, "openpyxl 未安装，已改为 CSV: %s" % alt
     except Exception as exc:
@@ -12580,10 +13422,74 @@ def run_selftest():
                                for _r in (_p.r or []))
         assert "B1" in _chart_title and "10MHz" in _chart_title, _chart_title
         assert len(_charts[0].series) >= 2  # limit + 至少一条灵敏度曲线
+        # 2026-12-09 图示错位修复：series 数值区必须从第 3 行起（第 2 行是
+        # 名称），类别区也是第 3 行起，二者行数必须相等；旧版 val 从 2 起
+        # 比 cat 多一格 → Excel 曲线整体错位一格、CH128 处竖线。
+        for _s in _charts[0].series:
+            _vf = _s.val.numRef.f or ""
+            _cf = _s.cat.numRef.f or ""
+            import re as _re
+            # 单数据点时 openpyxl 写单格($X$3)，多点时写范围($X$3:$X$5)。
+            # 数值列随 series 序号变化（B/C/D…），类别列固定为标签列，
+            # 所以只比较行号跨度，不比较列字母。
+            def _span(f):
+                _mm = _re.findall(r"\$[A-Z]+\$(\d+)", f)
+                return (int(_mm[0]), int(_mm[-1])) if _mm else None
+            _vs, _cs = _span(_vf), _span(_cf)
+            assert _vs and _cs, (_vf, _cf)
+            assert _vs[0] >= 3, _vf       # 不能含第 2 行名称
+            assert _vs == _cs, (_vf, _cf)  # 数值与类别行数必须相等
         assert _charts[0].x_axis.majorGridlines is None
         assert _charts[0].y_axis.majorGridlines is None
         assert _charts[0].y_axis.majorUnit in (1, 2)
         assert _charts[0].y_axis.scaling.min is not None
+        # 2026-12-08 图示：一行 2 张图；GSM 同一频段不同 PCL 档各一条曲线。
+        # PCL 已改为语义后缀，Sens@PCLmax / Sens@PCLmin 各是一条曲线。
+        # 构造两个频段 × 2 档 × 3 信道 → 2 张图、每图 3 条曲线
+        # （max + min + limit），锚点第 2 张从第 11 列起（间隔 10 列）。
+        _prev_rat = RAT
+        _prev_tags = list(_GSM_PCL_TAGS)
+        _prev_map = dict(_GSM_PCL_TAG_MAP)
+        try:
+            from openpyxl import Workbook as _WB2
+            set_rat("GSM")
+            set_gsm_pcl_context((["max", "min"],
+                                 {"GSM 850": {5: "max", 12: "min"},
+                                  "E-GSM 900": {5: "max", 12: "min"}}))
+            _gm = {"power": True, "freq": True, "phase": True,
+                   "sensitivity": True, "orfs_sw": True, "orfs_mod": True}
+            _gh = wide_headers(_gm, "high", True)
+            _gwb = _WB2()
+            _gwb.remove(_gwb.active)
+            _gws = _gwb.create_sheet("测试结果")
+            _gws.append(_gh)
+            for _b in ("GSM 850", "E-GSM 900"):
+                for _pcl, _s in ((5, -109.0), (12, -106.0)):
+                    for _pos, _ch in (("低", 128), ("中", 190), ("高", 251)):
+                        _lb = "%s / 200kHz / %s(CH%d) / PCL%d" % (_b, _pos, _ch, _pcl)
+                        _dd = {"sensitivity": {"result": _s}, "sens_limit": -102.0,
+                               "power": 33.0, "freq": 10.0, "phase": 2.0}
+                        _gws.append([xlsx_cell_value(v)
+                                     for v in make_wide_row(_lb, _dd, metrics=_gm,
+                                                            gsm_pcls=["max", "min"])])
+            _add_sensitivity_charts(_gwb, _gws, _gh)
+            _gcharts = _gwb["灵敏度图示"]._charts
+            assert len(_gcharts) == 2, len(_gcharts)   # 两个频段各一张
+            assert len(_gcharts[0].series) == 3, len(_gcharts[0].series)
+            _glab = _gwb[CHART_LABEL_SHEET]
+            assert [_glab.cell(row=2, column=c).value for c in (2, 3, 4)] == \
+                ["PCLmax", "PCLmin", "limit"]
+            # 第二张图锚点从第 11 列 K 起（一行 2 张，间隔 10 列）；
+            # openpyxl 各版本 anchor 可能是 "K1" 字符串或带 _from.col 的对象。
+            _anc1 = _gcharts[1].anchor
+            _col1 = (ord(str(_anc1)[0].upper()) - ord("A")
+                     if isinstance(_anc1, str) and str(_anc1)[0].isalpha()
+                     else getattr(getattr(_anc1, "_from", None), "col", None))
+            assert _col1 == 10, (str(_anc1), _col1)
+            _gwb.close()
+        finally:
+            set_gsm_pcl_context((_prev_tags, _prev_map))
+            set_rat(_prev_rat)
         assert _charts[0].series[0].cat is not None, "横轴缺少信道类别引用"
         assert _charts[0].x_axis.axPos == "b" and _charts[0].y_axis.axPos == "l"
         assert _charts[0].x_axis.crosses == "min", "横轴没钉在底部"
@@ -13244,7 +14150,9 @@ def run_selftest():
                                 for i in range(41))
         _dsp = _gp.parse_tx({"orfs_mod": _mod41, "orfs_sw": _sw41,
                              "orfs_sw_sum": "0,0,32.26106"})
-        assert _dsp["orfs_mod_points"] == 11 and _dsp["orfs_sw_points"] == 7, _dsp
+        # 2026-12-07：开关谱频偏表从 7 点（含无限值 800/1000/1400k）改为
+        # §4.2-4a 有限值的 4 点，故 orfs_sw_points 应为 4。
+        assert _dsp["orfs_mod_points"] == 11 and _dsp["orfs_sw_points"] == 4, _dsp
         # 调制谱：最差 = -8.28 dB @ -0.1MHz（近端归一底，远端都在 -36dB 以下）
         assert abs(_dsp["orfs_mod"] + 8.279279) < 1e-6, _dsp
         assert abs(_dsp["orfs_mod_offset_mhz"] + 0.1) < 1e-9, _dsp
@@ -13258,16 +14166,18 @@ def run_selftest():
         assert abs(_row01[1] + 8.279279) < 1e-6, _row01
         assert abs(_row01[2] + 8.415199) < 1e-6, _row01
         # 单侧 NCAP 的行也要保留（仪表就是这样只显示一侧），两侧全空才跳过；
-        # 频偏必须是频偏表里的真实值（400k/600k/1000k/1400k），不是等距网格。
-        assert [r[0] for r in _dsp["orfs_sw_rows"]] == [0.4, 0.6, 1.0, 1.4], \
+        # 频偏必须是频偏表里的真实值；2026-12-07 起开关谱只测 §4.2-4a 有限值的
+        # 400/600/1200/1800k 四点（800/1000/1400k 无限值已去掉），不是等距网格。
+        assert [r[0] for r in _dsp["orfs_sw_rows"]] == [0.4, 0.6, 1.8], \
             _dsp["orfs_sw_rows"]
         assert _dsp["orfs_sw_rows"][1][1] is None and \
             abs(_dsp["orfs_sw_rows"][1][2] + 40.52322) < 1e-6, _dsp["orfs_sw_rows"]
         # ⑦-b 频偏表：20 个位置参数，前 n 个数值、其余 OFF（成对 ON 会 -103）
         _pl = rat_drivers.gsm_spec_offset_payload(
             rat_drivers.GSM_SW_OFFSETS_HZ).split(",")
-        assert len(_pl) == 20 and _pl[0] == "400000" and _pl[6] == "1800000" \
-            and _pl[7] == "OFF", _pl
+        # 2026-12-07：开关谱只测 §4.2-4a 有限值的四点（800/1000/1400k 已去掉）
+        assert len(_pl) == 20 and _pl[0] == "400000" and _pl[3] == "1800000" \
+            and _pl[4] == "OFF", _pl
         assert rat_drivers.gsm_offset_list(
             "4.000000E+005,6.000000E+005,OFF,OFF") == [400000, 600000]
         # ⑦-c 报告：开关谱/调制谱各一页 + 首行冻结 + 表头筛选 + Limit 超限标红
@@ -13277,18 +14187,17 @@ def run_selftest():
         _fake = ("E-GSM 900 / 200kHz / 低(CH0) / PCL5",
                  {"orfs_sw_ref_dbm": 32.0,
                   # 开关谱限值是绝对 dBm（≤37 dBm 行：400k -23 / 600k -26）：
-                  # 400k 两侧 -30/-31 合格；600k 正侧 -24.0 > -26 超限；
-                  # 800k 规范没给限值 → Limit 留空、不标红、备注写「仅记录」
-                  "orfs_sw_rows": [(0.4, -30.0, -31.0), (0.6, -35.0, -24.0),
-                                   (0.8, -50.0, -49.0)],
+                  # 400k 两侧 -30/-31 合格；600k 正侧 -24.0 > -26 超限。
+                  # 800/1000/1400k 无限值已不测，报告不再有这些行。
+                  "orfs_sw_rows": [(0.4, -30.0, -31.0), (0.6, -35.0, -24.0)],
                   "orfs_sw_offset_mhz": -0.4,
                   "orfs_mod_rows": [(0.1, -8.5, -7.9), (0.4, -66.0, -59.4)],
                   "orfs_mod_offset_mhz": -0.1})
         _wsw, _wmd = write_orfs_sheets(_wbx, [_fake])
         assert _wsw.title == "开关谱" and _wmd.title == "调制谱", _wbx.sheetnames
         assert _wsw.freeze_panes == "A2" and _wmd.freeze_panes == "A2"
-        assert _wsw.auto_filter.ref == "A1:I4", _wsw.auto_filter.ref
-        assert _wmd.auto_filter.ref == "A1:I3", _wmd.auto_filter.ref
+        assert _wsw.auto_filter.ref == "A1:H3", _wsw.auto_filter.ref
+        assert _wmd.auto_filter.ref == "A1:H3", _wmd.auto_filter.ref
         # 组合列拆开：频段/带宽/信道/PCL 各一列
         assert [c.value for c in _wsw[1]][:4] == ["频段", "带宽", "信道", "PCL"]
         assert [_wsw.cell(row=2, column=i).value for i in (1, 2, 3, 4)] == \
@@ -13302,14 +14211,9 @@ def run_selftest():
             _wsw.cell(row=2, column=8).fill.start_color.rgb), "合格点不该标红"
         assert "FF5252" in str(
             _wsw.cell(row=3, column=8).fill.start_color.rgb), "超限点必须标红"
-        assert "超限" in str(_wsw.cell(row=3, column=9).value or "")
-        # 800 kHz：3GPP 表里根本没有这一列 → Limit 必须留空、不标红、备注说明
-        assert _wsw.cell(row=4, column=5).value == 0.8
-        assert _wsw.cell(row=4, column=6).value in (None, ""), \
-            "表外频偏不该有 Limit: %r" % (_wsw.cell(row=4, column=6).value,)
-        assert "FF5252" not in str(
-            _wsw.cell(row=4, column=7).fill.start_color.rgb), "无限值不该标红"
-        assert "3GPP无此频偏限值" in str(_wsw.cell(row=4, column=9).value or "")
+        # 备注列已删：表头只有 8 列（A~H），第 9 列无值；无限值的 800k 行已不测
+        assert all(c.value is None for c in _wsw[1][8:]), \
+            [c.value for c in _wsw[1][8:]]
         # 调制谱 Limit 逐频偏：0.1MHz +0.5、0.4MHz -60；-59.4 > -60 超限
         assert abs(_wmd.cell(row=2, column=6).value - 0.5) < 1e-6
         assert abs(_wmd.cell(row=3, column=6).value + 60.0) < 1e-6
@@ -13375,6 +14279,69 @@ def run_selftest():
         # E-GSM 975→UL 880.2MHz→88.02Hz；P-GSM 37→897.4→89.74；
         # DCS 512→1710.2→171.02；PCS 512→1850.2→185.02；850 128→824.2→82.42
         assert abs(rat_drivers.gsm_arfcn_ul_freq_mhz("E_GSM_900", 975) - 880.2) < 1e-6
+        # GSM 频率列按 TX/RX 勾选切换 UL/DL（显示名 'GSM 850' 与 JSON 键都要能解析）
+        _gm_tx = {"power": True}
+        _gm_rx = {"sensitivity": True}
+        _pc5 = [5]
+        assert _make_wide_row_gsm("GSM 850 / 200kHz / 低(CH128) / PCL5",
+                                  {"power": 33.0}, _gm_tx,
+                                  gsm_pcls=_pc5)[3] == "824.2"
+        assert _make_wide_row_gsm("GSM 850 / 200kHz / 低(CH128) / PCL5",
+                                  {}, _gm_rx, gsm_pcls=_pc5)[3] == "869.2"
+        _gsm_row = _make_wide_row_gsm("GSM 850 / 200kHz / 低(CH128) / PCL5",
+                                      {"power": 33.0}, None, gsm_pcls=_pc5)
+        assert _gsm_row[3] == "824.2 / 869.2", _gsm_row
+        _gh_pcl5 = wide_headers({"power": True}, "high", True, gsm_pcls=_pc5)
+        assert "PCL" not in _gh_pcl5
+        assert "Power@PCLmax\n(dBm)" in _gh_pcl5, _gh_pcl5
+        _gsm_row2 = _make_wide_row_gsm("DCS 1800 / 200kHz / 低(CH512) / PCL0",
+                                       {"power": 30.0}, None, gsm_pcls=[0])
+        assert _gsm_row2[3] == "1710.2 / 1805.2", _gsm_row2
+        # 同一信道多 PCL 聚合成一行：各 PCL 指标各占自己的 @PCL 列
+        _gitems190 = [
+            {"combo": "GSM 850 / 200kHz / 低(CH128) / PCL5",
+             "data": {"power": 33.0, "sensitivity": {"result": -109.0}}},
+            {"combo": "GSM 850 / 200kHz / 低(CH128) / PCL19",
+             "data": {"power": 5.0, "sensitivity": {"result": -102.0}}},
+        ]
+        set_gsm_pcl_context((["max", "min"], {"GSM 850": {5: "max", 19: "min"}}))
+        _gd = gsm_display_items(_gitems190, metrics=None, gsm_pcls=["max", "min"])
+        assert len(_gd) == 1 and "PCL" not in _gd[0]["combo"], _gd
+        _gwide = _gd[0]["wide"]
+        _gidx = {h: i for i, h in enumerate(wide_headers(gsm_pcls=["max", "min"]))}
+        assert _gwide[_gidx["Power@PCLmax\n(dBm)"]] == "33.0", _gwide
+        assert _gwide[_gidx["Power@PCLmin\n(dBm)"]] == "5.0", _gwide
+        assert _gwide[_gidx["Sens@PCLmin\n(dBm)"]] == "-102.0", _gwide
+        # 端到端：GSM 双 PCL 导出 → 主表同信道一行、图示每 PCL 一根曲线
+        _gcfg = {"rat": "GSM", "bands": ["GSM 850"],
+                 "power_scenarios": ["high", "low"], "gsm_pcl_ranges": {},
+                 "psu_enable": False,
+                 "metrics": {k: True for k in all_metric_keys_now()}}
+        _gits = []
+        for _pos, _ch, _sv in (("低", 128, -109.0), ("中", 190, -107.0)):
+            for _p, _pw, _s in ((5, 33.0, _sv), (19, 5.0, _sv + 3.0)):
+                _gits.append({"combo": "GSM 850 / 200kHz / %s(CH%d) / PCL%d"
+                                       % (_pos, _ch, _p),
+                              "data": {"power": _pw, "freq": 12.0, "phase": 2.0,
+                                       "sensitivity": {"result": _s},
+                                       "sens_limit": -102.0}})
+        _gtd = tempfile.mkdtemp(prefix="cmw_gsm_export_")
+        _gok, _gerr = export_results(
+            {"time": "2026-01-01T00:00:00", "cfg": _gcfg, "items": _gits},
+            os.path.join(_gtd, "g.xlsx"), os.path.join(_gtd, "g.txt"))
+        assert _gok, _gerr
+        from openpyxl import load_workbook as _LWB
+        _gwb2 = _LWB(os.path.join(_gtd, "g.xlsx"))
+        _gws2 = _gwb2["测试结果"]
+        assert _gws2.max_row == 3, _gws2.max_row      # 表头 + 2 个信道
+        _gh2 = [c.value for c in _gws2[1]]
+        assert "PCL" not in _gh2 and "Power@PCLmax\n(dBm)" in _gh2, _gh2
+        assert "Sens@PCLmin\n(dBm)" in _gh2, _gh2
+        _gc2 = _gwb2["灵敏度图示"]._charts
+        assert len(_gc2) == 1 and len(_gc2[0].series) == 3, \
+            (len(_gc2), [len(c.series) for c in _gc2])
+        _gwb2.close()
+        shutil.rmtree(_gtd, ignore_errors=True)
         assert abs(rat_drivers.gsm_freq_err_limit_hz("E_GSM_900", 975) - 88.02) < 0.01
         assert abs(rat_drivers.gsm_freq_err_limit_hz("P_GSM_900", 37) - 89.74) < 0.01
         assert abs(rat_drivers.gsm_freq_err_limit_hz("DCS 1800", 512) - 171.02) < 0.01
@@ -13532,18 +14499,221 @@ def run_selftest():
                                    timeout=1.0, interval=0.02, stable=0.05)
         assert _okc is True and _cs == "CEST", (_okc, _cs, _tl2)
         assert any("CEST 稳定" in x for x in _tl2), _tl2
+        # GSM 语义档必须按「场景来源」打，不能按 PCL 数值位置猜：
+        # 勾自定义时那档可能恰是该频段最小 PCL，按位置会被错标成 PCLmin
+        # （用户 2026-12-09 反馈「勾自定义结果还是显示 PCLmin」）。
+        _tagcfg1 = {"bands": ["DCS 1800"], "power_scenarios": ["custom"],
+                    "gsm_pcl_ranges": {"DCS 1800": [[7, 7]]}}
+        assert gsm_pcl_tags_for_cfg(_tagcfg1) == (["c1"], {"DCS 1800": {7: "c1"}})
+        _tagcfg2 = {"bands": ["DCS 1800"],
+                    "power_scenarios": ["high", "custom"],
+                    "gsm_pcl_ranges": {"DCS 1800": [[7, 7]]}}
+        assert gsm_pcl_tags_for_cfg(_tagcfg2) == (
+            ["max", "c1"], {"DCS 1800": {0: "max", 7: "c1"}})
+        _tagcfg3 = {"bands": ["DCS 1800"],
+                    "power_scenarios": ["high", "low", "custom"],
+                    "gsm_pcl_ranges": {"DCS 1800": [[7, 7]]}}
+        assert gsm_pcl_tags_for_cfg(_tagcfg3) == (
+            ["max", "min", "c1"], {"DCS 1800": {0: "max", 15: "min", 7: "c1"}})
+        # 跨频段按档位序号对齐：900 自定义 PCL12 与 DCS 自定义 PCL7 都落 c1
+        _tagcfg4 = {"bands": ["P_GSM_900", "DCS 1800"],
+                    "power_scenarios": ["high", "custom"],
+                    "gsm_pcl_ranges": {"P_GSM_900": [[12, 12]],
+                                       "DCS 1800": [[7, 7]]}}
+        _t4 = gsm_pcl_tags_for_cfg(_tagcfg4)
+        assert _t4[0] == ["max", "c1"], _t4
+        assert _t4[1]["P_GSM_900"] == {5: "max", 12: "c1"}, _t4
+        assert _t4[1]["DCS 1800"] == {0: "max", 7: "c1"}, _t4
+        # 老配置（无 power_scenarios）保持按位置兜底
+        _tagcfg5 = {"bands": ["DCS 1800"], "gsm_pcl_mode": "range",
+                    "gsm_pcl_ranges": {"DCS 1800": [[0, 15]]}}
+        _t5 = gsm_pcl_tags_for_cfg(_tagcfg5)
+        assert _t5[1]["DCS 1800"][0] == "max" and \
+            _t5[1]["DCS 1800"][15] == "min", _t5
+        # GSM 场景复选框文案用 PCLmax/PCLmin，LTE/WCDMA 仍用 Pmax/Pmin
+        assert GSM_POWER_SCENARIO_LABELS == {"high": "PCLmax", "low": "PCLmin",
+                                             "custom": "自定义"}
+        assert POWER_SCENARIO_LABELS == {"high": "Pmax", "low": "Pmin",
+                                         "custom": "自定义"}
         assert rat_drivers.RAT_AT_LOCK == {"LTE": "AT*BAND=5",
                                           "WCDMA": "AT*BAND=1",
                                           "GSM": "AT*BAND=0"}
-        # GSM 宽表：Band/BW/ARFCN/PCL 四组合列 + GSM 指标列。
+        # GSM 宽表：与 LTE 同形四组合列，PCL 走语义后缀（Power@PCLmax 等）。
         # 开关谱/调制谱是 41 点数组，界面放不下 → 即使 metrics 里为 True
         # 也不出列（数据走报告：txt 章节 + xlsx「开关谱」「调制谱」两页）。
         _gh = wide_headers({"power": True, "freq": True, "orfs_sw": True,
-                            "sensitivity": True})
-        assert _gh[:5] == ["Band", "BW", "ARFCN", "Frequency\n(MHz)", "PCL"], _gh
-        assert any(h.startswith("Power") for h in _gh), _gh
+                            "sensitivity": True}, gsm_pcls=[5])
+        assert _gh[:4] == ["Band", "BW", "UL/DL Channel",
+                            "UL/DL Frequency\n(MHz)"], _gh
+        assert "PCL" not in _gh[:4], _gh
+        assert "Power@PCLmax\n(dBm)" in _gh, _gh
+        assert "Sens@PCLmax\n(dBm)" in _gh, _gh
         assert not any(h.startswith("ORFS") for h in _gh), _gh
         assert any(h.startswith("Sens") for h in _gh), _gh
+        # GSM 跨频段 handover：任意两 band 都能切；1800↔1900 内部经
+        # 850（优先）/900 中转改 Band Indicator，全程不 CFUN / 不重新注册。
+        assert gsm_handover_pair_ok("P_GSM_900", "DCS 1800")
+        assert gsm_handover_pair_ok("GSM_850", "PCS 1900")
+        assert gsm_handover_pair_ok("DCS 1800", "PCS 1900")   # 经中转
+        assert gsm_handover_pair_ok("P_GSM_900", "GSM_850")
+        assert gsm_indicator_code("DCS 1800") == "G18"
+        assert gsm_indicator_code("PCS 1900") == "G19"
+        assert gsm_indicator_code("P_GSM_900") is None
+        # 规则 3：四 band 场景必须回到 850 改 indicator，不是 900。
+        assert gsm_transit_band({"bands": ["GSM_850", "P_GSM_900"]})[1] == "G085"
+        # 只勾 900/1800（无 850）时才退到 900。
+        assert gsm_transit_band({"bands": ["P_GSM_900"]})[1] == "G09"
+        class _HoScpi:
+            def __init__(self):
+                self.cmds = []
+            def write(self, cmd):
+                self.cmds.append(cmd)
+            def query(self, cmd, timeout=None, expect=None):
+                return "CEST" if "CSWitched:STATe" in cmd else ""
+        _ho_scpi = _HoScpi()
+        _ho_log = []
+        # 900→1800：源是安全频段，先改 indicator=G18 再 handover。
+        assert gsm_band_handover(_ho_scpi, {"gsm_handover_indicator_settle": "0"},
+                                 "P_GSM_900", "DCS 1800",
+                                 698, pcl=5, log=_ho_log.append) is True
+        assert "CONF:GSM:SIGN:CELL:BINDicator G18" in _ho_scpi.cmds, _ho_scpi.cmds
+        assert "PREP:GSM:SIGN:HAND:TARG G18" in _ho_scpi.cmds, _ho_scpi.cmds
+        assert "PREP:GSM:SIGN:HAND:CHAN:TCH 698" in _ho_scpi.cmds, _ho_scpi.cmds
+        assert "PREP:GSM:SIGN:HAND:PCL 5" in _ho_scpi.cmds, _ho_scpi.cmds
+        assert "CALL:GSM:SIGN:HAND:STARt" in _ho_scpi.cmds, _ho_scpi.cmds
+        assert not any("CELL:STAT OFF" in c for c in _ho_scpi.cmds), _ho_scpi.cmds
+        # 默认只切 TCH：BCCH 频段/信道不下发（界面不跟随属官方正常行为）。
+        assert not any("RFS:CHAN:BCCH" in c or ":BAND " in c
+                       for c in _ho_scpi.cmds), _ho_scpi.cmds
+        # 规则 3：1800→1900 经 850 中转：先 handover 到 G085，在 850 上改
+        # indicator=G19，再 handover 到 G19；不会出现 CELL OFF/CFUN。
+        _ho_scpi2 = _HoScpi()
+        _ho_log2 = []
+        assert gsm_band_handover(
+            _ho_scpi2, {"bands": ["GSM_850", "P_GSM_900", "DCS 1800", "PCS 1900"],
+                        "gsm_handover_indicator_settle": "0"},
+            "DCS 1800", "PCS 1900", 512, log=_ho_log2.append) is True
+        assert _ho_scpi2.cmds.count("CALL:GSM:SIGN:HAND:STARt") == 2, _ho_scpi2.cmds
+        assert _ho_scpi2.cmds.index("PREP:GSM:SIGN:HAND:TARG G085") < \
+            _ho_scpi2.cmds.index("CONF:GSM:SIGN:CELL:BINDicator G19") < \
+            _ho_scpi2.cmds.index("PREP:GSM:SIGN:HAND:TARG G19"), _ho_scpi2.cmds
+        assert not any("CFUN" in c or "CELL:STAT OFF" in c
+                       for c in _ho_scpi2.cmds), _ho_scpi2.cmds
+        # 两段 ho 之间必须留稳定等待（模拟手动切换的数秒间隔）：中转后与
+        # 改 indicator 后各一次，否则 UE 来不及消化 indicator 变化，切到
+        # 1900 后掉回 850（2026-12-09 09:30 日志实证）。
+        _settle_sleeps = []
+        _orig_sleep = globals()["time"].sleep
+        try:
+            globals()["time"].sleep = lambda s: _settle_sleeps.append(s)
+            _ho_scpi7 = _HoScpi()
+            assert gsm_band_handover(
+                _ho_scpi7,
+                {"bands": ["GSM_850", "P_GSM_900", "DCS 1800", "PCS 1900"],
+                 "gsm_handover_indicator_settle": "2"},
+                "DCS 1800", "PCS 1900", 512, log=_ho_log.append) is True
+        finally:
+            globals()["time"].sleep = _orig_sleep
+        assert sum(1 for s in _settle_sleeps if abs(float(s) - 2.0) < 1e-6) == 2, \
+            _settle_sleeps
+        # 单段路径（850→1900 两频段）改 indicator 后也必须等待一次：
+        # 2026-12-09 09:52 现场 log 单段无等待 → UE 掉回 850、TX 全 Rel=4。
+        _settle_sleeps2 = []
+        try:
+            globals()["time"].sleep = lambda s: _settle_sleeps2.append(s)
+            _ho_scpi8 = _HoScpi()
+            assert gsm_band_handover(
+                _ho_scpi8,
+                {"bands": ["GSM_850", "PCS 1900"],
+                 "gsm_handover_indicator_settle": "3"},
+                "GSM_850", "PCS 1900", 512, log=_ho_log.append) is True
+        finally:
+            globals()["time"].sleep = _orig_sleep
+        assert sum(1 for s in _settle_sleeps2 if abs(float(s) - 3.0) < 1e-6) == 1, \
+            _settle_sleeps2
+        # 未勾选任何中转 band → 1800↔1900 回退重建。
+        _ho_scpi3 = _HoScpi()
+        assert gsm_band_handover(_ho_scpi3, {"bands": ["DCS 1800", "PCS 1900"]},
+                                 "DCS 1800", "PCS 1900", 512,
+                                 log=_ho_log.append) is False
+        # --- band 名归一：显示名与配置键都要能落到 CMW 代号 ---
+        # rat_drivers.gsm_cmw_band() 对 850/900 的显示名会原样返回
+        # （'GSM 850'→'GSM 850'），重建路径若直接用它会下发非法的
+        # `BAND GSM 850`（仪表 -222、小区起不来）。gsm_band_code() 负责归一。
+        assert gsm_band_code("GSM 850") == "G085", gsm_band_code("GSM 850")
+        assert gsm_band_code("P-GSM 900") == "G09", gsm_band_code("P-GSM 900")
+        assert gsm_band_code("GSM_850") == "G085"
+        assert gsm_band_code("P_GSM_900") == "G09"
+        # 混合写法（下划线+空格，现场/自检曾出现）也必须归一到 G09，
+        # 否则 1800→1900 中转选到 850，甚至查不到代号直接回退重建。
+        assert gsm_band_code("P_GSM 900") == "G09", gsm_band_code("P_GSM 900")
+        assert gsm_band_code("P-GSM_900") == "G09"
+        assert gsm_band_code("DCS 1800") == "G18"
+        assert gsm_band_code("PCS 1900") == "G19"
+        # --- handover 必须把 RFS 的 BCCH/TCH 显式设到目标频段 ---
+        # CMW 的 HAND:TARGet 只决定 TCH/PDCH 的目标频段、不含 BCCH；只有重建
+        # 路径才会让仪表自动挪 BCCH。不补这条，UE 读的仍是旧频段 SI6 →
+        # 1900 上行欠载（2026-12-08 11:19 实测 Reliability=4）。
+        _ho_scpi4 = _HoScpi()
+        assert gsm_band_handover(_ho_scpi4, {"gsm_handover_bcch": "1"},
+                                 "P_GSM_900", "DCS 1800", 698, pcl=5,
+                                 log=_ho_log.append) is True
+        assert "CONF:GSM:SIGN:BAND G18" in _ho_scpi4.cmds, _ho_scpi4.cmds
+        assert "CONF:GSM:SIGN:RFS:CHAN:TCH 698" in _ho_scpi4.cmds, _ho_scpi4.cmds
+        assert "CONF:GSM:SIGN:RFS:CHAN:BCCH 722" in _ho_scpi4.cmds, _ho_scpi4.cmds
+        # 1800→1900 两段各自都要设本段频段的 BCCH（TCH 512 → BCCH 536）
+        _ho_scpi5 = _HoScpi()
+        # 中转 band 必须是 850（优先）而非 900：gsm_band_code() 若把键名本身
+        # 当代号返回，中转判定会失效（旧实现曾在同一输入下时而 G085 时而
+        # P_GSM_900）。先归一后查表的实现必须稳定给出 G085。
+        assert gsm_transit_band(
+            {"bands": ["GSM_850", "P_GSM_900", "DCS 1800", "PCS 1900"]},
+            exclude=("G19", "G18"))[1] == "G085"
+        assert gsm_transit_band(
+            {"bands": ["GSM 850", "P-GSM 900", "DCS 1800", "PCS 1900"]},
+            exclude=("G19", "G18"))[1] == "G085"
+        assert gsm_band_handover(
+            _ho_scpi5, {"bands": ["GSM 850", "P_GSM 900", "DCS 1800", "PCS 1900"],
+                        "gsm_handover_bcch": "1",
+                        "gsm_handover_indicator_settle": "0"},
+            "DCS 1800", "PCS 1900", 512, log=_ho_log.append) is True
+        assert _ho_scpi5.cmds.count("CALL:GSM:SIGN:HAND:STARt") == 2, _ho_scpi5.cmds
+        # 目标段 BCCH 必须落在 1900 的合法信道（TCH 512 → BCCH 536）；
+        # 中转段则设 900/850 自己的 BCCH（不与 512~810 重叠）。
+        assert "CONF:GSM:SIGN:RFS:CHAN:BCCH 536" in _ho_scpi5.cmds, _ho_scpi5.cmds
+        _bcchs = set(c for c in _ho_scpi5.cmds if "RFS:CHAN:BCCH" in c)
+        assert len(_bcchs) == 2, _ho_scpi5.cmds
+        # 中转段必须真的走 850（G085）：改 indicator 要在 ARFCN 不与 512~810
+        # 重叠、且与初始化 BCCH 相同的频段上做，850 优先、900 次之。
+        assert "PREP:GSM:SIGN:HAND:TARG G085" in _ho_scpi5.cmds, _ho_scpi5.cmds
+        # 关掉开关后不再下发 BCCH（现场 A/B 对照用）
+        _ho_scpi6 = _HoScpi()
+        assert gsm_band_handover(_ho_scpi6, {"gsm_handover_bcch": "0"},
+                                 "P_GSM_900", "DCS 1800", 698, pcl=5,
+                                 log=_ho_log.append) is True
+        assert not any("RFS:CHAN:BCCH" in c for c in _ho_scpi6.cmds), _ho_scpi6.cmds
+        # --- 重建兜底：1800→1900 必须先经 850 中转改 indicator，再重建到 1900 ---
+        _orig_retune = globals().get("retune_cell")
+        _rec_calls = []
+
+        def _fake_retune(_scpi, _cfg, _band, _bw, _earfcn, log=None,
+                         for_tx=False):
+            _rec_calls.append((_band, _bw, _earfcn))
+            return True
+        try:
+            globals()["retune_cell"] = _fake_retune
+            _rb_scpi = _HoScpi()
+            _rb_ok = gsm_rebuild_with_transit(
+                _rb_scpi,
+                {"bands": ["GSM 850", "P-GSM 900", "DCS 1800", "PCS 1900"]},
+                "PCS 1900", "200kHz", 512, log=_ho_log.append)
+        finally:
+            globals()["retune_cell"] = _orig_retune
+        assert _rb_ok is True, _rb_ok
+        assert len(_rec_calls) == 2, _rec_calls
+        assert gsm_band_code(_rec_calls[0][0]) == "G085", _rec_calls
+        assert gsm_band_code(_rec_calls[1][0]) == "G19", _rec_calls
+        assert "CONF:GSM:SIGN:CELL:BINDicator G19" in _rb_scpi.cmds, _rb_scpi.cmds
         # 频谱项仍是「只写报告」：但**要有勾选框**（决定这轮测不测），
         # 只是不在结果表占列 → 占列键列表里必须没有它们。
         assert report_only_metric_keys_now() == ["orfs_sw", "orfs_mod"], \
@@ -14933,7 +16103,7 @@ class App(tk.Tk):
         # --- GSM 组：同样的三个复选框，自定义 = PCL 范围（按频段多段）---
         self.scen_gsm_frame = ttk.Frame(bf_scenario)
         for j, key in enumerate(POWER_SCENARIO_KEYS):
-            cb = ttk.Checkbutton(self.scen_gsm_frame, text=POWER_SCENARIO_LABELS[key],
+            cb = ttk.Checkbutton(self.scen_gsm_frame, text=GSM_POWER_SCENARIO_LABELS[key],
                                  variable=self.power_scenario_vars[key],
                                  command=self._on_sens_mode_change)
             cb.grid(row=0, column=j, sticky="w", padx=(0, 10), pady=3)
@@ -15241,7 +16411,7 @@ class App(tk.Tk):
             return ("%s 合法 PCL：%d ~ %d（共 %d 级，每级 2dB）\n"
                     "900 族：PCL5=33dBm … PCL19=5dBm\n"
                     "DCS1800/PCS1900：PCL0=30dBm … PCL15=0dBm\n"
-                    "首/末 PCL 须落在此范围内，范围内每个 PCL 单独一行结果。\n"
+                    "首/末 PCL 须落在此范围内，范围内每个 PCL 在结果表占一组指标列。\n"
                     "同一频段可以添加多组：只测加进去的那几段，中间不测。"
                     % (band_label(b), lo, hi, hi - lo + 1))
 
@@ -15334,6 +16504,7 @@ class App(tk.Tk):
             self.gsm_pcl_ranges.update(orig), win.destroy())).pack(side="right")
         ttk.Button(row3, text="确定", command=lambda: (
             self._refresh_gsm_pcl_hint(), self._refresh_band_bw_summary(),
+            self._on_sens_mode_change(),   # PCL 范围变了 → 立即重建 @PCL 指标列
             win.destroy())).pack(side="right", padx=(0, 6))
         # 弹窗居中（与信道范围对话框同口径）
         win.update_idletasks()
@@ -15504,18 +16675,18 @@ class App(tk.Tk):
         rat = str(self.rat_var.get()).strip().upper() or "LTE"
         if is_gsm_rat():
             return {
-                "high": "Pmax（MS 最大发射功率档）\n"
+                "high": "PCLmax（MS 最大发射功率档）\n"
                         "• 900 族：PCL5 = 33dBm\n"
                         "• DCS1800 / PCS1900：PCL0 = 30dBm\n"
-                        "可与 Pmin / 自定义复选，取各档 PCL 的并集。",
-                "low": "Pmin（MS 最小发射功率档）\n"
+                        "可与 PCLmin / 自定义复选，取各档 PCL 的并集。",
+                "low": "PCLmin（MS 最小发射功率档）\n"
                        "• 900 族：PCL19 = 5dBm\n"
                        "• DCS1800 / PCS1900：PCL15 = 0dBm\n"
-                       "可与 Pmax / 自定义复选。",
+                       "可与 PCLmax / 自定义复选。",
                 "custom": "自定义 PCL：按频段设置首末 PCL，每个频段可多段\n"
                           "• 900 族 PCL 5~19；DCS/PCS PCL 0~15\n"
-                          "每个 PCL 单独一行结果；未设置范围的频段按 Pmax 测。\n"
-                          "与 Pmax/Pmin 复选时合并去重。",
+                          "结果表按 @PCLmax / @PCLmin / @PCLc1.. 对齐各频段（自定义档标 @PCLcN，不再错标成 PCLmin/max）；未设置范围的频段按 PCLmax 测。\n"
+                          "与 PCLmax/PCLmin 复选时合并去重。",
             }.get(key, "")
         if rat.startswith("WCD"):
             return {
@@ -15576,7 +16747,7 @@ class App(tk.Tk):
                 "    5=33dBm，19=5dBm，每级 2dB\n"
                 "  • DCS1800 / PCS1900：PCL 0~15（0=30dBm，15=0dBm）\n"
                 "同一频段可添加多组（只测加进去的那几段，中间不测）。\n"
-                "未设置范围的频段按 Pmax 测；每个 PCL 单独一行结果。")
+                "未设置范围的频段按 PCLmax 测；结果表按 @PCLmax / @PCLmin / @PCLc1.. 对齐各频段。")
         var = getattr(self, "gsm_pcl_hint_var", None)
         body = str(var.get()) if var is not None else ""
         # hint 里自带「生效：」前缀，这里换成「当前生效：」，避免出现「当前：生效：」
@@ -16748,7 +17919,7 @@ class App(tk.Tk):
         # 指标键集合与测试场景随制式切换（GSM=功率/频差/相差/开关谱/调制谱+PCL 场景）
         self._apply_rat_metrics()
         self._update_scenario_frame_visibility()
-        # 结果表切制式后清空，表头信道列改为 UARFCN / ARFCN（GSM 多一列 PCL）
+        # 结果表切制式后清空，表头信道列改为 UARFCN / ARFCN（GSM 的 PCL 做指标后缀）
         # cfg 必须带全 power_scenarios / power_custom_ranges，否则
         # configured_power_modes 会按默认 "high" 生成，丢 Pmin/custom 列。
         self._build_result_grid({
@@ -16836,8 +18007,9 @@ class App(tk.Tk):
             self, "_update_scenario_frame_visibility", None)
         if _update_scenario_frame_visibility:
             _update_scenario_frame_visibility()
+        _labels = GSM_POWER_SCENARIO_LABELS if is_gsm_rat() else POWER_SCENARIO_LABELS
         self._set_status("测试场景：%s（可复选）" %
-                         " + ".join(POWER_SCENARIO_LABELS[k] for k in picked))
+                         " + ".join(_labels[k] for k in picked))
         self._on_metrics_change()
 
     def _on_metrics_change(self):
@@ -18441,6 +19613,28 @@ class App(tk.Tk):
                             (int(resume.get("phase_done") or 0) + 1)
                             if _is_rx_resume else (start_idx + 1),
                             "（灵敏度段，TX 指标已完成）" if _is_rx_resume else ""))
+            # GSM：PCL 由行改列后，GUI 一行 = 同一信道的多个 PCL。这里维护
+            # 「信道 key → 当前聚合行 / 行号」，续测时从断点 items 重建，
+            # 后续每测完一个 PCL 只更新对应那一行，不再逐 PCL 追加新行。
+            _gsm_pcls_run = gsm_pcl_tags_for_cfg(cfg)[0] if is_gsm_rat() else []
+            if is_gsm_rat():
+                set_gsm_pcl_context(gsm_pcl_tags_for_cfg(cfg))
+            _gsm_disp_wide, _gsm_disp_idx = {}, {}
+            for _it in (items if is_gsm_rat() else []):
+                _k = gsm_channel_key(_it.get("combo", ""))
+                _ww = make_wide_row(
+                    _it.get("combo", ""), _it.get("data") or {},
+                    metrics=cfg.get("metrics"),
+                    psu_enable=bool(cfg.get("psu_enable", True)),
+                    power_modes=configured_power_modes(cfg),
+                    sens_power_mode=cfg.get("sens_power_mode", "high"),
+                    gsm_pcls=_gsm_pcls_run)
+                _it["wide"] = _ww
+                if _k not in _gsm_disp_wide:
+                    _gsm_disp_wide[_k] = list(_ww)
+                    _gsm_disp_idx[_k] = len(_gsm_disp_idx) + 1
+                else:
+                    _gsm_disp_wide[_k] = gsm_merge_wide(_gsm_disp_wide[_k], _ww)
             total = len(cfg["combos"])
             # 异常关闭时的应急导出要用到：直接持有内存里的 items 引用（worker
             # 不停追加，关闭时先 list() 拷贝），比重新读 jsonl 更完整、更快
@@ -18563,16 +19757,27 @@ class App(tk.Tk):
                 if duplex_change and self.log:
                     self.log("[频段快切] FDD↔TDD 跨双工切换 → 强制重建小区"
                              "（duplex 只能在 CELL OFF 后切换）")
-                # WCDMA/GSM 换频段/带宽必须重建小区，没有「连接态热改参数」这条路：
-                # BAND 要用代号（G09/G18）、SCELl 路由要重下、BCCH 要重设，热切
-                # 走 try_fast_retune 等于把 LTE 命令打到 GSM 树上。2026-12-01
-                # 17:13 DCS1800 那次实录：CONF:LTE:SIGN:BAND + SOUR:LTE:...:CELL:STAT ON
-                # 把 GSM 小区直接搞成 OFF，CS 状态一路 OFF 再也回不来。
-                if retuning and RAT is not None and self.log:
+                # GSM 任意两 band 优先走 CMW500 连接态 handover：UE 不重新
+                # 扫网注册，省掉每次 CELL OFF/ON + CFUN=0→4s→1 + ATD112
+                # （25~30s）。1800↔1900 经勾选的 900/850 中转改 Band
+                # Indicator（handover 函数内部两段完成）。默认开启
+                # （gsm_band_handover=1），任一段失败回退整小区重建。
+                _ho_ok = False
+                if (retuning and RAT is not None and RAT.key == "GSM"
+                        and not duplex_change
+                        and str(cfg.get("gsm_band_handover", "1")) == "1"
+                        and last_cell[0]):
+                    _ho_ok = gsm_band_handover(scpi, cfg, last_cell[0], band,
+                                               earfcn, pcl=pcl, log=self.log)
+                # 非 handover 路径：WCDMA/GSM 换频段/带宽必须重建小区。
+                # 走 try_fast_retune 等于把 LTE 命令打到 GSM 树上（2026-12-01
+                # 17:13 实录：GSM 小区被搞成 OFF，CS 一路 OFF 回不来）。
+                if (retuning and not _ho_ok and RAT is not None
+                        and self.log):
                     self.log("[频段切换] %s 换频段/带宽 → 重建小区（%s 不支持连接态"
                              "热改频段，BAND 代号/路由/BCCH 都要重下）"
                              % (RAT.label, RAT.label))
-                if retuning and (duplex_change or RAT is not None):
+                if retuning and not _ho_ok and (duplex_change or RAT is not None):
                     try:
                         retune_cell(scpi, cfg, band, bw, earfcn, self.log,
                                     for_tx=(_ph != "rx"))
@@ -18593,6 +19798,11 @@ class App(tk.Tk):
                     # 必须以小区**当前实际**所在 (band,bw) 为起点。只用 init
                     # 时的旧值会让首组合误判「仅换信道」，漏掉 BAND/BW 重配 →
                     # 在错误频段上改 CHAN，仪器拒绝或产出无效数据。
+                    self.cell_actual = (band, bw)
+                elif retuning and _ho_ok:
+                    # handover 后 CS 连接仍在，后续组合不必再拨号
+                    _GSM_CALL_OK_AT[0] = time.time()
+                    last_cell = (band, bw)
                     self.cell_actual = (band, bw)
                 elif retuning:
                     _hot_ok = try_fast_retune(scpi, cfg, band, bw, earfcn, self.log,
@@ -18846,6 +20056,29 @@ class App(tk.Tk):
                                         "（只 UL RMC，不下发 RMC:DL）"
                                         "及/或重建小区、重发功率后复测仍无效。\n" +
                                         (data.get("diagnosis") or ""))
+                    # === GSM handover 兜底：上行无效先诊断，再改走重建重试 ===
+                    # 实测（2026-12-08 11:19）：PCS1900 handover 后 CS=CEST，
+                    # 但 UE 不在 1900 上发射（Reliability=4 欠载）。先回读仪表
+                    # 状态（band/BCCH/TCH/BINDicator）留证，再改走「重建小区 +
+                    # 900 中转改 indicator + UE 重新注册」重测本组合。
+                    if (not data.get("valid", True) and is_gsm_rat()):
+                        gsm_band_readback(scpi, self.log, tag="（上行无效时）")
+                        if (_ho_ok and
+                                str(cfg.get("gsm_tx_invalid_rebuild", "1")) == "1"):
+                            self.log("[频段快切] handover 建立的连接上行无效 → "
+                                     "改走「重建小区 + 中转频段改 Band Indicator」"
+                                     "后重试本组合")
+                            if gsm_rebuild_with_transit(scpi, cfg, band, bw,
+                                                        earfcn, pcl=pcl,
+                                                        log=self.log):
+                                data.update(measure_tx_rat(
+                                    scpi, cfg, _en, self.log, band=band,
+                                    pcl=pcl, power_mode=first_pm))
+                                if data.get("valid", True):
+                                    self.log("[频段快切] 重建后重测本组合成功，"
+                                             "继续本轮")
+                                    last_cell = (band, bw)
+                                    self.cell_actual = (band, bw)
                     # 按档保存 TX 原始数据（high/low 同时留旧键，兼容老报告）。
                     # 同时存有效性与诊断：失败档在报告里显式标"无效"，不再留空
                     # 让人误当合格值（154804.log CH6225 Pmin 档就是空的）。
@@ -19243,7 +20476,9 @@ class App(tk.Tk):
                 wide = make_wide_row(label, data, lim, metrics=cfg["metrics"],
                                      sens_power_mode=cfg.get("sens_power_mode", "high"),
                                      power_modes=run_modes,
-                                     psu_enable=bool(cfg.get("psu_enable", True)))
+                                     psu_enable=bool(cfg.get("psu_enable", True)),
+                                     gsm_pcls=(_gsm_pcls_run if is_gsm_rat()
+                                               else None))
                 items.append({"combo": label, "data": data, "rows": rows, "wide": wide})
                 # 断点：每测完一个组合立即落盘（原子写）。这一行是"关窗口/掉电/
                 # 崩溃都不丢进度"的关键——13 小时那次的教训就是只在收尾导出。
@@ -19261,20 +20496,38 @@ class App(tk.Tk):
                 #   xlsx 按 partial_every / partial_interval 限频）
                 self._write_snapshot(cfg, merge_phase_items(items, total), _start_dt)
 
-                # --- 每列独立 FAIL 判定（单元格级标红，不再整行标红）---
+                # --- 实时显示：GSM 同一信道只占一行，多 PCL 更新同一行 ---
+                if is_gsm_rat():
+                    _k = gsm_channel_key(label)
+                    if _k in _gsm_disp_wide:
+                        _gsm_disp_wide[_k] = gsm_merge_wide(_gsm_disp_wide[_k], wide)
+                        _row_vals = list(_gsm_disp_wide[_k])
+                        _row_kind, _row_payload = "row_set", (
+                            _gsm_disp_idx[_k], _row_vals[:self.wide_col_count])
+                    else:
+                        _gsm_disp_wide[_k] = list(wide)
+                        _gsm_disp_idx[_k] = len(_gsm_disp_idx) + 1
+                        _row_vals = list(wide)
+                        _row_kind, _row_payload = "row", (
+                            _row_vals[:self.wide_col_count],)
+                else:
+                    _row_kind, _row_payload = (
+                        ("row_set", (idx, wide[:self.wide_col_count]))
+                        if _ph == "rx"
+                        else ("row", (wide[:self.wide_col_count],)))
+                # 每列独立 FAIL 判定（单元格级标红，不再整行标红）
                 try:
-                    _fail_flags = _build_fail_flags(wide[:self.wide_col_count], label, cfg,
-                                                    power_modes=run_modes)
+                    _fail_flags = _build_fail_flags(
+                        _row_vals[:self.wide_col_count] if is_gsm_rat()
+                        else wide[:self.wide_col_count],
+                        label, cfg, power_modes=run_modes,
+                        gsm_pcls=(_gsm_pcls_run if is_gsm_rat() else None))
                 except Exception:
                     _fail_flags = [False] * self.wide_col_count
-                # 实时显示：把本组合结果行推给主线程插入结果表
-                # payload = (wide_list, fail_flags_list) —— 每个单元格独立红/不红
-                # RX 段是同一组合的第二次结果：按序号替换那一行，不能再追加一行
-                if _ph == "rx":
-                    self.msg_queue.put(("row_set", (idx, wide[:self.wide_col_count],
-                                                    _fail_flags)))
+                if _row_kind == "row_set":
+                    self.msg_queue.put(("row_set", _row_payload + (_fail_flags,)))
                 else:
-                    self.msg_queue.put(("row", (wide[:self.wide_col_count], _fail_flags)))
+                    self.msg_queue.put(("row", _row_payload + (_fail_flags,)))
 
             # === 用户点【暂停】/【停止】：按中断收尾，不导出正式报告 ===
             if _stopped:
@@ -19715,12 +20968,23 @@ class App(tk.Tk):
         _tag = "暂停续测" if getattr(self, "_resume_src", "") == "pause" else "断点续测"
         self._set_status("%s：回填已完成 %d 行…" % (_tag, len(items)))
         self.log("[%s] 回填 %d 个已完成组合到结果表" % (_tag, len(items)))
-        for i, it in enumerate(items, 1):
+        _pcls = (gsm_pcl_tags_for_cfg(cfg)[0] if is_gsm_rat() else None)
+        if is_gsm_rat():
+            set_gsm_pcl_context(gsm_pcl_tags_for_cfg(cfg))
+        _disp = (gsm_display_items(items, cfg, metrics=cfg.get("metrics"),
+                                   psu_enable=bool(cfg.get("psu_enable", True)),
+                                   power_modes=configured_power_modes(cfg),
+                                   gsm_pcls=_pcls,
+                                   sens_power_mode=cfg.get("sens_power_mode",
+                                                           "high"))
+                 if is_gsm_rat() else items)
+        for i, it in enumerate(_disp, 1):
             wide = list(it.get("wide") or [])
             vals = wide[:self.wide_col_count]
             try:
                 flags = _build_fail_flags(vals, it.get("combo") or "", cfg,
-                                          power_modes=configured_power_modes(cfg))
+                                          power_modes=configured_power_modes(cfg),
+                                          gsm_pcls=_pcls)
             except Exception:
                 flags = [False] * len(vals)
             self._append_result_row(vals, flags)
@@ -20319,14 +21583,28 @@ class App(tk.Tk):
 
     def _build_result_grid(self, cfg):
         """构建四象限结果表：首行与左三列在双向滚动时保持不变。"""
+        # 切制式时传进来的 cfg 还没有 bands（界面勾选在 band_vars 里），
+        # 这里补齐，否则刚切到 GSM 会看到一列 PCL 都没有，开测后才突然出现。
+        _cfg_for_pcls = dict(cfg)
+        if is_gsm_rat() and not _cfg_for_pcls.get("bands"):
+            _cfg_for_pcls["bands"] = [b for b, v in
+                                      getattr(self, "band_vars", {}).items()
+                                      if bool(v.get())]
+            _cfg_for_pcls.setdefault("gsm_pcl_ranges",
+                                     getattr(self, "gsm_pcl_ranges", None) or {})
+        _gsm_pcls = (gsm_pcl_tags_for_cfg(_cfg_for_pcls)[0]
+                     if is_gsm_rat() else None)
+        if is_gsm_rat():
+            set_gsm_pcl_context(gsm_pcl_tags_for_cfg(_cfg_for_pcls))
         headers = wide_headers(cfg.get("metrics"),
                                cfg.get("sens_power_mode", "high"),
                                bool(cfg.get("psu_enable", True)),
-                               power_modes=configured_power_modes(cfg))
+                               power_modes=configured_power_modes(cfg),
+                               gsm_pcls=_gsm_pcls)
         self.wide_col_count = len(headers)
-        # 组合固定区：Band/BW/Channel/Frequency = 4 列；GSM 再多一列 PCL = 5 列。
-        # 列数必须与 wide_headers 的组合列一致，否则表头与数据错位。
-        self._prefix_n = 5 if is_gsm_rat() else 4
+        # 组合固定区统一 4 列：Band/BW/Channel/Frequency。
+        # GSM 的 PCL 已并入指标列后缀（Power@PCL5 等），不再单独占列。
+        self._prefix_n = 4
         prefix_n = self._prefix_n
         # 表头固定按 2 行显示（header_display 产出「名称\n标注 (单位)」）。列宽必须
         # 容得下两行里较长的那一行，否则 Tk 会把该行再折一次 → 表头变 3 行

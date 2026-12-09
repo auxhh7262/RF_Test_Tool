@@ -266,15 +266,19 @@ GSM_BAND_INDICATOR_OK = ("G18", "G19")
 #     · 负侧：下标 20-k → 同频偏的负值，
 #     · 下标 20 = 载波本身：调制谱恒 0.00 dB，开关谱 = 实测突发功率（dBm）。
 #   仪表频偏表最多 20 项，出厂默认并不完整：
-#     SMOD = 100/200/250/400/600/800/1000/1200/1400/1600/1800 kHz（3GPP 全表）
-#     SSW  = 400/600/1200/1800 kHz（缺 800/1000/1400）
-#   所以 meas_config_commands 里把两张表都显式下发成 3GPP 全表，报告才能出全。
+#     SMOD = 100/200/250/400/600/800/1000/1200/1400/1600/1800 kHz（3GPP 全表，
+#            每个频偏在 §4.2.1.3 表 a1)/b1) 都有限值，全部测）
+#     SSW  = 400/600/1200/1800 kHz（表 4.2-4a 只有这四列）
+#   所以 meas_config_commands 里把调制谱表下发成 3GPP 全表；开关谱表只下发
+#   4.2-4a 有限值的四点——800/1000/1400 kHz 规范没给限值，不测也不出报告行。
+#   旧实现曾把 SSW 也下发成 7 点（含无限值的 800/1000/1400k），报告里那三行
+#   Limit 空、标"仅记录"；2026-12-07 按用户要求直接从测试项里去掉。
 # 旧实现把 41 槽当成"±2.0 MHz、100 kHz/点"的等距网格（错），于是 SSW 的 4 个
 # 真实频偏被标成 ±0.1/±0.2/±0.3/±0.4 MHz，看起来像"只测到 ±0.4 MHz"。
 # 单位：调制谱 dB（相对载波）；开关谱 dBm（绝对功率，需减载波换 dBc）。
 GSM_MOD_OFFSETS_HZ = (100000, 200000, 250000, 400000, 600000, 800000,
                       1000000, 1200000, 1400000, 1600000, 1800000)
-GSM_SW_OFFSETS_HZ = (400000, 600000, 800000, 1000000, 1200000, 1400000, 1800000)
+GSM_SW_OFFSETS_HZ = (400000, 600000, 1200000, 1800000)
 GSM_SPEC_SLOTS = 20          # 单侧最多槽位（仪表 OFRequence 上限）
 GSM_SPEC_CENTER_IDX = 20     # 载波在"去掉可靠性后"数组里的下标
 # ---------------------------------------------------------------------------
@@ -374,8 +378,14 @@ def gsm_band_key_by_label(label):
     for k, rec in bands.items():
         if str(rec.get("name") or "").strip() == s:
             return k
+    # 混合写法兜底：'P_GSM 900' / 'P-GSM-900' / 'P_GSM_900' 都指向同一键。
+    # 现场/自检里出现过 'P_GSM 900'（下划线+空格），早期只把下划线换成
+    # 连字符，空格没归一 → 查不到键 → CMW 代号落空 → 1800→1900 中转选错。
+    def _norm(x):
+        return "".join(ch for ch in str(x).lower()
+                       if ch not in (" ", "_", "-"))
     for k in bands:
-        if k.replace("_", "-").lower() == s.replace("_", "-").lower():
+        if _norm(k) == _norm(s):
             return k
     return s
 
@@ -626,7 +636,7 @@ def gsm_orfs_limit_summary(band_key, power_dbm):
     ys, label = _gsm_sw_row(power_dbm)
     sw = "TS 45.005 §4.2.2 表4.2-4a %s 行 | 开关谱(dBm): " \
          "400k:%.0f 600k:%.0f 1.2M:%.0f 1.8M:%.0f" \
-         "（规范只有这四个频偏；800/1000/1400k 无限值、不判定）" % (
+         "（规范只有这四个频偏；800/1000/1400k 无限值，已不测）" % (
              label, ys[0], ys[1], ys[2], ys[3])
     return mod, sw
 
@@ -670,6 +680,40 @@ def gsm_arfcn_ul_freq_mhz(band_key, arfcn):
         return (float(rec["f_ul_low"]) + float(rec["f_ul_high"])) / 2.0
     except (KeyError, TypeError, ValueError):
         return None
+
+
+def gsm_arfcn_dl_freq_mhz(band_key, arfcn):
+    """ARFCN → 下行载波频率 MHz（TS 45.005 表 5.2 口径）。
+
+    与 gsm_arfcn_ul_freq_mhz() 同源：优先按 segments 的 f_dl_start 逐段插值，
+    缺失时用该频段 spacing_mhz 加到上行频率上（FDD 固定双工间隔）。
+    结果表按 TX/RX 勾选显示 UL/DL 频率时用。
+    """
+    try:
+        arfcn = int(arfcn)
+    except (TypeError, ValueError):
+        return None
+    rec = load_band_data(RAT_GSM)[0].get(gsm_band_key_by_label(band_key)) or {}
+    segs = rec.get("segments") or []
+    for s in segs:
+        try:
+            lo, hi = int(s["n_min"]), int(s["n_max"])
+            f0 = float(s["f_dl_start"])
+        except (KeyError, TypeError, ValueError):
+            continue
+        if lo <= arfcn <= hi:
+            return f0 + 0.2 * (arfcn - lo)
+    ul = gsm_arfcn_ul_freq_mhz(band_key, arfcn)
+    if ul is None:
+        return None
+    try:
+        return ul + float(rec["spacing_mhz"])
+    except (KeyError, TypeError, ValueError):
+        # 个别频段没有 spacing_mhz：用 f_dl_low/f_ul_low 之差
+        try:
+            return ul + float(rec["f_dl_low"]) - float(rec["f_ul_low"])
+        except (KeyError, TypeError, ValueError):
+            return None
 
 
 def gsm_freq_err_limit_hz(band_key, arfcn=None):
@@ -1457,9 +1501,10 @@ class GsmProfile(object):
         return ["CONF:%s:MEV:RES:PVT %s; MSC %s; PERR %s; SMFR %s; SSFR %s"
                 % (self.meas_root, on("power"), on("orfs_mod"),
                    on("phase"), on("orfs_sw"), on("orfs_sw")),
-                # 频偏表显式下发成 3GPP 全表（TS 51.010 输出射频谱掩模）：
-                # 仪表出厂 SSW 只配了 400/600/1200/1800 四个点，少 800/1000/1400，
-                # 报告里开关谱就只有 4 行（2026-12-01 实机读回确认）。
+                # 频偏表显式下发（TS 51.010 输出射频谱掩模）：
+                # 调制谱 = §4.2.1.3 全表 11 点（每点都有限值）；
+                # 开关谱 = §4.2-4a 仅 400/600/1200/1800 四点——800/1000/1400k
+                # 规范无限值，不测也不出报告行（2026-12-07 按用户要求去掉）。
                 # 必须恰好 20 个位置参数，多余槽位用 OFF 占位，见
                 # gsm_spec_offset_payload 的语法实测记录。
                 "CONF:%s:MEV:SMOD:OFR %s"
