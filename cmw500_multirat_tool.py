@@ -1305,13 +1305,10 @@ def report_only_metric_tip(key):
     _unit = ("dBm（绝对功率，限值取 3GPP TS 45.005 §4.2.2 表 4.2-4a）"
              if _k == "orfs_sw"
              else "dB（相对载波，限值取 TS 45.005 §4.2.1.3 表 a1)/b1)）")
-    return ("%s（GSM TX 指标）\n"
-            "勾选：本轮测量并写入报告；不勾：本轮不测，报告里也没有。\n"
-            "本工具窗口的「测试结果」表**不显示**它（41 槽频谱放不进一格）。\n"
-            "结果请看导出报告：\n"
-            "  · xlsx →「%s」页（每组合每频偏一行，可筛选、超限标红）\n"
-            "  · txt  → 文末【开关谱/调制谱】章节（频偏 | Negative | Positive）\n"
-            "单位：%s" % (_name, _page, _unit))
+    return ("%s（GSM TX 指标，%s）\n"
+            "勾选=本轮测量并写入报告；不勾=不测。测试结果表里不显示（频谱放不进一格）。\n"
+            "结果看导出报告：xlsx「%s」页 / txt 文末同章节，每频偏一行、超限标红。"
+            % (_name, _unit, _page))
 
 # 灵敏度功率档（RX 模块）：UE 上行发射功率工况，影响发射机自干扰下的接收灵敏度(desense)
 #   high = 大功率（TPC MAXPower，UE 升到最大功率，约 23dBm）
@@ -2118,6 +2115,70 @@ def normalize_channel_ranges(raw):
     return out
 
 
+def default_mid_channel_ranges(pairs):
+    """默认组合：每个勾选的 (频段,带宽) 只取三信道的「中」信道，单点范围。
+
+    用户 2026-12-10 要求：自定义信道默认加入「所有勾选 band 的中间信道」
+    组合，与 GSM 自定义功率默认中间 PCL 的做法一致——这样勾选默认组合时，
+    各频段都测自己的中间信道，结果表口径统一。返回结构同 channel_ranges：
+    {band: {bw: [mid, mid]}}；取不到三信道的组合跳过。
+    """
+    out = {}
+    for b, w in (pairs or []):
+        pts = band_channels(b, w)
+        mid = None
+        for pos, ch in pts:
+            if pos == "中":
+                mid = ch
+                break
+        if mid is None and pts:
+            # 多段频段（如 GSM E-GSM900）没有裸「中」标签时，取所有点按
+            # 频率排序后的正中一个，保证仍有唯一中间信道。
+            ordered = sorted(int(ch) for _, ch in pts)
+            mid = ordered[len(ordered) // 2]
+        if mid is not None:
+            out.setdefault(str(b), {})[str(w)] = [int(mid), int(mid)]
+    return out
+
+
+def ensure_default_mid_channel_ranges(pairs, ranges):
+    """按当前勾选组合补齐默认中间信道（三制式共用，逐组合判断）。
+
+    channel_ranges 是 LTE/WCDMA/GSM 共用的字典。旧的 `if not ranges` 判断
+    会导致：先在任一制式（如 WCDMA）用过自定义后，切到 GSM/LTE 时字典非空，
+    默认组合就不再预置——用户反馈「GSM/LTE 自定义信道也要默认中信道」即此。
+    改为只看当前勾选的 (频段,带宽) 是否已设范围：当前组合一个都没设时才补，
+    且只补到当前 pairs，其它制式已设范围原样保留。
+    """
+    out = dict(ranges or {})
+    has_any = any(w in (out.get(b) or {}) for b, w in (pairs or []))
+    if has_any:
+        return out
+    for b, ws in default_mid_channel_ranges(pairs).items():
+        cur = dict(out.get(b) or {})
+        cur.update(ws)
+        out[b] = cur
+    return out
+
+
+def gsm_mid_pcl(band):
+    """GSM 频段中间功率档：900 族(5~19)=PCL12，DCS/PCS(0~15)=PCL7。"""
+    try:
+        lo, hi = rat_drivers.gsm_pcl_allowed(band)
+        return (int(lo) + int(hi)) // 2
+    except Exception:
+        return 12
+
+
+def gsm_default_mid_pcl_ranges(bands):
+    """默认组合：每个选中频段只取中间 PCL（900族12/DCS·PCS7）。"""
+    out = {}
+    for b in (bands or []):
+        m = gsm_mid_pcl(b)
+        out[b] = [[m, m]]
+    return out
+
+
 def gsm_pcl_list_for(band, cfg):
     """按 GSM 测试场景配置解析某频段要测的 PCL 列表。
 
@@ -2126,7 +2187,7 @@ def gsm_pcl_list_for(band, cfg):
     range → 该频段自己的自定义 PCL 范围 gsm_pcl_ranges[band]=[[首,末], ...]
             （**同一频段可设多组**，如 [[5,7],[15,19]]，取并集后排序去重），
             每组都与频段合法区间取交集（900 族 5~19、DCS1800/PCS1900 0~15）。
-            **未设该频段范围时按 Pmax 测**（与信道范围未设置回退三点同思路，
+            **未设该频段范围时按默认中间 PCL 测**（900族12/DCS·PCS7），
             不漏测）。
     list → 旧版单串输入（"5" / "5-19" / "5,7-10"）兼容保留，界面已不提供。
 
@@ -2146,8 +2207,8 @@ def gsm_pcl_list_for(band, cfg):
             picked.add(rat_drivers.gsm_minpower_pcl(band))
         if has_custom:
             if not groups:
-                # 未设置范围的频段按 Pmax 测（与信道范围未设置回退三点同思路）
-                picked.add(rat_drivers.gsm_maxpower_pcl(band))
+                # 未设置范围的频段按「默认组合」=各频段中间 PCL 测（900族12/DCS·PCS7）
+                picked.add(gsm_mid_pcl(band))
             else:
                 a_lo, a_hi = rat_drivers.gsm_pcl_allowed(band)
                 for lo, hi in _pcl_range_groups(groups):
@@ -2167,7 +2228,7 @@ def gsm_pcl_list_for(band, cfg):
     if mode == "range":
         groups = (cfg.get("gsm_pcl_ranges") or {}).get(band)
         if not groups:
-            return [rat_drivers.gsm_maxpower_pcl(band)]
+            return [gsm_mid_pcl(band)]
         # 同一频段可设多组（如 5-7 与 15-19），全部并起来去重排序
         segs = []
         for lo, hi in _pcl_range_groups(groups):
@@ -2250,11 +2311,11 @@ def _pcl_range_groups(val):
 
 
 # 本轮 GSM 的 PCL 展示上下文。列后缀不用绝对 PCL 号，而用「语义档」：
-#   max  = 该频段配置里功率最高的档（PCL 号最小）
-#   min  = 该频段配置里功率最低的档（PCL 号最大）
-#   c1.. = 中间自定义档（按 PCL 升序排，跨频段按序号对齐）
-# 这样 900 族的 PCL5/12 与 DCS/PCS 的 PCL0/7 都落在 @PCLmax / @PCLmin
-# 两列，不再因为绝对号不同而出现 4 列、互相错列。
+#   max = 该频段功率最高档（PCL 号最小）
+#   min = 该频段功率最低档（PCL 号最大）
+#   自定义 = 各频段中间 PCL（900族12/DCS·PCS7），跨频段统一成一列
+#   其它数字 = 用户手动指定的非中间自定义 PCL，仍按绝对号分列
+GSM_CUSTOM_MID_TAG = "自定义"
 _GSM_PCL_TAGS = []
 _GSM_PCL_TAG_MAP = {}
 
@@ -2301,9 +2362,9 @@ def gsm_pcl_source_for_band(band, cfg):
     if "custom" in modes:
         groups = (cfg.get("gsm_pcl_ranges") or {}).get(band)
         if not groups:
-            # 与 gsm_pcl_list_for 一致：未设范围的频段按 Pmax 测
+            # 与 gsm_pcl_list_for 一致：未设范围的频段用默认中间 PCL
             try:
-                p = int(rat_drivers.gsm_maxpower_pcl(band))
+                p = int(gsm_mid_pcl(band))
                 src.setdefault(p, "custom")
             except (TypeError, ValueError):
                 pass
@@ -2328,12 +2389,10 @@ def gsm_pcl_source_for_band(band, cfg):
 def gsm_pcl_tags_for_cfg(cfg, bands=None):
     """返回 (列后缀列表, {频段: {绝对PCL: 语义档}})。
 
-    语义档按「场景来源」打（2026-12-09 修正）：
-      high = Pmax → max；low = Pmin → min；custom = 自定义 → c1..cN。
-    不再按 PCL 数值位置猜首/末档——勾自定义时那档可能恰是该频段最小 PCL，
-    按位置会被错标成 PCLmin（用户 2026-12-09 反馈）。cN 在所有频段间按
-    档位序号对齐（900 族自定义 PCL12 与 DCS 自定义 PCL7 都落 @PCLc1）。
-    老配置（无 power_scenarios）保留按位置兜底：首=max、末=min、中间=cN。
+    语义档按「场景来源」打：high=max、low=min。
+    custom 若是该频段默认中间 PCL（900族12/DCS·PCS7）→ 统一档「自定义」，
+    跨频段合成一列；其它自定义 PCL 仍用绝对号分列。老配置（无
+    power_scenarios）保留按位置兜底，中间档同样识别默认组合。
     """
     cfg = cfg or {}
     tag_map = {}
@@ -2347,8 +2406,8 @@ def gsm_pcl_tags_for_cfg(cfg, bands=None):
         m = {}
         src = gsm_pcl_source_for_band(b, cfg) if new_scenarios else {}
         if src:
-            # 按来源打标签：high→max / low→min / custom→cN（PCL 升序）
-            custom_sorted = [p for p in pcls if src.get(p) == "custom"]
+            # 按来源打标签：high→max / low→min / custom→中间档统一「自定义」，
+            # 非中间自定义 PCL 仍保留绝对号（用户手动指定时便于区分）。
             for p in pcls:
                 kind = src.get(p)
                 if kind == "high":
@@ -2356,14 +2415,15 @@ def gsm_pcl_tags_for_cfg(cfg, bands=None):
                 elif kind == "low":
                     tag = "min"
                 elif kind == "custom":
-                    tag = "c%d" % (custom_sorted.index(p) + 1)
+                    tag = (GSM_CUSTOM_MID_TAG if p == gsm_mid_pcl(b)
+                           else str(p))
                 else:
                     # 理论上不会发生；按位置兜底避免丢档
                     tag = "max" if p == pcls[0] else "min"
                 m[p] = tag
                 used.add(tag)
         else:
-            # 老配置/无来源信息：按位置兜底
+            # 老配置/无来源信息：按位置兜底（中间档同样用实际 PCL 号）
             for i, p in enumerate(pcls):
                 if len(pcls) == 1:
                     old_min = (str(cfg.get("gsm_pcl_mode", "max") or "max").lower()
@@ -2374,13 +2434,14 @@ def gsm_pcl_tags_for_cfg(cfg, bands=None):
                 elif i == len(pcls) - 1:
                     tag = "min"
                 else:
-                    tag = "c%d" % i
+                    tag = GSM_CUSTOM_MID_TAG if p == gsm_mid_pcl(b) else str(p)
                 m[p] = tag
                 used.add(tag)
         tag_map[b] = m
-    order = [t for t in (["max", "min"] +
-                         ["c%d" % i for i in range(1, len(used) + 1)])
-             if t in used]
+    # 列顺序：max / min 在前，自定义档按绝对 PCL 数值升序（不再是 c1/c2）
+    _custom = sorted((t for t in used if t not in ("max", "min")),
+                     key=lambda x: (int(x) if str(x).isdigit() else 9999))
+    order = [t for t in (["max", "min"] + _custom) if t in used]
     return order, tag_map
 
 
@@ -2430,7 +2491,8 @@ def gsm_pcls_resolve(pcls=None, cfg=None):
             mapped.append(t or v)
         if any(str(x).isdigit() for x in mapped):
             n = len(mapped)
-            mapped = ["max" if i == 0 else "min" if i == n - 1 else "c%d" % i
+            # 中间档保留实际 PCL 号（用户 2026-12-10 要求不用 cN）
+            mapped = ["max" if i == 0 else "min" if i == n - 1 else str(mapped[i])
                       for i in range(n)] if n > 1 else ["max"]
         vals = mapped
     return vals
@@ -2537,7 +2599,9 @@ def gsm_recalc_cross_pcl(cols, row, pcls):
     hi_cur = _num("current_pclmax")
     hi_sens = _num("sensitivity_pclmax")
     for t in pcls:
-        if str(t).startswith("c"):
+        # 自定义档现在是实际 PCL 号（如 "7"），不再是 cN；
+        # 凡不是 max/min 的档都按自定义档算跨档 PA 电流与 Desense。
+        if str(t) not in ("max", "min"):
             _put_diff("current_pa_" + t, hi_cur, "current_pcl%s" % t)
             _put_diff("desense_" + t, hi_sens, "sensitivity_pcl%s" % t)
     if "min" in pcls:
@@ -3569,7 +3633,7 @@ CONFIG_DEFAULTS = {
     # 自定义 PCL 范围：{频段: [[首PCL, 末PCL], ...]}，仅 mode=range 时生效。
     # 同一频段可设多组（如 GSM_850: [[5,7],[15,19]] 只测这两段，中间不测），
     # 重叠/相邻的组会自动合并；也接受单组老写法 {频段: [首,末]}。
-    # 未设置范围的频段按 Pmax 测（与信道范围未设置回退三点同思路）。
+    # 未设置范围的频段按默认中间 PCL 测（900族12/DCS·PCS7）。
     "gsm_pcl_ranges": {},
     # 旧版单串输入（"5" / "5-19" / "5,7-10"），仅为兼容老配置保留，界面已不用
     "gsm_pcl_list": "",
@@ -7541,7 +7605,7 @@ def _wcdma_online_switch(scpi, cfg, band, earfcn, log=None):
         cur = ""
     w("CONF:%s:RFSettings:CARRier:CHANnel:UL %d" % (p, ul))
     if log:
-        log("[频段切换] WCDMA 在线切 OB%s：DL=%d → UL=%d（仪表映射后=%s）；"
+        log("[频段切换] WCDMA 在线切 OB%s：DL=%d → UL=%d（切换前UL回读=%s）；"
             "不关小区、不 CFUN" % (_ob, dl, ul, str(cur).strip() or "无回读"))
     ok, st2 = wait_for(scpi, conn_query(), conn_cest, 12.0, 0.5, log,
                        query_timeout=2.0, expect=RE_PSW)
@@ -9781,8 +9845,8 @@ def _tx_col_label(label, mode):
 
 
 def _pcl_col_label(label, tag):
-    """GSM 指标列标注：'Power\\n(dBm)' + max → 'Power@PCLmax\\n(dBm)'。"""
-    tag = "@PCL%s" % tag
+    """GSM 指标列标注：max→@PCLmax；默认中间档→@自定义。"""
+    tag = ("@自定义" if tag == GSM_CUSTOM_MID_TAG else "@PCL%s" % tag)
     if "\n" in label:
         head, unit = label.split("\n", 1)
         return head + tag + "\n" + unit
@@ -9794,7 +9858,7 @@ def _pcl_col_label(label, tag):
 # GSM 的 PCL 走语义后缀（Power@PCLmax / Sens@PCLmin），让表头换行、
 # Limit 列识别、GUI 显示与 LTE 的 @Pmax/@Pmin 完全一致。
 _SCEN_SUFFIX_RE = re.compile(
-    r"^(.*[^@\s])@(Pmax|Pmin|PCL(?:max|min|c\d+|\d+)|max|min|c\d+|"
+    r"^(.*[^@\s])@(Pmax|Pmin|PCL(?:max|min|c\d+|\d+)|自定义|max|min|c\d+|"
     r"-?[0-9]+(?:\.[0-9]+)?dBm)$")
 
 
@@ -9896,9 +9960,9 @@ def active_columns(metrics=None, sens_power_mode="high", psu_enable=True,
                         continue
                     kind, _dbm = parse_power_mode(pm)
                     if kind == "custom":
+                        # 用户 2026-12-10 要求：@ 后面的场景信息删掉，单位保留
                         cols.append(("current_pa_" + pm,
-                                     _tx_col_label("Current of PA\n(mA)", pm),
-                                     "", None))
+                                     "Current of PA\n(mA)", "", None))
                     else:
                         cols.append(("current_pa", "Current of PA\n(mA)", "", None))
             continue
@@ -9947,17 +10011,15 @@ def active_columns(metrics=None, sens_power_mode="high", psu_enable=True,
                         skey = ("sensitivity_" + pm) if kind == "custom" else \
                             ("sensitivity_high" if kind == "high" else "sensitivity_low")
                         cols.append((skey, _tx_col_label("Sens\n(dBm)", pm), "", None))
-                    # Desense 以 Pmax 为参考，逐档对比：Pmax-Pmin 保留旧
-                    # "Desense" 列名（兼容老报告），custom 出 "Desense@-20dBm"。
-                    # LTE/WCDMA 共用这段逻辑（用户 2026-12-09 要求）。
+                    # Desense 以 Pmax 为参考，逐档对比。用户 2026-12-10 要求：
+                    # @ 后面的场景信息删掉，单位保留，custom 档同样用 "Desense"。
+                    # LTE/WCDMA 共用这段逻辑。
                     if "high" in modes:
                         for pm in modes:
                             if pm == "high":
                                 continue
                             dkey = "desense" if pm == "low" else "desense_" + pm
-                            dlabel = ("Desense\n(dB)" if pm == "low"
-                                      else _tx_col_label("Desense\n(dB)", pm))
-                            cols.append((dkey, dlabel, "", None))
+                            cols.append((dkey, "Desense\n(dB)", "", None))
                 else:
                     cols.append(("sensitivity", _tx_col_label("Sens\n(dBm)", modes[0]),
                                  "", None))
@@ -9990,15 +10052,16 @@ def _gsm_active_columns(metrics, psu_enable, gsm_pcls=None):
             cols.append(("current_pcl%s" % t,
                          _pcl_col_label("Current\n(mA)", t), "", None))
         # Current of PA = PCLmax 电流 − 对比档电流（与 LTE/WCDMA 同口径）。
-        # 有 PCLmax 时，对 min 出一列 current_pa，对每个自定义 cN 出
-        # current_pa_cN；行值由 gsm_display_items 聚合后计算。
+        # 有 PCLmax 时，对 min 出一列 current_pa，对每个自定义档出
+        # current_pa_<PCL号>；行值由 gsm_display_items 聚合后计算。
         if "max" in tags:
             if "min" in tags:
                 cols.append(("current_pa", "Current of PA\n(mA)", "", None))
             for t in tags:
-                if str(t).startswith("c"):
+                if str(t) not in ("max", "min"):
+                    # 用户 2026-12-10 要求：@ 后面的场景信息删掉，单位保留
                     cols.append(("current_pa_" + t,
-                                 "Current of PA@PCL%s\n(mA)" % t, "", None))
+                                 "Current of PA\n(mA)", "", None))
     for k in GSM_TX_ORDER:
         if not metrics.get(k):
             continue
@@ -10016,15 +10079,16 @@ def _gsm_active_columns(metrics, psu_enable, gsm_pcls=None):
                 cols.append(("sensitivity_pcl%s" % t,
                              _pcl_col_label("Sens\n(dBm)", t), "", None))
             # Desense 以 PCLmax 为参考，逐档对比（与 LTE/WCDMA 同口径）：
-            # PCLmax−PCLmin 保留旧 "Desense" 列名，custom 出 "Desense@PCLcN"。
+            # PCLmax−PCLmin 保留旧 "Desense" 列名，custom 档同样出 "Desense"。
+            # 用户 2026-12-10 要求：@ 后面的场景信息删掉，单位保留。
             # 行值由 gsm_display_items / 实时显示共用 gsm_recalc_cross_pcl 计算。
             if "max" in tags:
                 for t in tags:
                     if t == "min":
                         cols.append(("desense", "Desense\n(dB)", "", None))
-                    elif str(t).startswith("c"):
+                    elif str(t) not in ("max", "min"):
                         cols.append(("desense_" + t,
-                                     "Desense@PCL%s\n(dB)" % t, "", None))
+                                     "Desense\n(dB)", "", None))
         else:
             cols.append(("sensitivity", "Sens\n(dBm)", "", None))
     return cols
@@ -10348,12 +10412,16 @@ def _make_wide_row_wcdma(combo_label, data, metrics=None, psu_enable=True,
     def _entry_for(pm):
         if pm == "high":
             return data
-        # 多档：low/custom 的值由补测块写进 _tx_by_mode；单档场景
-        # first_pm 就是该档，值在顶层 data（没有补测块）。
+        # 多档：low/custom 由补测块写进 _tx_by_mode；单档场景 first_pm 就是
+        # 该档。老断点可能只有空 mod_avg/aclr 没有 parsed，这时回退顶层 data，
+        # 否则只勾自定义/Pmin 的日志会整列空白（171953.log）。
         entry = tx_by_mode.get(pm)
-        if entry:
+        if entry and (entry.get("parsed") or entry.get("raw_map")
+                      or entry.get("_mod_raw")):
             return entry
-        return data if (pm == "low" or len(tx_modes) == 1) else {}
+        if len(tx_modes) == 1:
+            return data
+        return entry or {}
 
     vals = {
         "voltage": fmt(psu_hi.get("voltage") or psu.get("voltage"), 3),
@@ -13728,6 +13796,22 @@ def run_selftest():
         {"OB1": {"B100": ["100", "200"]}, "OB2": {"B014": [300, 100]}})
     assert _nr == {"OB1": {"B100": [100, 200]}, "OB2": {"B014": [100, 300]}}, _nr
     assert normalize_channel_ranges({"OB1": {"B100": [1, 2, 3]}}) == {}
+    # 自定义信道默认组合：每个勾选band×带宽取三信道的「中」信道单点范围
+    _mid_ch = dict(band_channels("OB1", "B100")).get("中")
+    _dmid = default_mid_channel_ranges([("OB1", "B100"), ("OB2", "B014")])
+    assert _dmid == {"OB1": {"B100": [_mid_ch, _mid_ch]},
+                     "OB2": {"B014": [dict(band_channels("OB2", "B014"))["中"]] * 2}}, \
+        _dmid
+    # 三制式共用 channel_ranges：别处已有范围时，切到新制式仍要补当前 pairs
+    # 的默认中信道，且不得覆盖别处已设范围（GSM/LTE 也要有该功能，用户反馈）。
+    _other = {"P_GSM_900": {"B014": [12, 12]}}
+    _ens = ensure_default_mid_channel_ranges(
+        [("OB1", "B100"), ("OB2", "B014")], _other)
+    assert _ens["OB1"]["B100"] == [_mid_ch, _mid_ch], _ens
+    assert _ens["P_GSM_900"] == {"B014": [12, 12]}, _ens  # 别制式保留
+    _ens_keep = ensure_default_mid_channel_ranges(
+        [("OB1", "B100")], {"OB1": {"B100": [100, 200]}})
+    assert _ens_keep == {"OB1": {"B100": [100, 200]}}, _ens_keep  # 已设不覆盖
     _rr = {"OB1": {"B100": [100, 120]}}
     _cmb_range, _ = build_combos(["OB1"], {"OB1": ["B100"]},
                                  full_scan=True, channel_ranges=_rr)
@@ -15328,16 +15412,16 @@ def run_selftest():
                                    cfg=_cfg_list)
         assert len(_gc_list) == 6, len(_gc_list)   # 低/中/高 3 信道 × 2 PCL
         assert sorted({c[4] for c in _gc_list}) == [5, 19], _gc_list[:2]
-        # 自定义PCL范围（按频段）：{band: [首,末]}
+        # 自定义功率（PCL范围）（按频段）：{band: [首,末]}
         _cfg_rng = {"gsm_pcl_mode": "range", "gsm_pcl_ranges": {"GSM_850": [5, 7]}}
         _gc_rng, _ = build_combos(["GSM_850"], {"GSM_850": ["B014"]}, cfg=_cfg_rng)
         assert len(_gc_rng) == 9, len(_gc_rng)     # 低/中/高 3 信道 × PCL5-7
         assert sorted({c[4] for c in _gc_rng}) == [5, 6, 7], _gc_rng[:2]
-        # 该频段没设范围 → 按 Pmax 测（不漏测出报告）
+        # 该频段没设范围 → 按默认中间 PCL 测（不漏测出报告）
         _gc_unset, _ = build_combos(["GSM_850"], {"GSM_850": ["B014"]},
                                     cfg={"gsm_pcl_mode": "range",
                                          "gsm_pcl_ranges": {}})
-        assert len(_gc_unset) == 3 and all(c[4] == 5 for c in _gc_unset), _gc_unset
+        assert len(_gc_unset) == 3 and all(c[4] == 12 for c in _gc_unset), _gc_unset
         # 多频段各设各的范围：900 族 5~19、DCS 0~15 互不影响
         _mix, _ = build_combos(["GSM_850", "DCS 1800"],
                                {"GSM_850": ["B014"], "DCS 1800": ["B014"]},
@@ -15432,34 +15516,42 @@ def run_selftest():
         # GSM 语义档必须按「场景来源」打，不能按 PCL 数值位置猜：
         # 勾自定义时那档可能恰是该频段最小 PCL，按位置会被错标成 PCLmin
         # （用户 2026-12-09 反馈「勾自定义结果还是显示 PCLmin」）。
+        # 默认组合：中间 PCL 跨频段统一成一列「自定义」（900族12/DCS·PCS7）
         _tagcfg1 = {"bands": ["DCS 1800"], "power_scenarios": ["custom"],
                     "gsm_pcl_ranges": {"DCS 1800": [[7, 7]]}}
-        assert gsm_pcl_tags_for_cfg(_tagcfg1) == (["c1"], {"DCS 1800": {7: "c1"}})
+        assert gsm_pcl_tags_for_cfg(_tagcfg1) == (
+            ["自定义"], {"DCS 1800": {7: "自定义"}})
         _tagcfg2 = {"bands": ["DCS 1800"],
                     "power_scenarios": ["high", "custom"],
                     "gsm_pcl_ranges": {"DCS 1800": [[7, 7]]}}
         assert gsm_pcl_tags_for_cfg(_tagcfg2) == (
-            ["max", "c1"], {"DCS 1800": {0: "max", 7: "c1"}})
+            ["max", "自定义"], {"DCS 1800": {0: "max", 7: "自定义"}})
         _tagcfg3 = {"bands": ["DCS 1800"],
                     "power_scenarios": ["high", "low", "custom"],
                     "gsm_pcl_ranges": {"DCS 1800": [[7, 7]]}}
         assert gsm_pcl_tags_for_cfg(_tagcfg3) == (
-            ["max", "min", "c1"], {"DCS 1800": {0: "max", 15: "min", 7: "c1"}})
-        # 跨频段按档位序号对齐：900 自定义 PCL12 与 DCS 自定义 PCL7 都落 c1
+            ["max", "min", "自定义"],
+            {"DCS 1800": {0: "max", 15: "min", 7: "自定义"}})
         _tagcfg4 = {"bands": ["P_GSM_900", "DCS 1800"],
                     "power_scenarios": ["high", "custom"],
                     "gsm_pcl_ranges": {"P_GSM_900": [[12, 12]],
                                        "DCS 1800": [[7, 7]]}}
         _t4 = gsm_pcl_tags_for_cfg(_tagcfg4)
-        assert _t4[0] == ["max", "c1"], _t4
-        assert _t4[1]["P_GSM_900"] == {5: "max", 12: "c1"}, _t4
-        assert _t4[1]["DCS 1800"] == {0: "max", 7: "c1"}, _t4
+        assert _t4[0] == ["max", "自定义"], _t4
+        assert _t4[1]["P_GSM_900"] == {5: "max", 12: "自定义"}, _t4
+        assert _t4[1]["DCS 1800"] == {0: "max", 7: "自定义"}, _t4
+        # 非中间自定义 PCL 仍按绝对号分列
+        _tagcfg6 = {"bands": ["DCS 1800"], "power_scenarios": ["custom"],
+                    "gsm_pcl_ranges": {"DCS 1800": [[6, 6]]}}
+        assert gsm_pcl_tags_for_cfg(_tagcfg6) == (
+            ["6"], {"DCS 1800": {6: "6"}})
         # 老配置（无 power_scenarios）保持按位置兜底
         _tagcfg5 = {"bands": ["DCS 1800"], "gsm_pcl_mode": "range",
                     "gsm_pcl_ranges": {"DCS 1800": [[0, 15]]}}
         _t5 = gsm_pcl_tags_for_cfg(_tagcfg5)
         assert _t5[1]["DCS 1800"][0] == "max" and \
-            _t5[1]["DCS 1800"][15] == "min", _t5
+            _t5[1]["DCS 1800"][15] == "min" and \
+            _t5[1]["DCS 1800"][7] == "自定义", _t5
         # GSM 场景复选框文案用 PCLmax/PCLmin，LTE/WCDMA 仍用 Pmax/Pmin
         assert GSM_POWER_SCENARIO_LABELS == {"high": "PCLmax", "low": "PCLmin",
                                              "custom": "自定义"}
@@ -16290,26 +16382,21 @@ def _fit_combo_width(combo, values, min_width=10, pad_chars=3):
 
 
 def _three_scan_tip_text():
-    """三信道复选框悬停提示正文（每次弹出时按当前制式求值）。"""
-    base = "三信道（测试信道，TX/RX 通用）\n"
+    """三信道复选框悬停提示正文（每次弹出时按当前制式求值）。
+
+    具体信道号不在这里列——勾选频段自身的悬停提示已给出该频段的
+    实际生效信道集，此处只讲模式规则，避免两处重复、提示框过长。
+    """
+    base = "三信道（TX/RX 通用）：每个勾选频段测低/中/高 3 点。\n"
     if is_gsm_rat():
         return base + (
-            "GSM：每段各测低/中/高 3 点（双段频段共 6 点）。\n"
-            "多段按频率由低到高排列，位置标签带「段1/段2」前缀：\n"
-            "  E-GSM900：段1 CH975/999/1023（925.2MHz 起）、\n"
-            "            段2 CH0/62/124（935.0MHz 起）。\n"
-            "单段频段仍只测低/中/高 3 点。与【全信道】【自定义】互斥。")
+            "多段频段每段各 3 点，按频率由低到高排列；单段频段 3 点。\n"
+            "与【全信道】【自定义】互斥。具体信道见频段悬停提示。")
     if RAT is not None and RAT.key == "WCDMA":
         return base + (
-            "WCDMA：每个 UARFCN 段各测低/中/高 3 点。\n"
-            "若某段的频率范围被另一段完全包含（general 段覆盖\n"
-            "additional 偏移段），三信道只测外层段 3 点，跳过被\n"
-            "包含段以节省时间——如 B2 只测 CH9662/9800/9938，\n"
-            "不再测 CH412/562/687（与外层仅差 0.1MHz）。\n"
-            "全信道模式仍逐段枚举全部信道。与【全信道】【自定义】互斥。")
-    return base + (
-        "每个已勾选频段×带宽只测低/中/高 3 个信道（默认）。\n"
-        "与【全信道】【自定义】互斥。")
+            "某段频率被另一段完全包含时只测外层段 3 点，跳过被包含段。\n"
+            "与【全信道】【自定义】互斥。具体信道见频段悬停提示。")
+    return base + "与【全信道】【自定义】互斥。具体信道见频段悬停提示。"
 
 
 def _with_effective_tip(base, extra=None):
@@ -16325,30 +16412,24 @@ def _attach_three_scan_tip(widget, extra=None):
 
 
 def _attach_full_scan_tip(widget, extra=None):
-    """全信道复选框悬停提示：说明范围与耗时（与灵敏度开关无关）。"""
+    """全信道复选框悬停提示：只讲模式规则，信道号见频段悬停提示。"""
     _attach_tip(widget, _with_effective_tip(
-        "全信道（测试信道，TX/RX 通用）\n"
-        "该频段全部合法 DL 信道逐点测（LTE=EARFCN、WCDMA=UARFCN、\n"
-        "GSM=ARFCN），点数多、耗时长。\n"
-        "与另两项互斥；取消勾选回退三信道。", extra))
+        "全信道（TX/RX 通用）：该频段全部合法 DL 信道逐点测，点数多、耗时长。\n"
+        "与另两项互斥；取消勾选回退三信道。具体信道见频段悬停提示。", extra))
 
 
 def _attach_range_scan_tip(widget, extra=None):
-    """自定义复选框悬停提示。"""
+    """自定义复选框/按钮悬停提示：只讲模式规则，信道号见频段悬停提示。"""
     _attach_tip(widget, _with_effective_tip(
-                "自定义（测试信道，TX/RX 通用）\n"
-                "点【设置信道范围】为每个频段×带宽填首/末 DL 信道号\n"
-                "（LTE=EARFCN、WCDMA=UARFCN、GSM=ARFCN），范围内全测；\n"
-                "未设置的组合保持三信道。与另两项互斥。", extra))
+                "自定义（TX/RX 通用）：点【自定义信道】按频段×带宽填首/末信道，\n"
+                "范围内全测；未设置的组合保持三信道。与另两项互斥。", extra))
 
 
 def _attach_sensitivity_tip(widget):
     """灵敏度复选框悬停提示：只控制是否测灵敏度，信道集由公共设置决定。"""
     _attach_tip(widget,
-                "灵敏度（RX 指标）\n"
-                "只控制是否测灵敏度；在哪些信道测，由【测试信道】决定。\n"
-                "判据：逐级降 RS EPRE，取 Throughput ≥ 95%（可配）的最低电平。\n"
-                "每信道多轮 BLER 测量，耗时较长。")
+                "灵敏度（RX 指标）：控制本轮是否测；在哪些信道测由【测试信道】决定。\n"
+                "逐级降下行电平，取满足判决门限的最低电平（耗时较长）。")
 
 
 LOG_BOX_LINES = 15    # 底部运行日志区可见行数（右侧带滚动条可回看历史）
@@ -16601,11 +16682,11 @@ class App(tk.Tk):
         self.power_custom_ranges = normalize_power_custom_ranges(
             c.get("power_custom_ranges"))
         self.power_custom_hint_var = tk.StringVar(value="")
-        # GSM 测试场景：Pmax / Pmin / 自定义PCL范围（按频段单独设置，同测试信道做法）
+        # GSM 测试场景：Pmax / Pmin / 自定义功率（PCL范围）（按频段单独设置，同测试信道做法）
         _pcl_mode = str(c.get("gsm_pcl_mode", CONFIG_DEFAULTS.get("gsm_pcl_mode", "max"))
                         or "max").strip().lower()
         if _pcl_mode == "list":
-            # 旧配置的「任意PCL」单串 → 归到自定义范围（范围表为空时按 Pmax 测）
+            # 旧配置的「任意PCL」单串 → 归到自定义范围（范围表为空时按中间 PCL 测）
             _pcl_mode = "range"
         if _pcl_mode not in ("max", "min", "range"):
             _pcl_mode = "max"
@@ -16619,7 +16700,7 @@ class App(tk.Tk):
         if _call_mode not in ("none", "dial", "answer"):
             _call_mode = "none"
         self.gsm_call_mode_var = tk.StringVar(value=_call_mode)
-        # 自定义PCL范围提示（随勾选频段与范围表实时刷新）
+        # 自定义功率（PCL范围）提示（随勾选频段与范围表实时刷新）
         self.gsm_pcl_hint_var = tk.StringVar(value="")
         # 各制式的指标勾选缓存（键集合随制式不同，切换时按制式恢复）
         self._rat_metric_cache = {str(self.rat_var.get()).strip().upper() or "LTE":
@@ -17015,63 +17096,77 @@ class App(tk.Tk):
             cframe, text="三信道", variable=self.three_scan_var,
             command=self._on_three_scan_toggle)
         self.three_scan_cb.grid(row=0, column=0, sticky="w", padx=(2, 10), pady=3)
-        _attach_three_scan_tip(self.three_scan_cb, self._effective_channel_tip)
+        _attach_three_scan_tip(self.three_scan_cb)
         self.full_scan_cb = ttk.Checkbutton(
             cframe, text="全信道", variable=self.full_scan_var,
             command=self._on_full_scan_toggle)
         self.full_scan_cb.grid(row=0, column=1, sticky="w", padx=(2, 10), pady=3)
-        _attach_full_scan_tip(self.full_scan_cb, self._effective_channel_tip)
+        _attach_full_scan_tip(self.full_scan_cb)
+        # 「自定义」复选框保留，只把文字合并到按钮：勾选框表示/切换自定义模式，
+        # 按钮文本为「自定义信道」，点击即弹范围设置框（用户 2026-12-10 要求）。
         self.range_scan_cb = ttk.Checkbutton(
-            cframe, text="自定义", variable=self.range_scan_var,
+            cframe, text="", variable=self.range_scan_var,
             command=self._on_range_scan_toggle)
-        self.range_scan_cb.grid(row=0, column=2, sticky="w", padx=(2, 10), pady=3)
-        _attach_range_scan_tip(self.range_scan_cb, self._effective_channel_tip)
-        # 用 Inline.TButton（padding=(6,0)）：与上方设置行的【检测/发送】同款，
-        # 高度与勾选框一致；默认 TButton 会把这一行撑到 39px，整框比上面高出一截
-        self.channel_range_btn = ttk.Button(cframe, text="设置信道范围", width=11,
+        self.range_scan_cb.grid(row=0, column=2, sticky="w", padx=(2, 2), pady=3)
+        _attach_range_scan_tip(self.range_scan_cb)
+        self.channel_range_btn = ttk.Button(cframe, text="自定义信道", width=12,
                                             style="Inline.TButton",
-                                            command=self._open_channel_range_dialog)
+                                            command=self._on_channel_custom_click)
         self.channel_range_btn.grid(row=0, column=3, sticky="w", padx=(2, 6), pady=3)
+        _attach_range_scan_tip(self.channel_range_btn)
 
         # ② 测试场景：Pmax / Pmin / 自定义 三个复选，任意组合（勾 Pmax+Pmin
         # 即替代旧的单选项「Pmax+Pmin」）。自定义的含义随制式不同，走悬停提示。
         bf_scenario = ttk.LabelFrame(metrics_row, text="② 测试场景", padding=(8, 2))
         bf_scenario.pack(side="left", fill="y", padx=(0, 8))
-        # --- LTE/WCDMA 组：Pmax / Pmin / 自定义闭环功率 ---
+        # --- LTE/WCDMA 组：Pmax / Pmin / 自定义复选框（文字去掉）+ 自定义按钮 ---
+        # 自定义复选框保留，「自定义」三个字合并到按钮文本；点击按钮即勾选自定义
+        # 并弹闭环功率设置框（用户 2026-12-10 要求）。
         self.scen_lte_frame = ttk.Frame(bf_scenario)
         self.scen_lte_frame.pack(fill="x", expand=True)
         for j, key in enumerate(POWER_SCENARIO_KEYS):
+            if key == "custom":
+                # 复选框保留但不显示文字，避免与按钮上的“自定义”重复。
+                cb = ttk.Checkbutton(self.scen_lte_frame, text="",
+                                     variable=self.power_scenario_vars[key],
+                                     command=self._on_sens_mode_change)
+                cb.grid(row=0, column=j, sticky="w", padx=(0, 2), pady=3)
+                _attach_tip(cb, self._power_scenario_tip(key))
+                self.power_custom_cb = cb
+                continue
             cb = ttk.Checkbutton(self.scen_lte_frame, text=POWER_SCENARIO_LABELS[key],
                                  variable=self.power_scenario_vars[key],
                                  command=self._on_sens_mode_change)
             cb.grid(row=0, column=j, sticky="w", padx=(0, 10), pady=3)
             _attach_tip(cb, self._power_scenario_tip(key))
-        # Pmin 档不再暴露输入框：直接走仪表 MINPower
-        self.power_custom_btn = ttk.Button(self.scen_lte_frame, text="设置Closed Loop功率",
-                                           width=14, style="Inline.TButton",
-                                           command=self._open_power_custom_range_dialog)
+        self.power_custom_btn = ttk.Button(self.scen_lte_frame, text="自定义功率",
+                                           width=12, style="Inline.TButton",
+                                           command=self._on_power_custom_click)
         self.power_custom_btn.grid(row=0, column=3, sticky="w", padx=(4, 6), pady=3)
         _attach_tip(self.power_custom_btn,
-                    "自定义闭环功率目标（LTE/WCDMA 的 UE 上行发射功率，单位 dBm）\n"
-                    "• LTE：CONF:LTE:SIGN:UL:TPC:CLTPower + TPC:SET CLOop\n"
-                    "• WCDMA：TPC:SET CLOsed + TPC:CLT:SET（同口径）\n"
-                    "按【频段 + 带宽】分别设置，可填多段（每段按整数 dBm 逐点测），\n"
-                    "带宽选 '*' 表示该频段所有带宽共用；\n"
-                    "频段选 '%s' 表示所有频段所有带宽共用（一次配全，个别频段\n"
-                    "单独设值时优先用自己的）；未设置的频段/带宽不测自定义档。\n"
-                    "每个自定义功率值在结果表多一列（与 Pmax/Pmin 列并列）。"
-                    % ALL_BANDS_LABEL)
-        # --- GSM 组：同样的三个复选框，自定义 = PCL 范围（按频段多段）---
+                    "自定义功率：点此勾选自定义场景并弹设置框，填 UE 上行闭环目标 dBm。\n"
+                    "按【频段 + 带宽】设多段，逐整数 dBm 测；带宽 '*' = 该频段所有带宽共用，\n"
+                    "频段 '%s' = 全部频段共用（个别频段单独设值时优先用自己的）；\n"
+                    "未设置的频段/带宽不测自定义档。" % ALL_BANDS_LABEL)
+        # --- GSM 组：同样保留无文字的自定义复选框，文字合并到按钮 ---
         self.scen_gsm_frame = ttk.Frame(bf_scenario)
         for j, key in enumerate(POWER_SCENARIO_KEYS):
+            if key == "custom":
+                cb = ttk.Checkbutton(self.scen_gsm_frame, text="",
+                                     variable=self.power_scenario_vars[key],
+                                     command=self._on_sens_mode_change)
+                cb.grid(row=0, column=j, sticky="w", padx=(0, 2), pady=3)
+                _attach_tip(cb, self._power_scenario_tip(key))
+                self.gsm_pcl_custom_cb = cb
+                continue
             cb = ttk.Checkbutton(self.scen_gsm_frame, text=GSM_POWER_SCENARIO_LABELS[key],
                                  variable=self.power_scenario_vars[key],
                                  command=self._on_sens_mode_change)
             cb.grid(row=0, column=j, sticky="w", padx=(0, 10), pady=3)
             _attach_tip(cb, self._power_scenario_tip(key))
-        self.gsm_pcl_btn = ttk.Button(self.scen_gsm_frame, text="设置PCL范围", width=11,
+        self.gsm_pcl_btn = ttk.Button(self.scen_gsm_frame, text="自定义功率", width=12,
                                       style="Inline.TButton",
-                                      command=self._open_gsm_pcl_range_dialog)
+                                      command=self._on_pcl_custom_click)
         self.gsm_pcl_btn.grid(row=0, column=3, sticky="w", padx=(4, 6), pady=3)
         _attach_tip(self.gsm_pcl_btn, self._gsm_pcl_tip_text)
         self._update_scenario_frame_visibility()
@@ -17246,20 +17341,7 @@ class App(tk.Tk):
             gsm_f.pack_forget()
             if gsm:
                 gsm_f.pack(fill="x", expand=True)
-        # 自定义复选框未勾选时把对应的范围设置按钮置灰（复选场景）
-        btn = getattr(self, "power_custom_btn", None)
-        if btn is not None:
-            btn.configure(state=("normal" if self.power_scenario_vars["custom"].get()
-                                 else "disabled"))
-        btn = getattr(self, "gsm_pcl_btn", None)
-        if btn is not None:
-            btn.configure(state=("normal" if self.power_scenario_vars["custom"].get()
-                                 else "disabled"))
-        # 测试信道「设置信道范围」按钮：只有勾选「自定义」后才可点击
-        btn = getattr(self, "channel_range_btn", None)
-        if btn is not None:
-            btn.configure(state=("normal" if self.range_scan_var.get()
-                                 else "disabled"))
+        # 自定义复选框保留（无文字）；按钮点击即开启自定义并弹设置框，无需置灰。
         self._refresh_power_custom_hint()
         if gsm:
             self._refresh_gsm_pcl_hint()
@@ -17341,21 +17423,24 @@ class App(tk.Tk):
         频段的合法 PCL 区间（900 族 5~19 / DCS1800·PCS1900 0~15）。
         **同一频段可以加多组**（如先加 5-7 再加 15-19，只测这两段，跳过中间），
         列表里一行一组，选中后可单独删除；组间重叠/相邻会自动合并。
-        取消时恢复进入前的范围表；未设置的频段按 Pmax 测。
+        取消时恢复进入前的范围表；未设置的频段按默认组合（中间 PCL）测。
         """
         bands = [b for b in ALL_BANDS if self.band_vars[b].get()]
         if not bands:
-            messagebox.showinfo("自定义PCL范围", "请先勾选频段。")
+            messagebox.showinfo("自定义功率（PCL范围）", "请先勾选频段。")
             return
+        # 默认组合：首次打开时预置「所有选中频段的中间 PCL」，结果表统一一列。
+        if not self.gsm_pcl_ranges:
+            self.gsm_pcl_ranges = gsm_default_mid_pcl_ranges(bands)
         orig = json.loads(json.dumps(self.gsm_pcl_ranges))
         win = tk.Toplevel(self)
-        win.title("自定义PCL范围")
+        win.title("自定义功率（PCL范围）")
         win.transient(self)
         win.resizable(False, False)
         ttk.Label(win, text="选择频段，填首/末 PCL 后点【添加】；"
                             "同一频段可添加多组（如先加 5-7 再加 15-19）；"
                             "鼠标停在输入框上可查看该频段合法范围；"
-                            "未设置的频段按 Pmax 测。").pack(
+                            "未设置的频段按默认组合（中间 PCL）测。").pack(
                                 anchor="w", padx=10, pady=(10, 6))
         band_names = [band_label(b) for b in bands]
         band_by_name = {band_label(b): b for b in bands}
@@ -17410,12 +17495,12 @@ class App(tk.Tk):
         def add_range():
             b = band_by_name.get(band_cb.get())
             if not b:
-                messagebox.showwarning("自定义PCL范围", "请选择频段。", parent=win)
+                messagebox.showwarning("自定义功率（PCL范围）", "请选择频段。", parent=win)
                 return
             try:
                 lo, hi = int(start_e.get().strip()), int(end_e.get().strip())
             except ValueError:
-                messagebox.showwarning("自定义PCL范围", "首末 PCL 必须是整数。",
+                messagebox.showwarning("自定义功率（PCL范围）", "首末 PCL 必须是整数。",
                                        parent=win)
                 return
             if lo > hi:
@@ -17423,7 +17508,7 @@ class App(tk.Tk):
             a_lo, a_hi = rat_drivers.gsm_pcl_allowed(b)
             if lo < a_lo or hi > a_hi:
                 messagebox.showwarning(
-                    "自定义PCL范围",
+                    "自定义功率（PCL范围）",
                     "%s 合法 PCL 为 %d~%d。" % (band_label(b), a_lo, a_hi),
                     parent=win)
                 return
@@ -17451,16 +17536,27 @@ class App(tk.Tk):
         def clear_all():
             if not self.gsm_pcl_ranges:
                 return
-            if not messagebox.askyesno("自定义PCL范围",
+            if not messagebox.askyesno("自定义功率（PCL范围）",
                                        "清空所有已设置的 PCL 范围？\n"
-                                       "清空后所有频段都按 Pmax 测。",
+                                       "清空后所有频段都按默认组合（中间 PCL）测。",
                                        parent=win):
                 return
             self.gsm_pcl_ranges.clear()
             refresh_list()
 
+        def add_default_mid():
+            """加入/恢复默认组合：所有选中频段各取中间 PCL 一组。"""
+            for b, groups in gsm_default_mid_pcl_ranges(bands).items():
+                cur = list(self.gsm_pcl_ranges.get(b) or [])
+                cur.extend(groups)
+                self.gsm_pcl_ranges[b] = cur
+            self.gsm_pcl_ranges = normalize_gsm_pcl_ranges(self.gsm_pcl_ranges)
+            refresh_list()
+
         ttk.Button(row2, text="添加", width=8, command=add_range).pack(
             side="left", padx=(12, 0))
+        ttk.Button(row2, text="默认组合", width=10,
+                   command=add_default_mid).pack(side="left", padx=(6, 0))
         ttk.Label(win, text="已设置范围（一行一组；选中后可单独删除）:").pack(
             anchor="w", padx=10, pady=(8, 2))
         lb = tk.Listbox(win, width=48, height=7)
@@ -17469,7 +17565,7 @@ class App(tk.Tk):
         row3 = ttk.Frame(win)
         row3.pack(fill="x", padx=10, pady=6)
         ttk.Button(row3, text="删除选中", command=del_range).pack(side="left")
-        ttk.Button(row3, text="清空全部", command=clear_all).pack(side="left",
+        ttk.Button(row3, text="删除所有", command=clear_all).pack(side="left",
                                                                  padx=(6, 0))
         ttk.Button(row3, text="取消", command=lambda: (
             self.gsm_pcl_ranges.clear(),
@@ -17628,7 +17724,7 @@ class App(tk.Tk):
         row3 = ttk.Frame(win)
         row3.pack(fill="x", padx=10, pady=6)
         ttk.Button(row3, text="删除选中", command=del_range).pack(side="left")
-        ttk.Button(row3, text="清空全部", command=clear_all).pack(side="left",
+        ttk.Button(row3, text="删除所有", command=clear_all).pack(side="left",
                                                                  padx=(6, 0))
         ttk.Button(row3, text="取消", command=lambda: (
             self.power_custom_ranges.clear(),
@@ -17647,45 +17743,31 @@ class App(tk.Tk):
         rat = str(self.rat_var.get()).strip().upper() or "LTE"
         if is_gsm_rat():
             return {
-                "high": "PCLmax（MS 最大发射功率档）\n"
-                        "• 900 族：PCL5 = 33dBm\n"
-                        "• DCS1800 / PCS1900：PCL0 = 30dBm\n"
-                        "可与 PCLmin / 自定义复选，取各档 PCL 的并集。",
-                "low": "PCLmin（MS 最小发射功率档）\n"
-                       "• 900 族：PCL19 = 5dBm\n"
-                       "• DCS1800 / PCS1900：PCL15 = 0dBm\n"
+                "high": "PCLmax：MS 最大发射功率档（900族 PCL5 / DCS·PCS PCL0）。\n"
+                        "可与 PCLmin / 自定义复选。",
+                "low": "PCLmin：MS 最小发射功率档（900族 PCL19 / DCS·PCS PCL15）。\n"
                        "可与 PCLmax / 自定义复选。",
-                "custom": "自定义 PCL：按频段设置首末 PCL，每个频段可多段\n"
-                          "• 900 族 PCL 5~19；DCS/PCS PCL 0~15\n"
-                          "结果表按 @PCLmax / @PCLmin / @PCLc1.. 对齐各频段（自定义档标 @PCLcN，不再错标成 PCLmin/max）；未设置范围的频段按 PCLmax 测。\n"
+                "custom": "自定义 PCL：点【自定义功率】按频段设首末 PCL，可多段\n"
+                          "（900族 5~19；DCS/PCS 0~15）。未设置按中间 PCL 测。\n"
                           "与 PCLmax/PCLmin 复选时合并去重。",
             }.get(key, "")
         if rat.startswith("WCD"):
             return {
-                "high": "Pmax：UE 上行最大发射功率\n"
-                        "• WCDMA：TPC:SET ALL1\n"
-                        "可与 Pmin / 自定义复选，各档在结果表各占一列。",
-                "low": "Pmin：UE 上行最小功率档\n"
-                       "• WCDMA：TPC:SET CLO;MODE A1S1;TPOW -50（协议最小输出功率，TS34.121 §5.4.3 < -49dBm；仪表不支持 LTE 的 MINPower）\n"
-                       "• 在【Pmin 输入框】填值则改为该闭环目标（如 -20 即低功率对比点，非协议 Pmin）\n"
+                "high": "Pmax：UE 上行最大发射功率。可与 Pmin / 自定义复选，\n"
+                        "各档在结果表各占一列。",
+                "low": "Pmin：UE 上行最小功率档（协议最小输出 TPOW -50）。\n"
+                       "填了 Pmin 输入框则用该闭环目标（如 -20 是低功率对比点）。\n"
                        "可与 Pmax / 自定义复选。",
-                "custom": "自定义：闭环功率目标（按 dBm 填写）\n"
-                          "按【频段 + 带宽】分别设置，可多段，逐整数 dBm 测；\n"
-                          "带宽 '*' = 该频段所有带宽共用。\n"
-                          "每个功率值在结果表多一列，与 Pmax/Pmin 并列。",
+                "custom": "自定义功率：点【自定义功率】按频段填闭环目标 dBm，\n"
+                          "逐整数 dBm 测；每个功率值在结果表多一列。",
             }.get(key, "")
         # LTE（默认）
         return {
-            "high": "Pmax：UE 上行最大发射功率\n"
-                    "• LTE：CONF:LTE:SIGN:UL:TPC:SET MAXPower（约 23dBm）\n"
+            "high": "Pmax：UE 上行最大发射功率（约 23dBm）。\n"
                     "可与 Pmin / 自定义复选，各档在结果表各占一列。",
-            "low": "Pmin：UE 上行小功率档\n"
-                   "• LTE：走仪表 MINPower（最小发射功率）\n"
-                   "可与 Pmax / 自定义复选。",
-            "custom": "自定义：闭环功率目标（按 dBm 填写）\n"
-                      "按【频段 + 带宽】分别设置，可多段，逐整数 dBm 测；\n"
-                      "带宽 '*' = 该频段所有带宽共用。\n"
-                      "每个功率值在结果表多一列，与 Pmax/Pmin 并列。",
+            "low": "Pmin：UE 上行最小功率档（仪表 MINPower）。可与 Pmax / 自定义复选。",
+            "custom": "自定义功率：点【自定义功率】按频段×带宽填闭环目标 dBm，\n"
+                      "逐整数 dBm 测；每个功率值在结果表多一列。",
         }.get(key, "")
 
     def _refresh_power_custom_hint(self):
@@ -17710,17 +17792,14 @@ class App(tk.Tk):
         var.set(txt)
 
     def _gsm_pcl_tip_text(self):
-        """「自定义PCL范围」按钮的悬停提示：合法区间 + 当前生效情况。
+        """「自定义功率（PCL范围）」按钮的悬停提示：合法区间 + 当前生效情况。
 
         原来是按钮下方一行蓝色小字，界面改成只留三个档位按钮后，这部分信息
         全部搬到悬停提示里（含随勾选/范围表实时刷新的「生效：…」）。
         """
-        head = ("自定义 PCL 范围（按频段单独设置，做法同测试信道的【设置信道范围】）\n"
-                "  • 900 族（GSM450/480/850/P/E/R/ER-GSM900）：PCL 5~19\n"
-                "    5=33dBm，19=5dBm，每级 2dB\n"
-                "  • DCS1800 / PCS1900：PCL 0~15（0=30dBm，15=0dBm）\n"
-                "同一频段可添加多组（只测加进去的那几段，中间不测）。\n"
-                "未设置范围的频段按 PCLmax 测；结果表按 @PCLmax / @PCLmin / @PCLc1.. 对齐各频段。")
+        head = ("自定义功率（PCL范围）：点此弹设置框，按频段设首末 PCL，可多段。\n"
+                "  • 900 族 PCL 5~19（5=33dBm，每级 2dB）；DCS/PCS PCL 0~15\n"
+                "未设置的频段按中间 PCL 测；同一频段多组只测加进去的段。")
         var = getattr(self, "gsm_pcl_hint_var", None)
         body = str(var.get()) if var is not None else ""
         # hint 里自带「生效：」前缀，这里换成「当前生效：」，避免出现「当前：生效：」
@@ -17729,9 +17808,9 @@ class App(tk.Tk):
         return head + ("\n\n当前生效：" + body if body else "")
 
     def _refresh_gsm_pcl_hint(self):
-        """自定义PCL范围摘要：列出已设频段生效的 PCL，未设置的按 Pmax 测。
+        """自定义功率（PCL范围）摘要：列出已设频段生效的 PCL，未设置的按中间PCL测。
 
-        文本只写进 gsm_pcl_hint_var，由「自定义PCL范围」按钮的悬停提示展示
+        文本只写进 gsm_pcl_hint_var，由「自定义功率（PCL范围）」按钮的悬停提示展示
         （界面不再有常驻的蓝色提示行）。只有 range 档才展开明细；max/min 档
         只给该档的 PCL 区间提示。界面汇总只取前两个频段，超出的用
         「等 N 个频段」，避免提示框过宽。
@@ -17746,7 +17825,7 @@ class App(tk.Tk):
         mode = str(self.gsm_pcl_mode_var.get() or "max")
         if mode == "range":
             if not bands:
-                var.set("自定义PCL范围：先勾选频段")
+                var.set("自定义功率（PCL范围）：先勾选频段")
                 return
             setb = [b for b in bands if self.gsm_pcl_ranges.get(b)]
             unset = [b for b in bands if not self.gsm_pcl_ranges.get(b)]
@@ -17764,9 +17843,9 @@ class App(tk.Tk):
                 if len(setb) > 2:
                     txt += " 等 %d 个频段" % len(setb)
             else:
-                txt = "生效：未设置任何频段（全部按 Pmax 测）"
+                txt = "生效：未设置任何频段（全部按默认中间 PCL 测）"
             if unset:
-                txt += "  ｜  %s%s未设置→按Pmax" % (
+                txt += "  ｜  %s%s未设置→中间PCL" % (
                     "、".join(band_label(b) for b in unset[:2]),
                     "等 %d 个频段" % len(unset) if len(unset) > 2 else "")
             var.set(txt)
@@ -18202,7 +18281,7 @@ class App(tk.Tk):
         self.full_scan_var.set(mode == "full")
         self.range_scan_var.set(mode == "range")
         self._refresh_band_bw_summary()
-        # 刷新「设置信道范围」按钮可用状态（只有 range 模式可点）
+        # 自定义入口已合并进按钮，range 模式仅影响实际信道集与汇总提示。
         # 用 __dict__ 直接检查避免触发 Tk.__getattr__ 递归（selftest 的 _fake 无 __init__）
         if "_update_scenario_frame_visibility" in type(self).__dict__ \
                 and "scen_lte_frame" in self.__dict__:
@@ -18233,9 +18312,26 @@ class App(tk.Tk):
                     and self.band_bw_vars[b][w].get()
                     and w in (self.channel_ranges.get(b) or {}))
             self._set_status("自定义已开启：%d 个频段×带宽已设范围%s" %
-                             (n, "" if n else "，请点【设置信道范围】填写首末信道"))
+                             (n, "" if n else                              "，请点「自定义信道」填写首末信道"))
         else:
             self._set_channel_mode("three")
+
+    def _on_channel_custom_click(self):
+        """测试信道「自定义信道」：点击即开启自定义并弹范围设置框。"""
+        self._set_channel_mode("range")
+        self._open_channel_range_dialog()
+
+    def _on_power_custom_click(self):
+        """LTE/WCDMA「自定义功率」：点击即勾选自定义并弹闭环功率设置框。"""
+        self.power_scenario_vars["custom"].set(True)
+        self._on_sens_mode_change()
+        self._open_power_custom_range_dialog()
+
+    def _on_pcl_custom_click(self):
+        """GSM「自定义功率」：点击即勾选自定义并弹 PCL 范围设置框。"""
+        self.power_scenario_vars["custom"].set(True)
+        self._on_sens_mode_change()
+        self._open_gsm_pcl_range_dialog()
 
     def _open_channel_range_dialog(self):
         """弹窗为每个已勾选 (频段,带宽) 设置首末 DL EARFCN。
@@ -18250,12 +18346,19 @@ class App(tk.Tk):
             messagebox.showinfo("自定义信道范围", "请先勾选频段及其带宽。")
             return
         orig = json.loads(json.dumps(self.channel_ranges))
+        # 首次打开（当前勾选组合都没设过范围）预置「所有勾选 band 的中间
+        # 信道」默认组合，与 GSM 自定义功率默认中间 PCL 对齐（用户 2026-12-10
+        # 要求）。三制式共用 channel_ranges：只看当前 pairs，其它制式已设范围
+        # 原样保留，切到 GSM/LTE/WCDMA 时各自都能拿到自己的默认中信道组合。
+        self.channel_ranges = ensure_default_mid_channel_ranges(
+            pairs, self.channel_ranges)
         win = tk.Toplevel(self)
         win.title("自定义信道范围")
         win.transient(self)
         win.resizable(False, False)
-        ttk.Label(win, text="选择频段×带宽，填首/末 DL EARFCN 后点【添加】；"
+        ttk.Label(win, text="选择频段×带宽，填首/末 DL 信道后点【添加】；"
                             "鼠标停在输入框上可查看该组合的合法范围；"
+                            "默认组合=各频段的中间信道，可随时恢复；"
                             "未设置的组合保持默认三信道。").pack(
                                 anchor="w", padx=10, pady=(10, 6))
         band_names = []
@@ -18364,7 +18467,31 @@ class App(tk.Tk):
             (self.channel_ranges.get(b) or {}).pop(w, None)
             refresh_list()
 
+        def clear_all():
+            """删除所有：清空当前自定义信道范围表（恢复默认三信道）。"""
+            if not self.channel_ranges:
+                return
+            if not messagebox.askyesno("自定义信道范围",
+                                       "删除所有已设置的信道范围？\n"
+                                       "删除后所有频段恢复默认三信道。",
+                                       parent=win):
+                return
+            self.channel_ranges.clear()
+            refresh_list()
+
+        def add_default_mid():
+            """加入/恢复默认组合：所有勾选频段×带宽各取中间信道一组。"""
+            for b, ws in default_mid_channel_ranges(pairs).items():
+                cur = dict(self.channel_ranges.get(b) or {})
+                for w, rg in ws.items():
+                    cur[w] = rg
+                self.channel_ranges[b] = cur
+            self.channel_ranges = normalize_channel_ranges(self.channel_ranges)
+            refresh_list()
+
         ttk.Button(row2, text="添加", width=8, command=add_range).pack(side="left", padx=(12, 0))
+        ttk.Button(row2, text="默认组合", width=10,
+                   command=add_default_mid).pack(side="left", padx=(6, 0))
         ttk.Label(win, text="已设置范围（选中后可删除）:").pack(
             anchor="w", padx=10, pady=(8, 2))
         lb = tk.Listbox(win, width=54, height=6)
@@ -18373,6 +18500,8 @@ class App(tk.Tk):
         row3 = ttk.Frame(win)
         row3.pack(fill="x", padx=10, pady=6)
         ttk.Button(row3, text="删除选中", command=del_range).pack(side="left")
+        ttk.Button(row3, text="删除所有", command=clear_all).pack(side="left",
+                                                                 padx=(6, 0))
         ttk.Button(row3, text="取消", command=lambda: (self.channel_ranges.clear(),
                    self.channel_ranges.update(orig), win.destroy())).pack(side="right")
         ttk.Button(row3, text="确定", command=lambda: (
@@ -19449,9 +19578,9 @@ class App(tk.Tk):
         combos, skipped = build_combos(cfg["bands"], band_bws,
                                        full_scan=bool(cfg.get("full_scan")),
                                        channel_ranges=ranges, cfg=cfg)
-        # GSM 自定义PCL范围：每个频段取自己的合法区间（900 族 5~19、
-        # DCS1800/PCS1900 0~15）。未设置范围的频段按 Pmax 测（build_combos
-        # 已按此枚举），这里只记日志，免得报告里那些频段用的是 Pmax 而用户
+        # GSM 自定义功率（PCL范围）：每个频段取自己的合法区间（900 族 5~19、
+        # DCS1800/PCS1900 0~15）。未设置范围的频段按默认中间 PCL 测（build_combos
+        # 已按此枚举），这里只记日志，免得报告里那些频段用的是中间 PCL 而用户
         # 以为按自己填的范围在跑。
         if is_gsm_rat() and str(cfg.get("gsm_pcl_mode") or "") == "range":
             _rng = normalize_gsm_pcl_ranges(cfg.get("gsm_pcl_ranges"))
@@ -19468,7 +19597,7 @@ class App(tk.Tk):
                              for b in _use))
             _unset = [b for b in cfg["bands"] if not _rng.get(b)]
             if _unset:
-                self.log("[GSM PCL] 未设自定义范围，按 Pmax 测：%s"
+                self.log("[GSM PCL] 未设自定义范围，按默认中间 PCL 测：%s"
                          % "、".join(band_label(b) for b in _unset))
             _empty = [b for b in cfg["bands"]
                       if _rng.get(b) and not gsm_pcl_list_for(b, cfg)]
@@ -21237,9 +21366,21 @@ class App(tk.Tk):
                     # 按档保存 TX 原始数据（high/low 同时留旧键，兼容老报告）。
                     # 同时存有效性与诊断：失败档在报告里显式标"无效"，不再留空
                     # 让人误当合格值（154804.log CH6225 Pmin 档就是空的）。
+                    # 首档也要落 parsed/raw_map：只勾自定义（或只勾 Pmin）
+                    # 时 first_pm 就是该档，报告走 _tx_by_mode 取数；旧版只存
+                    # 空 mod_avg/aclr，导致 171953.log 的 -20dBm 档 TX 全空。
                     data.setdefault("_tx_by_mode", {})[first_pm] = {
                         "mod_avg": data.get("mod_avg") or [],
                         "aclr": data.get("aclr") or [],
+                        "raw_map": data.get("raw_map") or {},
+                        "_mod_raw": data.get("_mod_raw") or "",
+                        "_spec_raw": data.get("_spec_raw") or "",
+                        "parsed": {
+                            k: data.get(k) for k in (
+                                "power", "evm", "freq", "phase",
+                                "aclr_utra1_lo", "aclr_utra1_hi",
+                                "aclr_utra2_lo", "aclr_utra2_hi")
+                        },
                         "valid": data.get("valid", True),
                         "reliability": data.get("reliability"),
                         "ncap_ratio": data.get("ncap_ratio", 0.0),
