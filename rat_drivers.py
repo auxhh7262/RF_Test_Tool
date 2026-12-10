@@ -95,33 +95,115 @@ def load_band_data(rat):
     return out
 
 
-def wcdma_channel_positions(band_rec, want=3):
-    """从 UMTS bands.json 的 DL UARFCN 分段取低/中/高三个信道。
-
-    分段可能带 step/values（additional/offset 段），统一展开后按频率位置取
-    首、中、末三个互不重复的 UARFCN。
-    """
-    segs = (band_rec.get("uarfcn") or {}).get("dl", {}).get("segments") or []
-    all_ch = []
-    for seg in segs:
-        if seg.get("values"):
-            all_ch.extend(int(x) for x in seg["values"])
-            continue
+def wcdma_segment_channels(seg):
+    """展开一个 WCDMA UARFCN 段（values 段或 n_min..n_max step 段）。"""
+    if seg.get("values"):
+        return [int(x) for x in seg["values"]]
+    try:
         lo, hi = int(seg.get("n_min", 0)), int(seg.get("n_max", 0))
         step = int(seg.get("step") or 1)
-        if hi < lo or step <= 0:
-            continue
-        # 全信道表可能上万条，等距抽样避免生成巨大列表
-        if (hi - lo) // step > 20000:
-            step = max(step, ((hi - lo) // 20000 + 1) * step)
-        all_ch.extend(range(lo, hi + 1, step))
-    uniq = sorted(set(all_ch))
-    if not uniq:
+    except (TypeError, ValueError):
         return []
-    if len(uniq) <= want:
-        return [(p, ch) for p, ch in zip(("低", "中", "高"), uniq)]
-    idx = [0, len(uniq) // 2, len(uniq) - 1][:want]
-    return [(p, uniq[i]) for p, i in zip(("低", "中", "高"), idx)]
+    if hi < lo or step <= 0:
+        return []
+    # 全信道表可能上万条，等距抽样避免生成巨大列表
+    if (hi - lo) // step > 20000:
+        step = max(step, ((hi - lo) // 20000 + 1) * step)
+    return list(range(lo, hi + 1, step))
+
+
+def wcdma_segment_start_freq_mhz(seg, direction="dl"):
+    """段的起始频率（TS 25.101：N = 5 × (f[MHz] − f_offs)）。
+
+    B2/B4/B5 等频段有两个段：general 段 f_offs=0，additional 段 f_offs 非 0，
+    且 additional 段 UARFCN 数字比 general 段小得多。按 UARFCN 数字排序会把
+    additional 段误排到最前，按频率排序必须把 f_offs 算进去。
+    """
+    try:
+        offs = float(seg.get("f_offs") or 0)
+    except (TypeError, ValueError):
+        offs = 0.0
+    chans = wcdma_segment_channels(seg)
+    if not chans:
+        return None
+    return min(chans) / 5.0 + offs
+
+
+def _contained_freq_segments(ranges, tol=0.15):
+    """返回被其它段频率范围**完全包含**的段下标集合。
+
+    WCDMA 的 general/additional 两段本质是同一载波在相邻频段的两种 UARFCN
+    编号，频率范围几乎完全重合（B2：general 1932.4~1987.6，additional
+    1932.5~1987.5）。三信道逐段各取 3 点时两段会测到近乎相同的频点，纯属
+    浪费时间（144237.log B2 实测 6 个信道，两段各 3 点频率只差 0.1MHz）。
+    仅用于 want<=3 的重复段抑制；范围完全相等的段保留下标靠前那段。
+    tol 允许 0.15MHz 边界差，覆盖 general/additional 0.1MHz 的端点偏移。
+    """
+    drop = set()
+    n = len(ranges)
+    for i in range(n):
+        if ranges[i] is None:
+            continue
+        li, hi = ranges[i]
+        for j in range(n):
+            if i == j or ranges[j] is None:
+                continue
+            lj, hj = ranges[j]
+            bigger = (lj < li - tol or hj > hi + tol)
+            contains = (lj <= li + tol and hj >= hi - tol)
+            if contains and (bigger or (not bigger and j < i)):
+                drop.add(i)
+                break
+    return drop
+
+
+def wcdma_channel_positions(band_rec, want=3):
+    """WCDMA 三信道：**每个 UARFCN 段各取低/中/高 3 点**（与 GSM 同口径）。
+
+    - 多段频段（B2/B4/B5/B7/B12/…）逐段各取 3 点，段按起始频率由低到高排列；
+    - **want<=3 时若某段频率范围被另一段完全包含则跳过被包含段**（general
+      已覆盖 additional 全范围，测了就是重复；2026-12-09 B2 实测证实）；
+      跳过后只剩一段则回到「低/中/高」标签，组合数从 6 降为 3；
+    - 单段（B1/B8）仍是「低/中/高」3 点；
+    - additional 段 f_offs 非 0，绝不按 UARFCN 数字跨段排序。
+    """
+    segs = (band_rec.get("uarfcn") or {}).get("dl", {}).get("segments") or []
+    info = []
+    for idx, seg in enumerate(segs):
+        chans = wcdma_segment_channels(seg)
+        if not chans:
+            continue
+        freq = wcdma_segment_start_freq_mhz(seg, "dl")
+        info.append((freq if freq is not None else float("inf"), idx,
+                     sorted(set(chans))))
+    info.sort(key=lambda x: (x[0], x[1]))
+    if not info:
+        return []
+    # 三信道：丢弃被外层段完全包含的重复段（general 覆盖 additional）
+    if want <= 3 and len(info) > 1:
+        ranges = []
+        for _f, _i, chans in info:
+            try:
+                offs = float(segs[_i].get("f_offs") or 0)
+            except (TypeError, ValueError):
+                offs = 0.0
+            ranges.append((min(chans) / 5.0 + offs, max(chans) / 5.0 + offs))
+        drop = _contained_freq_segments(ranges)
+        if drop:
+            info = [x for k, x in enumerate(info) if k not in drop]
+    labels = ("低", "中", "高")
+    multi = len(info) > 1
+    out = []
+    for n, (_freq, _idx, chans) in enumerate(info, 1):
+        if want <= 1 or len(chans) <= want:
+            picks = list(range(len(chans)))[:max(want, 1)]
+        else:
+            picks = sorted(set(int(round(i * (len(chans) - 1) / float(want - 1)))
+                               for i in range(want)))
+        for j, i in enumerate(picks[:max(want, 1)]):
+            tag = labels[j] if j < len(labels) else str(j + 1)
+            out.append(("段%d%s" % (n, tag) if multi else tag, chans[i]))
+    return out
 
 
 def gsm_segment_start_mhz(seg):
@@ -163,6 +245,19 @@ def gsm_channel_positions(band_rec, want=3):
     segs.sort(key=lambda x: (x[0], x[1]))
     if not segs:
         return []
+    # 与 WCDMA 同规则：want<=3 时丢弃被外层段频率范围完全包含的重复段。
+    # GSM 现有多段频段（E/R/ER-GSM900）各段频率并不互相包含，不会被过滤；
+    # 这里统一实现，避免将来新增重叠段时漏处理。
+    if want <= 3 and len(segs) > 1:
+        ranges = []
+        for freq, _idx, lo, hi in segs:
+            if freq is None or freq == float("inf"):
+                ranges.append(None)
+            else:
+                ranges.append((freq, freq + (hi - lo) * 0.2))
+        drop = _contained_freq_segments(ranges)
+        if drop:
+            segs = [x for k, x in enumerate(segs) if k not in drop]
     labels = ("低", "中", "高")
     multi = len(segs) > 1
     out = []
@@ -182,23 +277,103 @@ def gsm_channel_positions(band_rec, want=3):
 
 
 def wcdma_all_channels(band_rec):
-    """展开 WCDMA 频段全部 DL UARFCN（values 段 + n_min..n_max step 段）。
+    """展开 WCDMA 频段全部 DL UARFCN，按**频率**由低到高，不做抽样/截断。
 
-    与 wcdma_channel_positions 不同：这是全信道枚举，不做任何抽样或截断，
-    每个频段一般几百个 UARFCN，体量可控。升序去重返回。
+    多段频段的 additional 段 UARFCN 数字小但频率与 general 段相近（B2
+    CH412 = 1932.4MHz < CH9662 = 1932.4MHz 同段起点），按数字升序会把
+    两个段拆成"低/中/高"时严重偏斜，全信道模式也按频率排序保持一致。
     """
     segs = (band_rec.get("uarfcn") or {}).get("dl", {}).get("segments") or []
-    out = set()
+    out = {}
     for seg in segs:
-        if seg.get("values"):
-            out.update(int(x) for x in seg["values"])
+        offs = 0.0
+        try:
+            offs = float(seg.get("f_offs") or 0)
+        except (TypeError, ValueError):
+            pass
+        for ch in wcdma_segment_channels(seg):
+            out[ch] = ch / 5.0 + offs
+    return sorted(out, key=lambda c: (out[c], c))
+
+
+def wcdma_channel_freq_mhz(band_key, uarfcn, direction="dl"):
+    """按频段表把 UARFCN 换算成中心频率 MHz（含段内 f_offs）。
+
+    TS 25.101：N = 5 × (f − f_offs)。B2/B4/B5 的 additional 段 f_offs
+    非 0，旧实现直接 N/5 会把 B2 CH412 算成 82.4MHz（实际 1932.4MHz）。
+    找不到段/频段时退回 N/5，保持旧行为不报错。
+    """
+    try:
+        n = int(uarfcn)
+    except (TypeError, ValueError):
+        return None
+    bands, _ = load_band_data(RAT_WCDMA)
+    rec = bands.get(str(band_key).lstrip("Bb")) or bands.get(str(band_key)) or {}
+    segs = ((rec.get("uarfcn") or {}).get(direction) or {}).get("segments") or []
+    for seg in segs:
+        chans = wcdma_segment_channels(seg)
+        if n not in chans:
             continue
+        try:
+            offs = float(seg.get("f_offs") or 0)
+        except (TypeError, ValueError):
+            offs = 0.0
+        return n / 5.0 + offs
+    return n / 5.0
+
+
+def wcdma_dl_to_ul_uarfcn(band_key, dl_uarfcn):
+    """按 3GPP 频段表把 DL UARFCN 换算成配对 UL UARFCN。
+
+    WCDMA FDD 的 UL/DL UARFCN 不同（B1 差 950、B8 差 225），不能直接拿
+    DL/5 当上行频率。bands.json 里每个频段的 DL/UL segments 一一对应，
+    找到 DL 所在段后用段内相对位置映射；TDD（如 B32 无 UL 段）返回 None。
+    """
+    if dl_uarfcn is None:
+        return None
+    try:
+        dl_n = int(dl_uarfcn)
+    except (TypeError, ValueError):
+        return None
+    bands, _ = load_band_data(RAT_WCDMA)
+    rec = bands.get(str(band_key).lstrip("Bb")) or bands.get(str(band_key)) or {}
+    dl_segs = ((rec.get("uarfcn") or {}).get("dl") or {}).get("segments") or []
+    ul_segs = ((rec.get("uarfcn") or {}).get("ul") or {}).get("segments") or []
+    for idx, seg in enumerate(dl_segs):
         lo, hi = int(seg.get("n_min", 0)), int(seg.get("n_max", 0))
-        step = int(seg.get("step") or 1)
-        if hi < lo or step <= 0:
+        if not (lo <= dl_n <= hi) or idx >= len(ul_segs):
             continue
-        out.update(range(lo, hi + 1, step))
-    return sorted(out)
+        useg = ul_segs[idx]
+        ul_lo, ul_hi = int(useg.get("n_min", 0)), int(useg.get("n_max", 0))
+        if ul_hi < ul_lo:
+            continue
+        ul_n = ul_lo + (dl_n - lo)
+        if ul_lo <= ul_n <= ul_hi:
+            return ul_n
+    # 兜底：按全段 n_min 偏移（单段频段与上面一致；多段越界时才走这里）
+    try:
+        dl_min = int((rec.get("uarfcn") or {}).get("dl", {}).get("n_min"))
+        ul_min = int((rec.get("uarfcn") or {}).get("ul", {}).get("n_min"))
+        ul_n = ul_min + (dl_n - dl_min)
+        return ul_n if ul_n > 0 else None
+    except (AttributeError, KeyError, TypeError, ValueError):
+        return None
+
+
+def wcdma_uarfcn_freq_mhz(uarfcn, band=None, direction="dl"):
+    """WCDMA UARFCN → 中心频率 MHz。
+
+    给了 band 时按 TS 25.101 的 N = 5 × (f − f_offs) 查段，additional 段
+    必须加 f_offs；不给 band 时退回旧口径 N/5（兼容老调用与自检）。
+    """
+    if uarfcn is None:
+        return None
+    if band is not None:
+        return wcdma_channel_freq_mhz(band, uarfcn, direction)
+    try:
+        return int(uarfcn) / 5.0
+    except (TypeError, ValueError):
+        return None
 
 
 def gsm_all_channels(band_rec):
@@ -793,7 +968,7 @@ class WcdmaProfile(object):
     与 LTE 的关键差异：
       · 信道 = UARFCN（无带宽选择，固定 3.84 MHz）
       · 小区需主扰码，RMC 固定 DL/UL 12.2 kbps
-      · 接收机指标 = BLER（FETC:WCDMa:SIGN:BER?），不是 EBLer:REL?
+      · 接收机指标 = BER（FETC:WCDMa:SIGN:BER? 第 1 结果），不是 EBLer:REL?
       · TX 结果从 MEV TRACe 树取 EVM / 频率误差 / 相位误差 / ACLR
     """
 
@@ -811,11 +986,12 @@ class WcdmaProfile(object):
         "evm": "EVM",
         "aclr": "ACLR",
         "freq": "频率误差",
-        "sensitivity": "灵敏度(BLER)",
+        "sensitivity": "灵敏度(BER)",
     }
-    # 灵敏度扫描的判据量名：报告里写成「BLER ≤ x%」，不是 LTE 的 Throughput(%)。
-    # 主流程用 100 - BLER 当等价 Throughput 比较，但给人看的列名/单位必须对得上制式。
-    sens_metric_label = "BLER"
+    # 灵敏度扫描的判据量名：TS 34.121-1 §6.2.5 参考灵敏度用 BER ≤ 0.001，
+    # 报告里必须写「BER ≤ x%」，不是 LTE 的 Throughput(%) 也不是 BLER。
+    # 主流程用 100 - BER 当等价 Throughput 比较，但列名/单位按制式。
+    sens_metric_label = "BER"
     # 下行电平列名（WCDMA 扫的是 CPICH 功率，不是 RS EPRE）
     sens_level_label = "CPICH Power(dBm)"
     # WCDMA 全部指标都在 MEV 一轮里取（无独立 SPEC 测量）
@@ -953,7 +1129,7 @@ class WcdmaProfile(object):
           · SPEC:AVER?（无 RELative 参数！WCDMA Multi Eval 不支持 RELative）
             返回 dBm 绝对值，0-based: Reliability, CarrierPower, ACLRminus2(-10MHz),
             ACLRminus1(-5MHz), ACLRplus1(+5MHz), ACLRplus2(+10MHz), OBW, ...
-            ACLR dBc = ACLR_dBm - CarrierPower_dBm
+            ACLR 报表口径 = CarrierPower_dBm - ACLR_dBm（正数 dB，越大越好，与 LTE 一致）
         """
         m = self.meas_root
         mod = "FETC:%s:MEV:MOD:AVER?" % m
@@ -980,7 +1156,7 @@ class WcdmaProfile(object):
     }
 
     # SPEC:AVER? 0-based index（CMW500 Operating Manual 2.0.10 Page 2081 实锤）
-    # 返回 dBm 绝对值，转 dBc = ACLR_dBm - CarrierPower_dBm
+    # 返回 dBm 绝对值，报表转「相对载波低多少 dB」= CarrierPower - ACLR_dBm
     SPEC_IDX = {
         "carrier": 1,     # CarrierPower (dBm)
         "aclr_utra2_lo": 2,   # -10MHz
@@ -1021,7 +1197,7 @@ class WcdmaProfile(object):
         """解析 WCDMA TX（完全对齐 CMW500 手册 0-based index）。
 
         MOD:AVER? → power/evm/freq/phase 标量（用 MOD_IDX）
-        SPEC:AVER? → aclr_* dBc 标量（先按 SPEC_IDX 取 dBm，减 CarrierPower）
+        SPEC:AVER? → aclr_* 正 dB 标量（CarrierPower_dBm - 邻道 dBm，与 LTE 同口径）
         同时保留原始串到 out["_mod_raw"]/out["_spec_raw"] 供 one_shot 注入 list。
         """
         out = {"reliability": "", "valid": False}
@@ -1066,7 +1242,9 @@ class WcdmaProfile(object):
                 if len(spec_parts) > idx:
                     dbm = _f(spec_parts[idx])
                     if dbm is not None and carrier is not None:
-                        out[key] = round(dbm - carrier, 1)   # dBc
+                        # 仪表返回邻道绝对 dBm；报表统一存「低多少 dB」的正数，
+                        # 与 LTE 的 ACLR 列（下限 30 dB，越大越好）一致。
+                        out[key] = round(carrier - dbm, 1)
                     else:
                         out[key] = None
 
@@ -1086,12 +1264,21 @@ class WcdmaProfile(object):
     def sens_power_commands(self, cfg, mode, power_min, band=""):
         p = self.sig_root
         if mode == "low":
+            # WCDMA 的 TPC:SET 不接受 MINPower（那是 LTE 树里的值，仪表回
+            # -141 Invalid character data；2026-12-08 144304.log 连报 5 次，
+            # 使 Pmin 档上行功率根本没设下去、TX 全 Rel=4）。参考工具 ASRrun
+            # 初始化就用 CLO;MODE A1S1;TPOW -20，全程只用该值与 ALL1。
             if power_min is not None:
-                return (["CONF:%s:UL:TPC:SET CLOsed" % p,              # [VERIFY]
-                         "CONF:%s:UL:TPC:CLT:SET %.1f" % (p, power_min)],  # [VERIFY]
+                return (["CONF:%s:UL:TPC:SET CLO;MODE A1S1;TPOW %.1f"
+                         % (p, power_min)],
                         "闭环目标 %.1f dBm" % power_min)
-            return (["CONF:%s:UL:TPC:SET MINPower" % p],                # [VERIFY]
-                    "MINPower（UE 最小发射功率）")
+            # Pmin 留空 = 协议最小输出功率：TS 34.121-1 §5.4.3 要求 UE
+            # 发射 < -49dBm（ normative < -50dBm）。CMW500 WCDMA 的 TPC 树
+            # 不接受 LTE 的 MINPower（-141），只能用 CLO 闭环目标；TPOW -50
+            # 即把闭环目标压到仪表下限，等价于最小功率工况。旧实现留空也发
+            # TPOW -20（-20dBm 是自定义低功率点，不是 Pmin），已修正。
+            return (["CONF:%s:UL:TPC:SET CLO;MODE A1S1;TPOW -50" % p],
+                    "闭环目标 -50 dBm（协议最小输出功率，TS34.121 §5.4.3）")
         return (["CONF:%s:UL:TPC:SET ALL1" % p], "ALL1（UE 最大发射功率）")
 
     def bler_commands(self, cfg, level):
@@ -1106,11 +1293,28 @@ class WcdmaProfile(object):
         不是 DL:CARR1:LEV:PCP（旧命令 -113）。
         """
         p = self.sig_root
+        # 统计深度：默认对齐参考工具（ASRrun 2026-12-07 WCDMA 日志灵敏度段
+        # 一直下发 CONF:WCDM:SIGN:BER:TBL 100，即约 2s/点；判据取 FETCh:BER?
+        # 的 Ber 字段、门限 0.1%，结果 0.0943%/0.0123% 判 PASS）。上一版按
+        # TS 34.121-1 附录 F（345 错误事件 ≈ 1150 块 / 22.9s）改成 1150，
+        # 单点慢 10 倍、整轮灵敏度扫描被拖垮，回退到参考工具口径。
+        # 需要严格按协议统计时把 wcdma_ber_tblocks 改回 1150 即可（无需改代码）。
+        try:
+            blocks = int(float(cfg.get("wcdma_ber_tblocks", 100) or 100))
+        except (TypeError, ValueError):
+            blocks = 100
+        blocks = max(1, min(50000, blocks))
+        try:
+            tmo = float(cfg.get("wcdma_ber_timeout", 10) or 10)
+        except (TypeError, ValueError):
+            tmo = 10.0
         return {
             # 设下行电平：参考 L370 CONF:WCDM:SIGN:RFSettings:CARRier1:COPower -103.0
             "set_level": "CONF:%s:RFSettings:CARRier1:COPower %.1f" % (p, level),
+            # WCDMA 无 subframes 概念，统计深度由 TBLocks 决定（走 scope 键下发）
+            "scope": "CONF:%s:BER:TBLocks %d" % (p, blocks),
             "subframes": "",
-            "timeout": "",
+            "timeout": "CONF:%s:BER:TOUT %.1f" % (p, tmo),
             "init": "INIT:%s:BER" % p,
             "state_q": "FETC:%s:BER:STAT:ALL?" % p,
             "fetch": "FETCh:WCDMa:SIGN:BER?",
@@ -1120,19 +1324,27 @@ class WcdmaProfile(object):
         """灵敏度测试前的 BER 配置（参考 ASRrun L355-356）。
 
         CONF:WCDM:SIGN:BER:PNR ON; SCON NONE   ← PN 开关 + 干扰关闭
-        CONF:WCDM:SIGN:BER:TBL 100              ← BLER 统计长度 100 subframes
+        TBLocks 由 bler_commands() 的 scope 键按 wcdma_ber_tblocks 下发
+        （默认 100 ≈ 2s/点，对齐参考工具；要严格按协议附录 F 的
+        345 错误事件则设 1150 块 / 22.9s）。
         """
         p = self.sig_root
         return [
             "CONF:%s:BER:PNR ON; SCON NONE" % p,
-            "CONF:%s:BER:TBL 100" % p,
         ]
 
     def parse_bler(self, resp):
         """解析 FETC:WCDMa:SIGN:BER? 的返回。
 
-        文档返回结构：Reliability, Ber, Bler, Dbler, LostTransBlocks, …
-        无效值通常返回 NAV / INV。宽容处理以便实测后微调字段顺序。
+        CMW500 手册 27.6.11 字段顺序：
+          Reliability, Ber, Bler, Dbler, LostTransBlocks,
+          Ult_Fci_Faults, Fdr, Pn_Discontinuity
+        TS 34.121-1 §6.2.5 参考灵敏度判据是 **Ber ≤ 0.001（0.1%）**，
+        所以判据量取 vals[0]（Ber），不是 Bler/Dbler。
+        真机实证：弱信号 `7,2.87E-2,1.0,1.0,...` Ber=2.87% 而 Bler=100%；
+        旧实现取 vals[1:3]=Bler，把 BER 判据换成了一个完全不同的量。
+
+        bler/ber_pct 两个键保留兼容（导出/自检按 profile 取 ber）。
         """
         parts = [x.strip() for x in str(resp or "").split(",")]
         if not parts:
@@ -1151,10 +1363,27 @@ class WcdmaProfile(object):
                 return None
 
         vals = [num(x) for x in parts[1:]]
-        bler = next((v for v in vals[1:3] if v is not None), None)  # Ber, Bler
-        if bler is None and vals:
-            bler = vals[0]
-        return {"bler": bler, "reliability": rel, "raw": str(resp or "")}
+        ber = vals[0] if vals else None          # Ber（协议判据量，0~100%）
+        bler = vals[1] if len(vals) > 1 else None  # 真实 Bler（仅诊断，不参与判定）
+        dbler = vals[2] if len(vals) > 2 else None
+        # 无 Ber（如响应只有可靠性+INV）时退回 Bler，避免空判据
+        metric = ber if ber is not None else bler
+        return {"ber": metric, "bler": bler, "ber_pct": metric,
+                "dbler": dbler, "reliability": rel, "raw": str(resp or "")}
+
+    def sens_lower_better(self):
+        """WCDMA 判据方向：BER 越小越好。"""
+        return True
+
+    def sens_ber_limit(self):
+        """WCDMA 参考灵敏度判据：BER ≤ 0.1%（TS 34.121-1 §6.2.5 / §6.2.2）。
+
+        附录 F 表 F.6.1.8 给出 TL=1.234 的测试容差，那是仪表判 PASS/FAIL
+        用的 test limit（0.1234%）；本工具按规范正文 minimum requirement
+        0.001 出报告；统计深度默认 100 块（≈2s/点，参考工具口径），
+        要严格按附录 F（345 错误事件）可把 wcdma_ber_tblocks 设为 1150。
+        """
+        return 0.1
 
     def conn_action_cmd(self):
         """WCDMA 建立连接：CSW 不是 PSW（参考工具实测用 CSW）。"""
@@ -1176,6 +1405,15 @@ class WcdmaProfile(object):
         """
         t = str(text or "").upper()
         return any(k in t for k in ("REG", "CEST", "CONN", "PAG"))
+
+    def state_cest(self, text):
+        """TX/BER 开测判据：只认 CEST，REG/PAG/CONN 都只是过渡态。
+
+        2026-12-08 142459.log 组合 4 切 B1→B8 后 CSW=PAG 就放行测量，
+        上行三次全 Reliability=4。conn_ready() 为「等待注册」放宽到接受
+        REG/PAG（ACT CONN 前置窗口），但测量前必须用本函数收紧到 CEST。
+        """
+        return "CEST" in str(text or "").upper()
 
     def state_ready(self, text):
         t = str(text or "").upper()
