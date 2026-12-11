@@ -3407,7 +3407,7 @@ CONFIG_DEFAULTS = {
     # 停止/暂停/崩溃时的 *_partial 由 _export_partial 直接落盘，不受此限制。
     "partial_txt_every": "5",
     "partial_txt_interval": "120",
-    # 快照 xlsx 里是否生成「灵敏度图示」：开着才能在异常关闭后立刻看曲线；
+    # 快照 xlsx 里是否生成「灵敏度Chart」：开着才能在异常关闭后立刻看曲线；
     # 关掉可省 0.3~0.5s/次（12 张图重建），不影响第一次正式导出。
     "partial_charts": True,
     "psu_channel": "P6V", "psu_voltage": "3.800", "psu_readv": True,
@@ -10881,7 +10881,9 @@ def xlsx_polish(ws, center=True, min_width=6, max_width=40):
         ws.row_dimensions[1].height = 15 * lines + 2
 
 
-RESULT_SHEET_ORDER = ("测试配置", "灵敏度探底", "测试结果", "灵敏度图示")
+RESULT_SHEET_ORDER = ("测试配置", "灵敏度探底", "测试结果")
+CHART_SHEET_ORDER = ("PowerChart", "ACLRChart", "EVMChart", "FreqErrChart",
+                     "PhaseErrChart", "灵敏度Chart", "开关谱Chart", "调制谱Chart")
 
 
 def combo_label_parts(label):
@@ -11109,17 +11111,17 @@ def write_orfs_sheets(wb, spec_items):
 
 
 def _apply_sheet_order(wb, band_sheets=None):
-    """页签顺序：测试配置 / 灵敏度探底 / 测试结果 / <频段> / 灵敏度图示。
+    """页签顺序：测试配置/灵敏度探底/测试结果/<频段>/各指标Chart/Chart标签。
 
-    按频段拆出的结果页紧跟总表，其余页签（含隐藏的图示标签）排在后面。
-
-    分 band 页直接用 band 名做页签名（不再带"结果_"前缀），所以这里不能再靠
-    前缀识别，改为「不属于已知固定页」即视为分 band 页；调用方也可显式传入
-    band_sheets 精确指定。
+    按频段拆出的结果页紧跟总表；各指标Chart页按固定顺序排在 band 页之后，
+    隐藏辅助页「Chart标签」最后。band 页用 band 名命名，因此「不属于已知
+    固定页」即视为 band 页；调用方可显式传 band_sheets 精确指定。
     """
     by_name = {ws.title: ws for ws in wb.worksheets}
+    _known = (set(RESULT_SHEET_ORDER) | set(CHART_SHEET_ORDER)
+              | {CHART_LABEL_SHEET, "开关谱", "调制谱",
+                 "结果Chart", "灵敏度图表", "灵敏度图表数据"})
     if band_sheets is None:
-        _known = set(RESULT_SHEET_ORDER) | {"图示标签", "开关谱", "调制谱"}
         band_sheets = [ws.title for ws in wb.worksheets if ws.title not in _known]
     head = []
     for n in RESULT_SHEET_ORDER:
@@ -11127,18 +11129,20 @@ def _apply_sheet_order(wb, band_sheets=None):
             head.append(by_name[n])
         if n == "测试结果":
             head.extend(by_name[t] for t in band_sheets if t in by_name)
+    for n in CHART_SHEET_ORDER:
+        if n in by_name:
+            head.append(by_name[n])
+    if CHART_LABEL_SHEET in by_name:
+        head.append(by_name[CHART_LABEL_SHEET])
     rest = [ws for ws in wb.worksheets if ws not in head]
     wb._sheets = head + rest
     if wb.worksheets:
-        # 打开文件默认停在「测试结果」：这张表才是用户真正要看的，
-        # 「测试配置」只是留档。找不到该页（如快照只出两页）时退回第一页。
         try:
             wb.active = wb.sheetnames.index("测试结果")
         except ValueError:
             wb.active = 0
 
-
-CHART_LABEL_SHEET = "图示标签"      # 隐藏辅助页：只存「要显示的横轴标签」
+CHART_LABEL_SHEET = "Chart标签"      # 隐藏辅助页：只存「要显示的横轴标签」
 
 
 def _chart_label_positions(n, intervals=12):
@@ -11169,31 +11173,40 @@ def _chart_label_positions(n, intervals=12):
     return pos
 
 
-def _add_sensitivity_charts(wb, ws=None, exp_headers=None):
-    """新增「灵敏度图示」页：一行 2 张图，每个频段（GSM）/(Band,BW)（LTE/WCDMA）一张。
+def _add_metric_charts(wb, ws=None, exp_headers=None):
+    """各指标独立Chart页：每指标一页，页内图表紧凑网格排列。
 
-    数据来自「测试结果」页；构建一个隐藏辅助数据页，把每张图的 x（信道）与
-    各条 y 曲线（limit + 各 PCL/各功率档）重排成连续块，图表引用这些块。
-    之所以不再直接引用结果表的连续行区间：GSM 同一频段会有多个 PCL，每个 PCL
-    又各有低/中/高信道（组合顺序 = for pcl: for channel），旧逻辑把整个区间
-    画成一条 "Sens" 线，x 轴上 CH128 重复出现、不同功率档混在一起看不出差别。
-    现在每个 PCL 单独一条曲线，x 轴是该频段的信道集，直观对比各功率档。
-
-    辅助页每张图占一个「列块」：第 1 行是块标题，第 2 行是各 series 名，
-    第 3 行起每行一个 x 点（A 列=信道标签，其后每列一条 y 曲线）。
+    - PowerChart / ACLRChart / EVMChart / FreqErrChart / PhaseErrChart / 灵敏度Chart
+    - ACLR 一页内每个 band（按带宽拆组）出 3 张子图（E-UTRA1 / UTRA1 / UTRA2；
+      WCDMA 无 E-UTRA1 自动跳过）；band 之间纵向换行，每张子图含 L/R 两条
+      曲线（逐功率档）+ limit。
+    - 其它指标每 band 只有一张图：同 band 不同带宽合并到同一张图，横轴按
+      带宽数值从小到大、带宽内按信道顺序排列（标签带带宽前缀）。图表按
+      横向 2（band 少）/3（band 多）张换行，减少上下滚动。
+    - limit 线只在数值变化处（如各带宽 REFSENS 不同）标注对应的纵坐标值，
+      与具体信道无关。横向步长 10 列、纵向步长 18 行。
+    数据来自「测试结果」页，重排进隐藏辅助页的列块，图表引用这些块。
     """
     from openpyxl.chart import LineChart, Reference, Series
+    from openpyxl.chart.data_source import AxDataSource, StrRef
     from openpyxl.chart.shapes import GraphicalProperties
     from openpyxl.chart.text import RichText
+    from openpyxl.chart.label import DataLabelList, DataLabel
     from openpyxl.drawing.line import LineProperties
     from openpyxl.drawing.text import (Paragraph, ParagraphProperties,
                                        CharacterProperties, RichTextProperties)
     from openpyxl.utils import get_column_letter
     import math
 
-    for _old in ("灵敏度图示", "结果图示", "灵敏度图表", "灵敏度图表数据",
-                 CHART_LABEL_SHEET):
-        if _old in wb.sheetnames:   # 旧版增强文件重新增强时先清掉旧图表页
+    # 旧版中文页名也要清理（老报告里已有「灵敏度图示/图示标签」等），
+    # 否则改成英文页名后旧页残留、出现中英两套图示页。
+    _old_cn_pages = ("灵敏度图示", "结果图示", "图示标签", "灵敏度图表",
+                     "灵敏度图表数据", "Power图示", "ACLR图示", "EVM图示",
+                     "FreqErr图示", "PhaseErr图示", "开关谱图示", "调制谱图示")
+    chart_pages = ("灵敏度Chart", "结果Chart", "灵敏度图表", "灵敏度图表数据",
+                   CHART_LABEL_SHEET) + CHART_SHEET_ORDER + _old_cn_pages
+    for _old in chart_pages:
+        if _old in wb.sheetnames:
             del wb[_old]
     if ws is None:
         ws = wb["测试结果"] if "测试结果" in wb.sheetnames else None
@@ -11201,197 +11214,551 @@ def _add_sensitivity_charts(wb, ws=None, exp_headers=None):
         return
     headers = exp_headers or [c.value for c in ws[1]]
 
-    def header_idx(*names):
-        for i, h in enumerate(headers, 1):
-            n = str(h or "").replace("\n", "").replace(" ", "")
-            for name in names:
-                if n.startswith(name):
-                    return i
-        return None
-
-    lim_i = header_idx("Senslimit", "灵敏度FullBW", "大功率灵敏度")
-    # 灵敏度列按场景后缀动态识别：LTE 的 @Pmax/@Pmin、GSM 的 @PCLmax/@PCLmin、
-    # 老版无后缀的 Sens。每条列就是一根独立曲线。
-    sens_cols = []
-    for i, h in enumerate(headers, 1):
+    def _head_parts(h):
         n = str(h or "").replace("\n", "").replace(" ", "")
         core = re.sub(r"\(.*\)$", "", n)
         m = _SCEN_SUFFIX_RE.match(core)
-        # GSM 表头是 Sens@PCLmax，正则 group(1)="Sens"、group(2)="PCLmax"，
-        # 图例直接用 PCLmax，不再额外补 "@"。
-        if m and m.group(1).split("@")[0] == "Sens":
-            sens_cols.append((i, m.group(2)))
-        elif core == "Sens":
-            sens_cols.append((i, "Sens"))
-    # 信道列表头随勾选变化（UL Channel / DL Channel / UL/DL Channel），
-    # 逐个匹配；频率列是第 4 列，这里必须优先命中信道列。
-    ch_i = header_idx("UL/DLChannel", "ULChannel", "DLChannel", "信道") or 3
-    pcl_i = header_idx("PCL") if _is_gsm_sheet(headers) else None
-    if not (lim_i or sens_cols):
-        return
+        if m:
+            return m.group(1), m.group(2)
+        return core, ""
 
-    # 结果表按 combo 顺序写入。分组 key：GSM 只看频段（带宽固定 200kHz），
-    # 其余制式看 (Band,BW)。组内按行顺序保留，后面再按 PCL/功率档拆曲线。
-    groups = []          # [(key, first, last)]
-    cur_key, first = None, None
-    for r in range(2, ws.max_row + 1):
-        band = str(ws.cell(row=r, column=1).value or "").strip()
-        bw = str(ws.cell(row=r, column=2).value or "").strip()
-        key = band if pcl_i else (band, bw)
-        if key != cur_key:
-            if cur_key is not None:
-                groups.append((cur_key, first, r - 1))
-            cur_key, first = key, r
-    if cur_key is not None:
-        groups.append((cur_key, first, ws.max_row))
+    parsed = [_head_parts(h) for h in headers]
+    ch_i = 3
+    bw_i = 2
+    for i, (core, _sc) in enumerate(parsed, 1):
+        if core in ("UL/DLChannel", "ULChannel", "DLChannel", "信道"):
+            ch_i = i
+            break
+        if core in ("BW", "Bandwidth", "带宽"):
+            bw_i = i
 
-    ws_chart = wb.create_sheet("灵敏度图示")
+    def _bw_sort_key(text):
+        """带宽从左到右：'5MHz'/'B050' 按数值升序，无数字排最后。"""
+        s = str(text or "").strip()
+        m = re.search(r"(\d+(?:\.\d+)?)", s)
+        return (float(m.group(1)) if m else 1e12, s)
+
+    # 配置快照：WCDMA 旧报告没有 ACLR Limit 列，从「测试配置」回读 aclr_lim
+    cfg_snapshot = {}
+    if "测试配置" in wb.sheetnames:
+        for row in wb["测试配置"].iter_rows(min_row=2, max_col=2, values_only=True):
+            if row and row[0] is not None:
+                cfg_snapshot[str(row[0]).strip()] = row[1]
+
+    def _to_float(v):
+        try:
+            return float(v)
+        except (TypeError, ValueError):
+            return None
+
+    # 制式按带宽取值识别：200k=GSM、3.84=WCDMA、其它=LTE（含旧 B100 记法）
+    _bw_seen = {str(ws.cell(row=r, column=bw_i).value or "").strip()
+                for r in range(2, min(ws.max_row, 40) + 1)}
+    rat = ("GSM" if any("200k" in b for b in _bw_seen) else
+           "WCDMA" if any("3.84" in b for b in _bw_seen) else "LTE")
+    aclr_lim_num = _to_float(cfg_snapshot.get("aclr_lim"))
+
+    def _lte_power_tol(p):
+        """TS 36.101 表 6.2.1-1：配置功率越低容差越宽（正常条件）。"""
+        if p >= 23:
+            return 2.0
+        if p >= 22:
+            return 2.5
+        if p >= 21:
+            return 3.0
+        if p >= 20:
+            return 3.5
+        if p >= 19:
+            return 4.0
+        if p >= 18:
+            return 4.5
+        if p >= 13:
+            return 5.0
+        if p >= 8:
+            return 6.0
+        return 7.0
+
+    def _power_limit_spec(series_name, band):
+        """返回 (标称功率, 上限余量, 下限余量)；None=该曲线无协议口径。"""
+        nm = str(series_name or "")
+        if rat == "LTE":
+            if nm == "Pmax":
+                return 23.0, 2.0, 2.0      # TS 36.101 §6.2.1
+            m = re.search(r"(-?\d+(?:\.\d+)?)dBm", nm, re.I)
+            if m:
+                p = float(m.group(1))
+                t = _lte_power_tol(p)
+                return p, t, t
+        elif rat == "WCDMA":
+            if nm == "Pmax":
+                return 24.0, 1.0, 3.0      # TS 34.121-1 表 5.2.1，Power Class 3
+        else:
+            # TS 45.005 表 4.1-1：900 族 Class4 33dBm / 1800 族 Class1 30dBm，±2dB
+            nominal = 33.0 if any(k in str(band).upper()
+                                  for k in ("850", "900")) else 30.0
+            return nominal, 2.0, 2.0
+        return None
+
+    families = (
+        ("PowerChart", (("Power", ("Power",), None),)),
+        ("ACLRChart", (("E-UTRA1", ("E-UTRA1-L", "E-UTRA1-R"), "ACLRLimit"),
+                      ("UTRA1", ("UTRA1-L", "UTRA1-R"), "ACLRLimit"),
+                      ("UTRA2", ("UTRA2-L", "UTRA2-R"), "ACLRLimit"))),
+        ("EVMChart", (("EVM RMS", ("EVMRMS",), "EVMLimit"),)),
+        ("FreqErrChart", (("FreqErr", ("FreqError", "FreqErr"), "FreqErrLimit"),)),
+        ("PhaseErrChart", (("PhaseErr", ("PhaseErr",), None),)),
+        ("灵敏度Chart", (("Sens", ("Sens",), "Senslimit"),)),
+    )
+
+    def _make_groups(by_bw):
+        """ACLR 按 (band,BW) 拆组；其它页只按 band，带宽合并到同一张图。"""
+        out = []
+        cur_key, first = None, None
+        for r in range(2, ws.max_row + 1):
+            band = str(ws.cell(row=r, column=1).value or "").strip()
+            bw = str(ws.cell(row=r, column=bw_i).value or "").strip()
+            key = (band, bw) if by_bw else band
+            if key != cur_key:
+                if cur_key is not None:
+                    out.append((cur_key, first, r - 1))
+                cur_key, first = key, r
+        if cur_key is not None:
+            out.append((cur_key, first, ws.max_row))
+        return out
+
     ws_lab = wb.create_sheet(CHART_LABEL_SHEET)
     ws_lab.sheet_state = "hidden"
+    block = [0]
+    chart_w, chart_h = 14, 8
+    # 横向留 1 列；纵向图高 8cm 含标题/图例在 Excel 里实占约 16 行，
+    # v_step=16 贴住、17 仍嫌挤，按用户反馈加大到 19（留 3 行空隙）。
+    h_step, v_step = 9, 19
+    # 指标曲线配色：红/蓝/紫/粉/青/橙，全部避开 limit 的绿色（00B050），
+    # 且彼此色相差大，多曲线叠加仍能分辨（用户 2026-12-11 要求）。
+    colors = ("C00000", "1F77B4", "9467BD", "E377C2", "17A2B8", "ED7D31")
+    axis_line = GraphicalProperties(ln=LineProperties(solidFill="808080", w=6350))
+    small = CharacterProperties(sz=800)
+    tiny = CharacterProperties(sz=700)
 
-    chart_w, chart_h = 15, 10
-    for key, first, last in groups:
-        if last < first:
+    for sheet_name, subgroups in families:
+        usable = False
+        for _sub, cores, lim_core in subgroups:
+            if (lim_core and any(c == lim_core for c, _s in parsed)) or \
+                    any(c in cores for c, _s in parsed):
+                usable = True
+        if not usable:
             continue
-        # 收集每条曲线的 (分段名, 值) 与 x（信道）。分段名 = PCL 号（GSM）
-        # 或功率档列名（LTE/WCDMA）；无分段信息时统一归到 "Sens"。
-        xs = []
-        series_data = []     # [(name, color, {x: value})]
-        colors = ("C00000", "1F77B4", "2CA02C", "9467BD", "E377C2", "8C564B")
-        seen = {}
-        for r in range(first, last + 1):
-            x = ws.cell(row=r, column=ch_i).value
-            x = "" if x is None else str(x).strip()
-            if x and x not in xs:
-                xs.append(x)
-            if pcl_i:
-                seg = "PCL%s" % str(ws.cell(row=r, column=pcl_i).value or "").strip()
-            else:
-                seg = None
-            for j, (col, sname) in enumerate(sens_cols):
-                v = ws.cell(row=r, column=col).value
-                if v in (None, ""):
-                    continue
-                try:
-                    v = float(v)
-                except (TypeError, ValueError):
-                    continue
-                name = seg if seg else sname
-                if name not in seen:
-                    seen[name] = (colors[len(seen) % len(colors)], {})
-                seen[name][1][x] = v
-        # limit：GSM 结果表有 Sens limit 列，取每个 x 上非空的第一个值；
-        # 若不同 PCL limit 不同则各 PCL 自己那条线会带 limit——这里按 x 取首个。
-        if lim_i:
-            lim_by_x = {}
+        ws_chart = wb.create_sheet(sheet_name)
+        is_aclr = sheet_name == "ACLRChart"
+        groups = _make_groups(is_aclr)
+        # 每 band 一张图的页面横向排 2（band 少）/3（band 多）张，少上下拉；
+        # ACLR 每 band 有 2~3 张子图，仍按 band 纵向换行、子图横向排列。
+        cols_per_row = 3 if (is_aclr or len(groups) > 4) else 2
+        for band_idx, (key, first, last) in enumerate(groups):
+            aclr_added = [0]   # 无 E-UTRA 的子图跳过后，后续子图左移补空
+            bw_vals = []
             for r in range(first, last + 1):
-                x = ws.cell(row=r, column=ch_i).value
-                x = "" if x is None else str(x).strip()
-                v = ws.cell(row=r, column=lim_i).value
-                if v not in (None, ""):
-                    try:
-                        lim_by_x.setdefault(x, float(v))
-                    except (TypeError, ValueError):
-                        pass
-            if lim_by_x:
-                seen["limit"] = ("00B050", lim_by_x)
-        if not xs or not seen:
-            continue
+                bw = str(ws.cell(row=r, column=bw_i).value or "").strip()
+                if bw and bw not in bw_vals:
+                    bw_vals.append(bw)
+            multi_bw = (not is_aclr) and len(bw_vals) > 1
 
-        # 统一 x 顺序：优先保持出现顺序（低/中/高），limit/各曲线缺的点留空。
-        for name, (color, by_x) in seen.items():
-            series_data.append((name, color, [by_x.get(x) for x in xs]))
-        _show = set(_chart_label_positions(len(xs)))
-        _maxlen = max([len(x) for x in xs] or [0])
-        vals = [v for _n, _c, col in series_data for v in col if v is not None]
-        if not vals:
-            continue
-        pad = max(1.0, (max(vals) - min(vals)) * 0.10)
-        ymin = math.floor(min(vals) - pad)
-        ymax = math.ceil(max(vals) + pad)
+            def _x_label(r):
+                """非 ACLR 页面多带宽时，横轴标签加带宽前缀（同信道不同带宽不撞）。
 
-        # 辅助页块：列块序号 = 已加图表数。每块占 1 + len(series) 列。
-        _n = len(ws_chart._charts)
-        _base = 1 + _n * 12          # 每图最多 10 条曲线 + 标签列，留 12 列间隔
-        _lab_col = _base
-        ws_lab.cell(row=1, column=_lab_col, value=" ".join(
-            str(t) for t in (key if isinstance(key, tuple) else (key,))))
-        ws_lab.cell(row=2, column=_lab_col, value="信道")
-        for i, x in enumerate(xs):
-            ws_lab.cell(row=3 + i, column=_lab_col,
-                        value=x if i in _show else " ")
-        for j, (name, _color, colvals) in enumerate(series_data, 1):
-            ws_lab.cell(row=2, column=_lab_col + j, value=name)
-            for i, v in enumerate(colvals):
-                if v is not None:
-                    ws_lab.cell(row=3 + i, column=_lab_col + j, value=v)
-        ws_lab.column_dimensions[get_column_letter(_lab_col)].width = 14
+                信道对 'CH4132 / CH4357' 压缩成 'CH4132/4357'：省掉 4 个字符，
+                斜排时图内放得下更多标签，避免尾部信道被 Excel 自动隐藏。
+                """
+                x = str(ws.cell(row=r, column=ch_i).value or "").strip()
+                x = re.sub(r"\s*/\s*", "/", x)
+                if not multi_bw:
+                    return x
+                bw = str(ws.cell(row=r, column=bw_i).value or "").strip()
+                return ("%s %s" % (bw, x)).strip()
 
-        chart = LineChart()
-        chart.title = " ".join(str(t) for t in
-                               (key if isinstance(key, tuple) else (key,)))
-        chart.style = 13
-        chart.visible_cells_only = False
-        chart.legend.position = "b"
-        chart.legend.overlay = False
-        chart.x_axis.title = None
-        chart.y_axis.title = None
-        chart.y_axis.scaling.min = ymin
-        chart.y_axis.scaling.max = ymax
-        chart.y_axis.majorUnit = 1 if (ymax - ymin) <= 12 else 2
-        chart.width, chart.height = chart_w, chart_h
-        chart.x_axis.majorGridlines = None
-        chart.y_axis.majorGridlines = None
-        chart.x_axis.axPos = "b"
-        chart.y_axis.axPos = "l"
-        chart.x_axis.crosses = "min"
-        chart.x_axis.delete = False
-        chart.y_axis.delete = False
-        chart.x_axis.tickLblPos = "nextTo"
-        chart.y_axis.tickLblPos = "nextTo"
-        chart.x_axis.majorTickMark = "out"
-        chart.y_axis.majorTickMark = "out"
-        chart.x_axis.tickLblSkip = 1
-        _small = CharacterProperties(sz=800)
-        chart.y_axis.txPr = RichText(
-            p=[Paragraph(pPr=ParagraphProperties(defRPr=_small),
-                         endParaRPr=_small)])
-        _tiny = CharacterProperties(sz=700)
-        _rot = len(_show) * _maxlen > 55
-        _body = RichTextProperties(rot=-2700000) if _rot else None
-        chart.x_axis.txPr = RichText(
-            bodyPr=_body,
-            p=[Paragraph(pPr=ParagraphProperties(defRPr=_tiny),
-                         endParaRPr=_tiny)])
-        axis_line = GraphicalProperties(ln=LineProperties(solidFill="808080",
-                                                          w=6350))
-        chart.x_axis.spPr = axis_line
-        chart.y_axis.spPr = axis_line
-        chart.x_axis.majorTickMark = "none"
-        for j, (name, color, _colvals) in enumerate(series_data, 1):
-            # 数值必须只引用第 3 行起的数据区：第 2 行是 series 名称（文本）。
-            # 若从 min_row=2 开始，val 范围比 cat（A3:A{2+n}）多一格，Excel
-            # 渲染时数据整体错位一格 → 曲线从 CH190 才开始、CH128 处出现
-            # 竖直陡降，且图例名字被当成 0 值（2026-12-09 截图实证）。
-            # 图例名已由 title=name 显式给出，辅助页第 2 行仅作人工核对。
-            s = Series(Reference(ws_lab, min_col=_lab_col + j, min_row=3,
-                                 max_row=2 + len(xs)), title=name)
-            s.marker.symbol = "none"
-            s.graphicalProperties.line.solidFill = color
-            s.graphicalProperties.line.width = 13000
-            s.smooth = False
-            chart.series.append(s)
-        chart.set_categories(Reference(ws_lab, min_col=_lab_col, min_row=3,
-                                       max_row=2 + len(xs)))
-        if not chart.series:
-            continue
-        # 一行 2 张图：15cm 宽约 9 列 + 1 列空白 → 间隔 10 列；
-        # 10cm 高 ≈ 19 行，但 Excel 里标题/图例还要占空间，21 行会紧贴，
-        # 上下两行图挨到一起 —— 加大到 27 行留出明显间隔。
-        anchor = "%s%d" % (get_column_letter(1 + (_n % 2) * 10),
-                           1 + (_n // 2) * 27)
-        ws_chart.add_chart(chart, anchor)
+            # 带宽按数值从小到大，带宽内保留原始信道顺序
+            xs = []
+            for bw in (sorted(bw_vals, key=_bw_sort_key) if multi_bw else [""]):
+                for r in range(first, last + 1):
+                    if multi_bw and \
+                            str(ws.cell(row=r, column=bw_i).value or "").strip() != bw:
+                        continue
+                    x = _x_label(r)
+                    if x and x not in xs:
+                        xs.append(x)
+            if not xs:
+                continue
+            for sub_idx, (sub_title, cores, lim_core) in enumerate(subgroups):
+                # WCDMA 没有 E-UTRA 邻道列：整组跳过，不能只靠 limit 造空图
+                if not any(c in cores for c, _s in parsed):
+                    continue
+                seen = {}
+                limit_run_idx = []   # limit 数值变化处（各带宽不同）标注纵坐标
+                # limit：绿线，取每个 x 上首个非空 limit 值。WCDMA 旧报告
+                # 结果页没有 ACLR Limit 列，从「测试配置」的 aclr_lim 补线。
+                _aclr_synth = (sheet_name == "ACLRChart" and rat == "WCDMA"
+                               and aclr_lim_num is not None)
+                if lim_core or _aclr_synth:
+                    lim_cols = [i for i, (c, _s) in enumerate(parsed, 1)
+                                if c == lim_core]
+                    lim_by_x = {}
+                    if lim_cols:
+                        for r in range(first, last + 1):
+                            x = _x_label(r)
+                            for lc in lim_cols:
+                                v = ws.cell(row=r, column=lc).value
+                                if v not in (None, ""):
+                                    try:
+                                        lim_by_x.setdefault(x, float(v))
+                                    except (TypeError, ValueError):
+                                        pass
+                                    break
+                    if lim_by_x:
+                        limit_vals = [lim_by_x.get(x) for x in xs]
+                        seen["limit"] = ("00B050", limit_vals)
+                        # 一条 limit 线上只在数值变化的位置标一次纵坐标，
+                        # 与信道无关：带宽不同（如灵敏度 5/10/15/20MHz）
+                        # 时每段各标一次，避免整条线重复同一个数字。
+                        prev = object()
+                        for xi, lv in enumerate(limit_vals):
+                            if lv is None:
+                                prev = object()
+                                continue
+                            if lv != prev:
+                                limit_run_idx.append(xi)
+                                prev = lv
+                    elif _aclr_synth:
+                        seen["limit"] = ("00B050", [aclr_lim_num] * len(xs))
+                        limit_run_idx = [0]
+                # 数据列：每个匹配列按场景名成一条曲线
+                for i, (core, scen) in enumerate(parsed, 1):
+                    if core not in cores:
+                        continue
+                    vals = {}
+                    for r in range(first, last + 1):
+                        x = _x_label(r)
+                        v = ws.cell(row=r, column=i).value
+                        if v in (None, ""):
+                            continue
+                        try:
+                            vals[x] = float(v)
+                        except (TypeError, ValueError):
+                            continue
+                    if not vals:
+                        continue
+                    if sheet_name == "ACLRChart":
+                        # 显示完整邻道列名（E-UTRA1-L / UTRA1-R ...），不要只留
+                        # 末尾的 L/R —— 裸 L/R 离开标题无法判断是哪个邻道，容易
+                        # 被误解（用户 2026-12-11 要求）。
+                        name = "%s@%s" % (core, scen) if scen else core
+                    else:
+                        name = scen or core
+                    if name not in seen:
+                        seen[name] = (colors[len(seen) % len(colors)], [None] * len(xs))
+                    colvals = seen[name][1]
+                    for xi, x in enumerate(xs):
+                        if x in vals:
+                            colvals[xi] = vals[x]
+                # Power 页按协议补上/下限两条参考线（各制式口径见
+                # _power_limit_spec）。只给能确定标称功率的曲线补，避免
+                # 用 Pmax 限值去套 Pmin/自定义档。
+                if sheet_name == "PowerChart":
+                    _band = key[0] if isinstance(key, tuple) else key
+                    for _nm in list(seen.keys()):
+                        if _nm == "limit":
+                            continue
+                        _spec = _power_limit_spec(_nm, _band)
+                        if not _spec:
+                            continue
+                        _nom, _up, _dn = _spec
+                        # 功率上限/下限同属参考线，统一用 limit 绿（用户要求）
+                        seen["%s上限" % _nm] = ("00B050", [_nom + _up] * len(xs))
+                        seen["%s下限" % _nm] = ("00B050", [_nom - _dn] * len(xs))
+                series_data = [(n, c, v) for n, (c, v) in seen.items()]
+                if not series_data:
+                    continue
+                vals_flat = [v for _n, _c, col in series_data for v in col if v is not None]
+                if not vals_flat:
+                    continue
+                # 纵轴自适应：不写 scaling.min/max 与 majorUnit，由 Excel 按
+                # 本图所有曲线（含 limit 线）的实际数据自动缩放刻度。不同量级
+                # 指标（灵敏度 -110dBm / EVM 几% / 频差几十 Hz）各自合适。
 
+                base = 1 + block[0] * 12
+                block[0] += 1
+                lab_col = base
+                key_parts = list(key if isinstance(key, tuple) else (key,))
+                # GSM/WCDMA 带宽固定，所有页标题都不带带宽（避免重叠）；
+                # LTE 单带宽保留带宽，多带宽合并时带宽写在横轴标签里。
+                if rat in ("GSM", "WCDMA"):
+                    key_parts = [p for p in key_parts
+                                 if str(p).strip() not in bw_vals]
+                elif not is_aclr and not multi_bw and bw_vals:
+                    key_parts = key_parts + [bw_vals[0]]
+                full_title = " ".join(str(t) for t in key_parts +
+                                      ([sub_title] if sub_title else []))
+                maxlen = max([len(x) for x in xs] or [0])
+                if multi_bw:
+                    # 多带宽图必须把每个带宽的 3 个信道全部标出来，不能抽稀
+                    show = set(range(len(xs)))
+                else:
+                    # 首尾信道必须显示，中间按等距抽稀（用户 2026-12-11 要求）。
+                    # 标签斜排后水平投影变小，密度可放宽，避免中间只剩零星几个。
+                    cap = max(3, int(96 / max(1, maxlen)))
+                    show = (set(_chart_label_positions(len(xs), cap))
+                            if len(xs) > 2 else set(range(len(xs))))
+                    show.add(0)
+                    show.add(len(xs) - 1)
+                ws_lab.cell(row=1, column=lab_col, value=full_title)
+                ws_lab.cell(row=2, column=lab_col, value="信道")
+                # 每个类别单元格都写真实信道：Excel 折线图悬停提示（tooltip）
+                # 的「类别」取自这些单元格，留空会让该点悬停时看不到信道。
+                # 横轴标签密度改由 x_axis.tickLblSkip 控制（见下方），不再靠
+                # 留空抽稀；之前填 " " 空格还会被 Excel 当有效标签误抽稀。
+                for i, x in enumerate(xs):
+                    ws_lab.cell(row=3 + i, column=lab_col, value=x)
+                # 由期望显示的标签数换算 tickLblSkip（Excel「隔 N 个标签画一个」）。
+                # 尽量取能整除 (n-1) 的步长，保证首/末信道都落在显示的标签上。
+                _n_pts = len(xs)
+                _want = len(show)
+                _step = max(1, int(round((_n_pts - 1) / float(max(1, _want - 1))))) \
+                    if _n_pts > 1 else 1
+                if _n_pts > 1:
+                    _best = _step
+                    for _d in range(max(1, _step - 4), _step + 5):
+                        if (_n_pts - 1) % _d == 0 and abs(_d - _step) < abs(_best - _step):
+                            _best = _d
+                    _step = _best
+                # Excel 要求 tickLblSkip >= 1；写 0 会让 Excel 判定图表损坏，
+                # 打开时删除所有 drawing（绘图形状）并弹「修复」提示。
+                chart_tick_skip = max(1, _step - 1)
+                for j, (name, _color, colvals) in enumerate(series_data, 1):
+                    ws_lab.cell(row=2, column=lab_col + j, value=name)
+                    for i, v in enumerate(colvals):
+                        if v is not None:
+                            ws_lab.cell(row=3 + i, column=lab_col + j, value=v)
+                ws_lab.column_dimensions[get_column_letter(lab_col)].width = 24
+
+                chart = LineChart()
+                chart.title = full_title
+                chart.style = 13
+                chart.visible_cells_only = False
+                chart.legend.position = "b"
+                chart.legend.overlay = False
+                chart.x_axis.title = None
+                chart.y_axis.title = None
+                # 纵轴自适应：保留 openpyxl 默认（不设 min/max/majorUnit）。
+                chart.width, chart.height = chart_w, chart_h
+                chart.x_axis.majorGridlines = None
+                chart.y_axis.majorGridlines = None
+                chart.x_axis.axPos = "b"
+                chart.y_axis.axPos = "l"
+                chart.x_axis.crosses = "min"
+                chart.x_axis.delete = False
+                chart.y_axis.delete = False
+                chart.x_axis.tickLblPos = "nextTo"
+                chart.y_axis.tickLblPos = "nextTo"
+                chart.x_axis.majorTickMark = "out"
+                chart.y_axis.majorTickMark = "out"
+                # 横轴标签抽稀：类别单元格已全部填真实信道（供悬停提示读取），
+                # 这里靠 tickLblSkip 控制实际画出的标签数量，避免密成黑条。
+                chart.x_axis.tickLblSkip = chart_tick_skip
+                chart.y_axis.txPr = RichText(
+                    p=[Paragraph(pPr=ParagraphProperties(defRPr=small),
+                                 endParaRPr=small)])
+                # 横轴标签斜着显示（用户 2026-12-11 要求）：长标签斜排不重叠，
+                # 首尾信道必含、中间靠上面的等距抽稀控制密度。
+                body = RichTextProperties(rot=-2700000)
+                chart.x_axis.txPr = RichText(
+                    bodyPr=body,
+                    p=[Paragraph(pPr=ParagraphProperties(defRPr=tiny),
+                                 endParaRPr=tiny)])
+                chart.x_axis.spPr = axis_line
+                chart.y_axis.spPr = axis_line
+                chart.x_axis.majorTickMark = "none"
+                for j, (name, color, _colvals) in enumerate(series_data, 1):
+                    s = Series(Reference(ws_lab, min_col=lab_col + j, min_row=3,
+                                         max_row=2 + len(xs)), title=name)
+                    s.marker.symbol = "none"
+                    s.graphicalProperties.line.solidFill = color
+                    s.graphicalProperties.line.width = 13000
+                    s.smooth = False
+                    _is_pw_bound = str(name).endswith(("上限", "下限"))
+                    if (name == "limit" and limit_run_idx) or _is_pw_bound:
+                        # 只在 limit 线上标该线的纵坐标（数值），与信道无关；
+                        # 带宽不同导致 limit 分段时每段标一次。功率上下限
+                        # 是水平线，标一次即可。
+                        _idxs = limit_run_idx if name == "limit" else [0]
+                        _dl = DataLabelList()
+                        _dl.showVal = False
+                        _dl.showCatName = False
+                        _dl.showSerName = False
+                        _dl.showLegendKey = False
+                        # 数值标签靠右放置（用户 2026-12-11 要求）：'r'=右侧
+                        _dl.dLbl = [DataLabel(idx=i, showVal=True,
+                                              showCatName=False,
+                                              showSerName=False,
+                                              showLegendKey=False,
+                                              dLblPos="r")
+                                    for i in _idxs]
+                        s.dLbls = _dl
+                    chart.series.append(s)
+                # 类别引用改为 strRef（文本）：numRef 指向文本单元格时 Excel
+                # 悬停提示的「类别」可能显示成数字/序号而非信道名。strRef 让
+                # 每个数据点的悬停提示都正确显示「信道 + 系列 + 数值」。
+                _cat_ref = Reference(ws_lab, min_col=lab_col, min_row=3,
+                                     max_row=2 + len(xs))
+                chart.set_categories(_cat_ref)
+                for _s in chart.series:
+                    if _s.cat is not None and _s.cat.numRef is not None:
+                        _s.cat = AxDataSource(strRef=StrRef(f=str(_cat_ref)))
+                if not chart.series:
+                    continue
+                if is_aclr:
+                    # ACLR：band 纵向排列，每 band 实出的子图从左往右紧贴，
+                    # WCDMA 没有 E-UTRA1 时 UTRA1/UTRA2 左移补空。
+                    anchor_col, anchor_row = aclr_added[0], band_idx
+                    aclr_added[0] += 1
+                else:
+                    # 其它页：每 band 一张图，横向 2/3 张换行
+                    anchor_col = band_idx % cols_per_row
+                    anchor_row = band_idx // cols_per_row
+                anchor = "%s%d" % (get_column_letter(1 + anchor_col * h_step),
+                                   1 + anchor_row * v_step)
+                ws_chart.add_chart(chart, anchor)
+
+    # ---- GSM 开关谱 / 调制谱Chart（长表页 → 每组合一张图，横轴=频偏）----
+    # 两张长表页表头：频段/带宽/信道/PCL/频偏(MHz)/Limit/Neg/Pos。
+    # 每个 (频段,信道,PCL) 组合一张谱图：Neg/Pos 两条指标曲线 + Limit 绿线，
+    # Limit 在各频偏处取值、数值变化处标注一次（与灵敏度图同口径）。
+    def _orfs_page(src_name, page_name, neg_name, pos_name):
+        if src_name not in wb.sheetnames:
+            return
+        src = wb[src_name]
+        head = [str(c.value or "").replace("\n", "").strip() for c in src[1]]
+        if len(head) < 8 or "频偏" not in head[4]:
+            return
+        groups = {}
+        for r in range(2, src.max_row + 1):
+            band = str(src.cell(row=r, column=1).value or "").strip()
+            chan = str(src.cell(row=r, column=3).value or "").strip()
+            pcl = str(src.cell(row=r, column=4).value or "").strip()
+            off = _to_float(src.cell(row=r, column=5).value)
+            lim = _to_float(src.cell(row=r, column=6).value)
+            neg = _to_float(src.cell(row=r, column=7).value)
+            pos = _to_float(src.cell(row=r, column=8).value)
+            if off is None:
+                continue
+            groups.setdefault((band, chan, pcl), []).append((off, lim, neg, pos))
+        if not groups:
+            return
+        wsc = wb.create_sheet(page_name)
+        cols_pr = 3 if len(groups) > 4 else 2
+        for gi, (key, pts) in enumerate(groups.items()):
+            pts.sort(key=lambda t: t[0])
+            xs = ["%g" % p[0] for p in pts]
+            series = [
+                (neg_name, colors[0], [p[2] for p in pts]),
+                (pos_name, colors[1], [p[3] for p in pts]),
+            ]
+            limvals = [p[1] for p in pts]
+            if any(v is not None for v in limvals):
+                series.append(("limit", "00B050", limvals))
+            lim_idx = []
+            prev = object()
+            for xi, lv in enumerate(limvals):
+                if lv is None:
+                    prev = object()
+                    continue
+                if lv != prev:
+                    lim_idx.append(xi)
+                    prev = lv
+            base = 1 + block[0] * 12
+            block[0] += 1
+            lab_col = base
+            # 标题带 PCL 字样（用户 2026-12-11 要求：PCL12 / PCL7），
+            # key=(频段, 信道, PCL)，PCL 需显式写出前缀才不会误读成信道号。
+            _tp = [str(t) for t in key[:2] if str(t).strip()]
+            if key[2]:
+                _tp.append("PCL%s" % key[2])
+            title = " ".join(_tp)
+            ws_lab.cell(row=1, column=lab_col, value=title)
+            ws_lab.cell(row=2, column=lab_col, value="频偏(MHz)")
+            for i, x in enumerate(xs):
+                ws_lab.cell(row=3 + i, column=lab_col, value=x)
+            for j, (name, _c, colvals) in enumerate(series, 1):
+                ws_lab.cell(row=2, column=lab_col + j, value=name)
+                for i, v in enumerate(colvals):
+                    if v is not None:
+                        ws_lab.cell(row=3 + i, column=lab_col + j, value=v)
+            ws_lab.column_dimensions[get_column_letter(lab_col)].width = 24
+            chart = LineChart()
+            chart.title = title
+            chart.style = 13
+            chart.visible_cells_only = False
+            chart.legend.position = "b"
+            chart.legend.overlay = False
+            chart.x_axis.title = None
+            chart.y_axis.title = None
+            chart.width, chart.height = chart_w, chart_h
+            chart.x_axis.majorGridlines = None
+            chart.y_axis.majorGridlines = None
+            chart.x_axis.axPos = "b"
+            chart.y_axis.axPos = "l"
+            chart.x_axis.crosses = "min"
+            chart.x_axis.delete = False
+            chart.y_axis.delete = False
+            chart.x_axis.tickLblPos = "nextTo"
+            chart.y_axis.tickLblPos = "nextTo"
+            chart.x_axis.majorTickMark = "none"
+            chart.y_axis.majorTickMark = "out"
+            chart.x_axis.tickLblSkip = 1
+            chart.y_axis.txPr = RichText(
+                p=[Paragraph(pPr=ParagraphProperties(defRPr=small),
+                             endParaRPr=small)])
+            chart.x_axis.txPr = RichText(
+                p=[Paragraph(pPr=ParagraphProperties(defRPr=tiny),
+                             endParaRPr=tiny)])
+            chart.x_axis.spPr = axis_line
+            chart.y_axis.spPr = axis_line
+            for j, (name, color, _colvals) in enumerate(series, 1):
+                s = Series(Reference(ws_lab, min_col=lab_col + j, min_row=3,
+                                     max_row=2 + len(xs)), title=name)
+                s.marker.symbol = "none"
+                s.graphicalProperties.line.solidFill = color
+                s.graphicalProperties.line.width = 13000
+                s.smooth = False
+                if name == "limit" and lim_idx:
+                    dl = DataLabelList()
+                    dl.showVal = False
+                    dl.showCatName = False
+                    dl.showSerName = False
+                    dl.showLegendKey = False
+                    dl.dLbl = [DataLabel(idx=i, showVal=True,
+                                         showCatName=False,
+                                         showSerName=False,
+                                         showLegendKey=False,
+                                         dLblPos="r") for i in lim_idx]
+                    s.dLbls = dl
+                chart.series.append(s)
+            # 文本类别引用：悬停提示稳定显示频偏值（与主指标图同口径）
+            _cat_ref = Reference(ws_lab, min_col=lab_col, min_row=3,
+                                 max_row=2 + len(xs))
+            chart.set_categories(_cat_ref)
+            for _s in chart.series:
+                if _s.cat is not None and _s.cat.numRef is not None:
+                    _s.cat = AxDataSource(strRef=StrRef(f=str(_cat_ref)))
+            anchor = "%s%d" % (get_column_letter(1 + (gi % cols_pr) * h_step),
+                               1 + (gi // cols_pr) * v_step)
+            wsc.add_chart(chart, anchor)
+
+    _orfs_page("开关谱", "开关谱Chart", "Neg", "Pos")
+    _orfs_page("调制谱", "调制谱Chart", "Neg", "Pos")
+
+
+def _add_sensitivity_charts(wb, ws=None, exp_headers=None):
+    """兼容旧调用点：生成全部指标Chart页（灵敏度页仍名「灵敏度Chart」）。"""
+    return _add_metric_charts(wb, ws, exp_headers)
 
 def _is_gsm_sheet(headers):
     """结果表是否 GSM：老版 PCL 独立列，或新版 @PCL 指标列后缀。"""
@@ -11410,7 +11777,7 @@ def export_results(result, path_xlsx, path_txt, detail=True, charts=None):
     用它：明细页行数 = 组合数 × 扫描点数（7096 组合可达 10 万行），每次全量
     重写要好几秒，不适合每隔几十秒落一次盘。
     charts=None 时跟随 detail；过程中的 _partial 快照显式传 charts=True，
-    这样异常关闭时最后一份快照里已经有「灵敏度图示」，不必等正式导出。
+    这样异常关闭时最后一份快照里已经有「灵敏度Chart」，不必等正式导出。
     """
     items = result.get("items") or []
     cfg = result.get("cfg") or {}
@@ -11724,7 +12091,7 @@ def export_results(result, path_xlsx, path_txt, detail=True, charts=None):
 
         _write_result_sheet(ws, _disp_items)
         # 按频段拆 sheet：一个频段的所有指标（含 Limit）在同一页；
-        # 总表「测试结果」保留，便于跨频段筛选和给「灵敏度图示」供数。
+        # 总表「测试结果」保留，便于跨频段筛选和给「灵敏度Chart」供数。
         _band_items = {}
         for _it in _disp_items:
             _b = combo_label_parts(_it.get("combo", ""))[0]
@@ -11893,7 +12260,7 @@ def export_results(result, path_xlsx, path_txt, detail=True, charts=None):
             except Exception:
                 # 图表是增值页，任何 openpyxl 图表 API 差异都不能让主结果丢掉
                 pass
-        _apply_sheet_order(wb)   # 固定页签：测试配置/灵敏度探底/测试结果/灵敏度图示
+        _apply_sheet_order(wb)   # 固定页签：测试配置/灵敏度探底/测试结果/灵敏度Chart
         wb.save(path_xlsx)
     except ImportError:
         # 降级：用 CSV 内容写入 .csv（同名），并提示
@@ -11981,7 +12348,13 @@ def enhance_existing_xlsx(path, out_path=None):
                     empty_n += 1
 
         # 图表页可能已存在（旧版增强文件再次增强）：先删旧的再重建
-        for name in ("灵敏度图示", "结果图示", "灵敏度图表", "灵敏度图表数据"):
+        _old_cn = ("灵敏度图示", "结果图示", "图示标签", "灵敏度图表",
+                   "灵敏度图表数据", "Power图示", "ACLR图示", "EVM图示",
+                   "FreqErr图示", "PhaseErr图示", "开关谱图示", "调制谱图示")
+        for name in (("灵敏度Chart", "结果Chart", "灵敏度图表", "灵敏度图表数据",
+                      "PowerChart", "ACLRChart", "EVMChart", "FreqErrChart",
+                      "PhaseErrChart", "开关谱Chart", "调制谱Chart",
+                      CHART_LABEL_SHEET) + _old_cn):
             if name in wb.sheetnames:
                 del wb[name]
         if "测试配置" in wb.sheetnames:
@@ -11998,9 +12371,9 @@ def enhance_existing_xlsx(path, out_path=None):
                 _lg.offset(column=1).value = XLSX_COLOR_LEGEND
 
         _add_sensitivity_charts(wb, ws, headers)
-        _apply_sheet_order(wb)   # 固定页签：测试配置/灵敏度探底/测试结果/灵敏度图示
+        _apply_sheet_order(wb)   # 固定页签：测试配置/灵敏度探底/测试结果/灵敏度Chart
         wb.save(out_path)
-        _charts = len(wb["灵敏度图示"]._charts) if "灵敏度图示" in wb.sheetnames else 0
+        _charts = len(wb["灵敏度Chart"]._charts) if "灵敏度Chart" in wb.sheetnames else 0
         return True, "%s：%d 个空值标橙、%d 个超限标红、%d 张图表" % (
             out_path, empty_n, fail_n, _charts)
     except Exception as exc:
@@ -12012,7 +12385,7 @@ def export_checkpoint_report(reason="异常退出恢复", log=None, out_dir=None
 
     断点本身是工具内部格式（meta + jsonl），人不方便直接看；这里用 meta 里的
     cfg_slim 还原配置，配合已完成组合重新走一遍正式导出，产出
-    `result/<制式>_<stamp>_recovered.xlsx`（含结果表、配置页、灵敏度图示）。
+    `result/<制式>_<stamp>_recovered.xlsx`（含结果表、配置页、灵敏度Chart）。
     前缀取断点里的 rat（LTE_/WCDMA_/GSM_），与正式报告、日志同名同前缀。
     没有断点、或旧版断点缺 cfg_slim 时返回 None（不影响续测）。
     """
@@ -14164,29 +14537,38 @@ def run_selftest():
             _w = _ws.column_dimensions[_c.column_letter].width
             assert _w and _w >= 6, "列 %s 宽度未自适应" % _c.column_letter
         # 分频段图表页：每个 Band+带宽一张图，含 limit 参考线；页签顺序固定
-        assert "灵敏度图示" in _wb.sheetnames
-        assert "灵敏度图表" not in _wb.sheetnames, "图表页应改名为「灵敏度图示」"
+        assert "灵敏度Chart" in _wb.sheetnames
+        assert "灵敏度图表" not in _wb.sheetnames, "图表页应改名为「灵敏度Chart」"
         assert "灵敏度图表数据" not in _wb.sheetnames, "不应再生成辅助数据页"
         # 分 band 页直接用 band 名命名（不再带"结果_"前缀），紧跟总表
-        assert _wb.sheetnames == ["测试配置", "灵敏度探底", "测试结果", "B2",
-                                  "灵敏度图示", "图示标签"], _wb.sheetnames
+        assert _wb.sheetnames[:4] == ["测试配置", "灵敏度探底", "测试结果",
+                                      "B2"], _wb.sheetnames
+        assert _wb.sheetnames[-1] == "Chart标签", _wb.sheetnames
+        assert all(n in _wb.sheetnames for n in
+                   ("PowerChart", "ACLRChart", "EVMChart", "FreqErrChart",
+                    "灵敏度Chart")), _wb.sheetnames
         # 隐藏辅助页：只存横轴标签，不能是可见页
-        assert _wb["图示标签"].sheet_state == "hidden", "标签辅助页必须隐藏"
+        assert _wb["Chart标签"].sheet_state == "hidden", "标签辅助页必须隐藏"
         # 打开文件默认停在「测试结果」页
         assert _wb.active.title == "测试结果", "默认页应为测试结果，实际 %r" % _wb.active.title
-        _charts = _wb["灵敏度图示"]._charts
+        _charts = _wb["灵敏度Chart"]._charts
         assert len(_charts) == 1, len(_charts)
         _chart_title = "".join((_r.t or "")
                                for _p in _charts[0].title.tx.rich.p
                                for _r in (_p.r or []))
         assert "B1" in _chart_title and "10MHz" in _chart_title, _chart_title
         assert len(_charts[0].series) >= 2  # limit + 至少一条灵敏度曲线
-        # 2026-12-09 图示错位修复：series 数值区必须从第 3 行起（第 2 行是
+        # 2026-12-09 Chart错位修复：series 数值区必须从第 3 行起（第 2 行是
         # 名称），类别区也是第 3 行起，二者行数必须相等；旧版 val 从 2 起
         # 比 cat 多一格 → Excel 曲线整体错位一格、CH128 处竖线。
         for _s in _charts[0].series:
             _vf = _s.val.numRef.f or ""
-            _cf = _s.cat.numRef.f or ""
+            # 类别改为 strRef（悬停提示显示信道），兼容旧的 numRef 读取。
+            _cf = ""
+            if getattr(_s.cat, "strRef", None) is not None:
+                _cf = _s.cat.strRef.f or ""
+            elif getattr(_s.cat, "numRef", None) is not None:
+                _cf = _s.cat.numRef.f or ""
             import re as _re
             # 单数据点时 openpyxl 写单格($X$3)，多点时写范围($X$3:$X$5)。
             # 数值列随 series 序号变化（B/C/D…），类别列固定为标签列，
@@ -14200,9 +14582,11 @@ def run_selftest():
             assert _vs == _cs, (_vf, _cf)  # 数值与类别行数必须相等
         assert _charts[0].x_axis.majorGridlines is None
         assert _charts[0].y_axis.majorGridlines is None
-        assert _charts[0].y_axis.majorUnit in (1, 2)
-        assert _charts[0].y_axis.scaling.min is not None
-        # 2026-12-08 图示：一行 2 张图；GSM 同一频段不同 PCL 档各一条曲线。
+        # 纵轴自适应：不设 min/max/majorUnit，交给 Excel 自动缩放
+        assert _charts[0].y_axis.majorUnit is None
+        assert _charts[0].y_axis.scaling.min is None
+        assert _charts[0].y_axis.scaling.max is None
+        # 2026-12-08 Chart：一行 2 张图；GSM 同一频段不同 PCL 档各一条曲线。
         # PCL 已改为语义后缀，Sens@PCLmax / Sens@PCLmin 各是一条曲线。
         # 构造两个频段 × 2 档 × 3 信道 → 2 张图、每图 3 条曲线
         # （max + min + limit），锚点第 2 张从第 11 列起（间隔 10 列）。
@@ -14232,19 +14616,31 @@ def run_selftest():
                                      for v in make_wide_row(_lb, _dd, metrics=_gm,
                                                             gsm_pcls=["max", "min"])])
             _add_sensitivity_charts(_gwb, _gws, _gh)
-            _gcharts = _gwb["灵敏度图示"]._charts
+            _gcharts = _gwb["灵敏度Chart"]._charts
             assert len(_gcharts) == 2, len(_gcharts)   # 两个频段各一张
             assert len(_gcharts[0].series) == 3, len(_gcharts[0].series)
+            # 各指标族共用辅助页，块号全局递增：在辅助页里按曲线名核对，
+            # 不再假定灵敏度块固定在某几列（limit 先入，再 PCLmax/PCLmin）。
             _glab = _gwb[CHART_LABEL_SHEET]
-            assert [_glab.cell(row=2, column=c).value for c in (2, 3, 4)] == \
-                ["PCLmax", "PCLmin", "limit"]
-            # 第二张图锚点从第 11 列 K 起（一行 2 张，间隔 10 列）；
-            # openpyxl 各版本 anchor 可能是 "K1" 字符串或带 _from.col 的对象。
+            _row2_vals = [str(c.value or "") for c in _glab[2]]
+            assert "limit" in _row2_vals and "PCLmax" in _row2_vals and \
+                "PCLmin" in _row2_vals, [v for v in _row2_vals if v]
+            # 紧凑网格：灵敏度每 band 一张图，band 少时横向排 2 张 →
+            # 第二张图 anchor col=9、row=0（横向只留1列间隔）。
             _anc1 = _gcharts[1].anchor
-            _col1 = (ord(str(_anc1)[0].upper()) - ord("A")
-                     if isinstance(_anc1, str) and str(_anc1)[0].isalpha()
-                     else getattr(getattr(_anc1, "_from", None), "col", None))
-            assert _col1 == 10, (str(_anc1), _col1)
+            _from = getattr(_anc1, "_from", None)
+            if _from is not None:
+                _col1, _row1 = _from.col, _from.row
+            else:
+                _m = re.match(r"([A-Z]+)(\d+)", str(_anc1))
+                _col1, _row1 = 0, 0
+                if _m:
+                    _col1 = 0
+                    for _ch in _m.group(1):
+                        _col1 = _col1 * 26 + (ord(_ch) - ord("A") + 1)
+                    _col1 -= 1
+                    _row1 = int(_m.group(2)) - 1
+            assert _col1 == 9 and _row1 == 0, (str(_anc1), _col1, _row1)
             _gwb.close()
         finally:
             set_gsm_pcl_context((_prev_tags, _prev_map))
@@ -14255,31 +14651,31 @@ def run_selftest():
         assert _charts[0].y_axis.title is None
         assert _charts[0].x_axis.tickLblPos == "nextTo"
         assert _charts[0].y_axis.tickLblPos == "nextTo"
-        assert _charts[0].x_axis.tickLblSkip == 1, "标签由辅助页排位，不再靠步长抽稀"
-        # 横轴类别引用指向隐藏页「图示标签」：每张图一列，只有选中的位置是频道号
+        # 类别单元格全部填真实信道（供 Excel 悬停提示读「类别」），横轴标签
+        # 密度由 tickLblSkip 控制，不再靠留空抽稀（用户 2026-12-11 要求
+        # 「悬停任意位置显示信道+数值」）。
+        assert _charts[0].x_axis.tickLblSkip >= 1, \
+            "tickLblSkip 必须 >=1，写 0 会让 Excel 判定图表损坏并删除所有 drawing"
+        # 横轴类别引用必须指向隐藏页「Chart标签」，且是 strRef 文本引用
+        # （numRef 指向文本会让悬停提示显示序号而非信道名）。
         _cat = _charts[0].series[0].cat
         _cat_ref = ""
-        if _cat is not None:
-            if getattr(_cat, "numRef", None) is not None:
-                _cat_ref = _cat.numRef.f or ""
-            elif getattr(_cat, "strRef", None) is not None:
-                _cat_ref = _cat.strRef.f or ""
-        assert "图示标签" in _cat_ref, "横轴类别应引用隐藏标签页，实际 %r" % _cat_ref
+        assert getattr(_cat, "strRef", None) is not None, \
+            "横轴类别应为 strRef 文本引用（悬停提示才显示信道）"
+        _cat_ref = _cat.strRef.f or ""
+        assert "Chart标签" in _cat_ref, "横轴类别应引用隐藏标签页，实际 %r" % _cat_ref
         _m = re.search(r"\$([A-Z]+)\$(\d+)(?::\$[A-Z]+\$(\d+))?$", _cat_ref)
         assert _m, "横轴类别引用异常: %r" % _cat_ref
-        _lab_ws = _wb["图示标签"]
+        _lab_ws = _wb["Chart标签"]
         _col_lab = _m.group(1)
         _r1 = int(_m.group(2))
         _r2 = int(_m.group(3)) if _m.group(3) else _r1
         _rows = list(range(_r1, _r2 + 1))
         _txts = [str(_lab_ws["%s%d" % (_col_lab, _r)].value or "").strip()
                  for _r in _rows]
+        assert all(_txts), "类别单元格应全部填信道（悬停提示要读），实际 %r" % (
+            _txts[:3],)
         assert _txts[0] and _txts[-1], "首/末信道标签丢失: %r" % (_txts[:2] + _txts[-2:])
-        _shown = sum(1 for _t in _txts if _t)
-        assert _shown == len(_chart_label_positions(len(_rows))), \
-            "标签个数与排位算法不一致：%d vs %d" % (
-                _shown, len(_chart_label_positions(len(_rows))))
-        assert 1 <= _shown <= 15, "横轴标签数量应约 13 个，实际 %d" % _shown
         # 位置算法：首尾必含、不重复、数量固定
         for _c in (2, 7, 24, 100, 237, 551, 587, 1891):
             _pos = _chart_label_positions(_c)
@@ -14304,9 +14700,12 @@ def run_selftest():
         _dst_e = os.path.join(td, "r_for_enhance_enhanced.xlsx")
         assert os.path.isfile(_dst_e), _dst_e
         _wb_e = load_workbook(_dst_e)
-        assert len(_wb_e["灵敏度图示"]._charts) == 1
-        assert _wb_e.sheetnames == ["测试配置", "灵敏度探底", "测试结果", "B2",
-                                    "灵敏度图示", "图示标签"], _wb_e.sheetnames
+        assert len(_wb_e["灵敏度Chart"]._charts) == 1
+        assert _wb_e.sheetnames[:4] == ["测试配置", "灵敏度探底", "测试结果",
+                                        "B2"], _wb_e.sheetnames
+        assert _wb_e.sheetnames[-1] == "Chart标签" and \
+            "灵敏度Chart" in _wb_e.sheetnames and \
+            "PowerChart" in _wb_e.sheetnames, _wb_e.sheetnames
         # 空值单元格必须是「橙色」（XLSX_EMPTY_COLOR），超限才是红色
         assert XLSX_EMPTY_COLOR[-6:] in str(
             _wb_e["测试结果"].cell(row=2, column=8).fill.start_color.rgb), \
@@ -14348,9 +14747,11 @@ def run_selftest():
         _z = _zf.ZipFile(os.path.join(td, "r_two_bands_enhanced.xlsx"))
         _dr = _z.read("xl/drawings/drawing1.xml").decode()
         _z.close()
-        _cols = re.findall(r"<col>(\d+)</col>", _dr)
-        assert len(_cols) >= 2 and len(set(_cols[:2])) == 2, \
-            "图表锚点重叠: %s" % _cols[:6]
+        # 紧凑网格：非 ACLR 页每 band 一张图，band 少时横向排 2 张，
+        # 锚点靠 col 区分（ACLR 仍是 band 纵向换行、子图横向排列）。
+        _cols_e = re.findall(r"<col>(\d+)</col>", _dr)
+        assert len(_cols_e) >= 2 and len(set(_cols_e[:2])) == 2, \
+            "图表锚点重叠: %s" % _cols_e[:6]
         # 图表必须画全部数据：结果页带筛选，若「只画可见单元格」就会一筛就缺段
         _z2 = _zf.ZipFile(os.path.join(td, "r_two_bands_enhanced.xlsx"))
         _cn = [n for n in _z2.namelist() if n.startswith("xl/charts/chart")]
@@ -14448,14 +14849,14 @@ def run_selftest():
         assert "测试结果" in _wb_s.sheetnames and "灵敏度探底" not in _wb_s.sheetnames, \
             "detail=False 不应生成明细页，实际 %s" % _wb_s.sheetnames
         _wb_s.close()
-        # 带图快照：异常关闭时最后一份 _partial.xlsx 里就应该有「灵敏度图示」
+        # 带图快照：异常关闭时最后一份 _partial.xlsx 里就应该有「灵敏度Chart」
         _ok, _err = export_results(_snap_res, _snap_x, _snap_t, detail=False,
                                    charts=True)
         assert _ok, _err
         _wb_sc = load_workbook(_snap_x)
-        assert "灵敏度图示" in _wb_sc.sheetnames, _wb_sc.sheetnames
+        assert "灵敏度Chart" in _wb_sc.sheetnames, _wb_sc.sheetnames
         assert "灵敏度探底" not in _wb_sc.sheetnames, _wb_sc.sheetnames
-        assert _wb_sc["灵敏度图示"]._charts, "快照里的图表页必须有图"
+        assert _wb_sc["灵敏度Chart"]._charts, "快照里的图表页必须有图"
         _wb_sc.close()
         _st_txt = open(_snap_t, encoding="utf-8-sig").read()
         assert "过程中快照" in _st_txt and "灵敏度探底明细" not in _st_txt, \
@@ -14664,9 +15065,11 @@ def run_selftest():
         _rep = export_checkpoint_report("selftest", out_dir=_td_ck)
         assert _rep and os.path.isfile(_rep), _rep
         _wb_rep = load_workbook(_rep)
-        assert _wb_rep.sheetnames == ["测试配置", "灵敏度探底", "测试结果", "B2",
-                                      "灵敏度图示", "图示标签"], _wb_rep.sheetnames
-        assert _wb_rep["灵敏度图示"]._charts, "恢复报告必须带图表"
+        assert _wb_rep.sheetnames[:4] == ["测试配置", "灵敏度探底", "测试结果",
+                                          "B2"], _wb_rep.sheetnames
+        assert _wb_rep.sheetnames[-1] == "Chart标签" and \
+            "灵敏度Chart" in _wb_rep.sheetnames, _wb_rep.sheetnames
+        assert _wb_rep["灵敏度Chart"]._charts, "恢复报告必须带图表"
         assert _wb_rep["测试结果"].max_row == len(_rep_items) + 1
         _wb_rep.close()
         clear_checkpoint()
@@ -15315,7 +15718,7 @@ def run_selftest():
             _gr, ["max", "min"])
         assert _gr[_gpa_idx["Current of PA\n(mA)"]] == "310.0", _gr
         assert _gr[_gpa_idx["Desense\n(dB)"]] == "-7.0", _gr
-        # 端到端：GSM 双 PCL 导出 → 主表同信道一行、图示每 PCL 一根曲线
+        # 端到端：GSM 双 PCL 导出 → 主表同信道一行、Chart每 PCL 一根曲线
         _gcfg = {"rat": "GSM", "bands": ["GSM 850"],
                  "power_scenarios": ["high", "low"], "gsm_pcl_ranges": {},
                  "psu_enable": False,
@@ -15340,7 +15743,7 @@ def run_selftest():
         _gh2 = [c.value for c in _gws2[1]]
         assert "PCL" not in _gh2 and "Power@PCLmax\n(dBm)" in _gh2, _gh2
         assert "Sens@PCLmin\n(dBm)" in _gh2, _gh2
-        _gc2 = _gwb2["灵敏度图示"]._charts
+        _gc2 = _gwb2["灵敏度Chart"]._charts
         assert len(_gc2) == 1 and len(_gc2[0].series) == 3, \
             (len(_gc2), [len(c.series) for c in _gc2])
         _gwb2.close()
@@ -22134,7 +22537,7 @@ class App(tk.Tk):
           - xlsx：要重建整张表，按"每 N 个组合 / 每 T 秒"限频，避免拖慢测量。
         停止/暂停/崩溃路径由 _export_partial 直接导出完整 *_partial，不受限频影响。
         两者都不含「灵敏度探底」明细页（7096 组合会到 10 万行，重写要几秒），
-        明细只在跑完的正式导出里给；但 xlsx 快照会带「灵敏度图示」，
+        明细只在跑完的正式导出里给；但 xlsx 快照会带「灵敏度Chart」，
         这样异常关闭时最新一份文件里已经有曲线可看（partial_charts=false 可关）。
         """
         try:
@@ -22195,7 +22598,7 @@ class App(tk.Tk):
                 return True
 
             tmp = xlsx + ".tmp"
-            # 快照也带「灵敏度图示」：工具被强杀/掉电时，最后一份 xlsx 里已经有曲线，
+            # 快照也带「灵敏度Chart」：工具被强杀/掉电时，最后一份 xlsx 里已经有曲线，
             # 不用等下次启动重建。可用 partial_charts=false 关掉（图多时略慢）。
             _want_charts = str(cfg.get("partial_charts", "true")).strip().lower() \
                 not in ("false", "0", "no", "off")
@@ -23450,7 +23853,7 @@ class App(tk.Tk):
         """启动时若发现上次未跑完的断点，后台重建一份带图的 *_recovered.xlsx。
 
         针对「掉电/任务管理器强杀」这类来不及执行关闭逻辑的情况：数据本身在
-        jsonl 里没丢，但没人看得懂，这里自动转成正常 xlsx（含灵敏度图示）。
+        jsonl 里没丢，但没人看得懂，这里自动转成正常 xlsx（含灵敏度Chart）。
         与自动续测互不影响：续测仍从断点继续，恢复报告只是给当前已完成部分留档。
         """
         try:
@@ -23487,7 +23890,7 @@ class App(tk.Tk):
     def _on_close(self):
         if self.busy:
             # 直接关窗口是唯一的中止方式：断点已在每个组合结束时落盘。
-            # 这里再补一份带「灵敏度图示」的 *_recovered.xlsx，保证关掉后马上能看
+            # 这里再补一份带「灵敏度Chart」的 *_recovered.xlsx，保证关掉后马上能看
             # 完成部分的曲线（不必等下次启动、也不必手工读断点）。
             try:
                 self._set_status("正在导出完成部分的恢复报告…")
