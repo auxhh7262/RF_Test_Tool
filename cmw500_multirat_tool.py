@@ -3410,6 +3410,10 @@ CONFIG_DEFAULTS = {
     # 快照 xlsx 里是否生成「灵敏度Chart」：开着才能在异常关闭后立刻看曲线；
     # 关掉可省 0.3~0.5s/次（12 张图重建），不影响第一次正式导出。
     "partial_charts": True,
+    # 正式导出是否生成图示页（PowerChart/ACLRChart/.../开关谱Chart/调制谱Chart）
+    # 与隐藏 Chart标签 数据页。全信道 GSM 报告带图约 2.4MB、不带图约 1.7MB；
+    # 关掉可显著减小文件，事后可在界面点【报告补图示】对已有 xlsx 再生成。
+    "xlsx_charts": True,
     "psu_channel": "P6V", "psu_voltage": "3.800", "psu_readv": True,
     "freq": "1850", "enp": "23", "eatt": "0", "umar": "3",
     # 每个频段独立选择的带宽 {band: [bw, ...]}；bws 仅作兼容/汇总字段
@@ -9016,12 +9020,44 @@ def measure_sensitivity(scpi, cfg, enabled=None, log=None, band="", bw="", hotsp
     # 不随调度 RB 数漂移（手册 p.1709~1710）。仅 LTE 有 OCNG 概念。
     if RAT is None:
         w("CONF:LTE:SIGN:DL:OCNG ON")
-    for _k in ("scope", "subframes", "timeout"):
-        if cmds.get(_k):     # WCDMA 的 scope=TBLocks / timeout=BER:TOUT，LTE=子帧数
-            w(cmds[_k])
+    # 配置前连接态确认（三制式通用）：WCDMA 切信道后 UE 常停在 REG/PAG，
+    # CMW 此时会拒绝 BER:TBLocks/BER:TOUT 下发（-220 access permission），
+    # 该档留空会触发上层整档重扫（073354.log 组合465 多耗 ~60s）。
+    # 只处理 PAG/CONN/SIGN 过渡态：ATT 档由下面 -220 重试统一兜住，
+    # 避免离线自检假仪表（长期 ATT）每次白等连接态。
+    # 只对真实仪表做前置查询：离线自检的假仪表用 PSW 查询次数模拟掉线时序，
+    # 多一次查询会打乱原有断言，且真机才需要这一步的往返开销。
+    if isinstance(scpi, ScpiTransport):
+        try:
+            _pre_st = scpi.query(conn_query(), timeout=2.0) or ""
+        except Exception:
+            _pre_st = ""
+        if any(_k in str(_pre_st).upper() for _k in ("PAG", "CONN", "SIGN")):
+            if log:
+                log("[灵敏度配置] 配置前 UE=%s，先等 CEST 再下发 BER 配置"
+                    % str(_pre_st).strip())
+            ensure_connected(scpi, log, timeout=8.0)
+
+    def _send_bler_cfg():
+        for _k in ("scope", "subframes", "timeout"):
+            if cmds.get(_k):     # WCDMA 的 scope=TBLocks / timeout=BER:TOUT，LTE=子帧数
+                w(cmds[_k])
+
+    _send_bler_cfg()
     # 配置校验：SYST:ERR? 清错误队列（对齐参考工具）——UDCH/RB/OCNG/功率
     # 配置如被仪表拒绝（缺选件等）在此处暴露而非测出全 INV 后才排查
-    check_scpi_errors(scpi, log, "灵敏度配置(%s/%s/%s)" % (band, bw, power_mode))
+    _cfg_errs = check_scpi_errors(
+        scpi, log, "灵敏度配置(%s/%s/%s)" % (band, bw, power_mode))
+    if _cfg_errs and any("access permission" in str(_e).lower() or "-220" in str(_e)
+                         for _e in _cfg_errs):
+        # 权限拒绝通常在 UE 未进业务连接态时发生：等 CEST 后原命令重发一次，
+        # 避免整档空值走上层 60s 重扫；仍失败保留错误日志交上层兜底。
+        if log:
+            log("[灵敏度配置] 检测到 access permission 拒绝，等 CEST 后重发配置一次")
+        ensure_connected(scpi, log, timeout=8.0)
+        _send_bler_cfg()
+        check_scpi_errors(
+            scpi, log, "灵敏度配置重试(%s/%s/%s)" % (band, bw, power_mode))
     # 热点值提前解析（warmup 跳过判定与扫描起点共用）
     hot = None
     if hotspot is not None:
@@ -11321,6 +11357,12 @@ def _apply_sheet_order(wb, band_sheets=None):
             head.append(by_name[n])
         if n == "测试结果":
             head.extend(by_name[t] for t in band_sheets if t in by_name)
+            # 数据页（开关谱/调制谱长表）必须排在图示页前面（用户 2026-12-12
+            # 要求）：这两页由 write_orfs_sheets 创建，不在 RESULT_SHEET_ORDER
+            # /CHART_SHEET_ORDER 里，旧版掉到 rest 被挤到 Chart标签 之后。
+            for _data_page in ("开关谱", "调制谱"):
+                if _data_page in by_name and by_name[_data_page] not in head:
+                    head.append(by_name[_data_page])
     for n in CHART_SHEET_ORDER:
         if n in by_name:
             head.append(by_name[n])
@@ -11471,7 +11513,14 @@ def _add_metric_charts(wb, ws=None, exp_headers=None):
         return 7.0
 
     def _power_limit_spec(series_name, band):
-        """返回 (标称功率, 上限余量, 下限余量)；None=该曲线无协议口径。"""
+        """返回 (标称功率, 上限余量, 下限余量)；None=该曲线无协议口径。
+
+        GSM 必须按每条曲线的实际 PCL 查标称功率（900 族 PCL5=33、PCL12=19；
+        DCS/PCS PCL0=30、PCL7=16）。旧实现一律套频段最大功率，导致 PCL12/PCL7
+        的上下限与 PCLmax 完全重合（都是 35/31 或 32/28），图上看起来「自定义
+        档没有 limit 曲线」（用户 2026-12-12 反馈）。图例已在 _concretize_scen
+        把「自定义」换成 PCL12/PCL7，这里按名字里的 PCL 号回查同一档标称值。
+        """
         nm = str(series_name or "")
         if rat == "LTE":
             if nm == "Pmax":
@@ -11485,11 +11534,41 @@ def _add_metric_charts(wb, ws=None, exp_headers=None):
             if nm == "Pmax":
                 return 24.0, 1.0, 3.0      # TS 34.121-1 表 5.2.1，Power Class 3
         else:
-            # TS 45.005 表 4.1-1：900 族 Class4 33dBm / 1800 族 Class1 30dBm，±2dB
-            nominal = 33.0 if any(k in str(band).upper()
-                                  for k in ("850", "900")) else 30.0
-            return nominal, 2.0, 2.0
+            # TS 45.005 表 4.1-4a/b/c：各 PCL 有各自的标称功率**和容差**，
+            # 容差随档位分档（高功率 ±2/±3、低功率放宽到 ±4/±5），不再统一 ±2。
+            # 900 族 PCL12=19dBm±3 → 16~22；DCS PCL7=16dBm±3 → 13~19。
+            _mp = re.search(r"PCL(\d+)", nm, re.I)
+            if nm in ("PCLmax", "Pmax", "max"):
+                _pcl = rat_drivers.gsm_maxpower_pcl(band)
+            elif _mp:
+                _pcl = int(_mp.group(1))
+            else:
+                _pcl = None
+            if _pcl is not None:
+                nominal = rat_drivers.gsm_pcl_dbm(band, _pcl)
+                tol = rat_drivers.gsm_pcl_power_tolerance(band, _pcl, "normal")
+                if nominal is not None and tol is not None:
+                    return nominal, tol, tol
         return None
+
+
+    def _concretize_scen(name, band):
+        """把 GSM 图例里的抽象档「自定义」换成该 band 实际设定的 PCL 号。
+
+        GSM 的自定义档在各频段是默认中间 PCL（900 族 12 / DCS·PCS 7），结果表
+        为跨频段合并成一列而统一叫「自定义」，图例照搬后看不出到底是哪一档
+        （用户 2026-12-12 反馈「图示里很多自定义，要具像化」）。图是按 band
+        分组的，每组 band 唯一，直接按 band 反查中间 PCL 即可——不依赖运行时
+        cfg，导出与「增强旧报告」两条路径都能用。手动设的非中间自定义 PCL 在
+        表头本来就是绝对号（如 @5），不含「自定义」字样，这里不会碰到。
+        """
+        if rat != "GSM" or "自定义" not in str(name):
+            return name
+        try:
+            pcl = gsm_mid_pcl(band)
+        except Exception:
+            return name
+        return str(name).replace("自定义", "PCL%s" % pcl)
 
     families = (
         ("PowerChart", (("Power", ("Power",), None),)),
@@ -11500,7 +11579,10 @@ def _add_metric_charts(wb, ws=None, exp_headers=None):
                       ("UTRA2", ("UTRA2-L", "UTRA2-R"), None, "utra2"))),
         ("EVMChart", (("EVM RMS", ("EVMRMS",), "EVMLimit"),)),
         ("FreqErrChart", (("FreqErr", ("FreqError", "FreqErr"), "FreqErrLimit"),)),
-        ("PhaseErrChart", (("PhaseErr", ("PhaseErr",), None),)),
+        # GSM 相差（PhaseErr）也要有协议限线：结果表已有「PhaseErr Limit(deg)」
+        # 列（TS 45.005 §4.6.1 RMS 5°），之前 lim_core=None 导致图例里没有
+        # limit 曲线（用户 2026-12-12 反馈「相差 limit 没显示」）。
+        ("PhaseErrChart", (("PhaseErr", ("PhaseErr",), "PhaseErrLimit"),)),
         ("灵敏度Chart", (("Sens", ("Sens",), "Senslimit"),)),
     )
 
@@ -11656,6 +11738,10 @@ def _add_metric_charts(wb, ws=None, exp_headers=None):
                         name = "%s@%s" % (core, scen) if scen else core
                     else:
                         name = scen or core
+                    # GSM 自定义档具像化：按本图 band 把「自定义」换成实际 PCL
+                    # （900 族 PCL12 / DCS·PCS PCL7），功率页上下限线随之同步。
+                    _cur_band = key[0] if isinstance(key, tuple) else key
+                    name = _concretize_scen(name, _cur_band)
                     if name not in seen:
                         seen[name] = (colors[len(seen) % len(colors)], [None] * len(xs))
                     colvals = seen[name][1]
@@ -11677,7 +11763,13 @@ def _add_metric_charts(wb, ws=None, exp_headers=None):
                         # 功率上限/下限同属参考线，统一用 limit 绿（用户要求）
                         seen["%s上限" % _nm] = ("00B050", [_nom + _up] * len(xs))
                         seen["%s下限" % _nm] = ("00B050", [_nom - _dn] * len(xs))
+                # 图例顺序（用户 2026-12-12 要求）：所有 limit 线（含功率上/
+                # 下限参考线）统一排在最前，实测曲线在后。sort 稳定，同组内
+                # 保持原插入顺序。
                 series_data = [(n, c, v) for n, (c, v) in seen.items()]
+                series_data.sort(key=lambda t: 0 if (
+                    t[0] == "limit" or
+                    str(t[0]).endswith(("上限", "下限"))) else 1)
                 if not series_data:
                     continue
                 vals_flat = [v for _n, _c, col in series_data for v in col if v is not None]
@@ -11881,10 +11973,12 @@ def _add_metric_charts(wb, ws=None, exp_headers=None):
                 negs = [chanmap[c][1] for c in chans]
                 poss = [chanmap[c][2] for c in chans]
                 lims = [chanmap[c][0] for c in chans]
-                series = [(neg_name, colors[0], negs),
-                          (pos_name, colors[1], poss)]
+                # 图例顺序：limit 在最前（用户 2026-12-12 要求），实测 Neg/Pos 在后
+                series = []
                 if any(v is not None for v in lims):
                     series.append(("limit", "00B050", lims))
+                series.extend([(neg_name, colors[0], negs),
+                               (pos_name, colors[1], poss)])
                 base = 1 + block[0] * 12
                 block[0] += 1
                 lab_col = base
@@ -12010,13 +12104,14 @@ def export_results(result, path_xlsx, path_txt, detail=True, charts=None):
     detail=False 时跳过「灵敏度探底明细」页与其文本段——测试过程中的同步快照
     用它：明细页行数 = 组合数 × 扫描点数（7096 组合可达 10 万行），每次全量
     重写要好几秒，不适合每隔几十秒落一次盘。
-    charts=None 时跟随 detail；过程中的 _partial 快照显式传 charts=True，
+    charts=None 时：detail=False 不生成图，detail=True 跟随 cfg.xlsx_charts
+    （界面【生成图示】勾选，默认 True）；过程中的 _partial 快照显式传 charts=True，
     这样异常关闭时最后一份快照里已经有「灵敏度Chart」，不必等正式导出。
     """
     items = result.get("items") or []
     cfg = result.get("cfg") or {}
     if charts is None:
-        charts = detail
+        charts = bool(cfg.get("xlsx_charts", True)) if detail else False
     # 结果表按本次勾选的指标 + 灵敏度功率档动态生成列
     _metrics = cfg.get("metrics")
     _mode = cfg.get("sens_power_mode", "high")
@@ -13964,7 +14059,37 @@ def run_selftest():
             if "SYST:ERR?" in cmd:
                 return '0,"No error"'
             return ""
+    class _DenyScpi(_SensScpi):
+        """首轮 BLER 配置被 -220 access permission 拒绝；PSW 首查 PAG 后恢复 CEST。"""
+        def __init__(self, *a, **kw):
+            super().__init__(*a, **kw)
+            self.err_q = 0
+            self.cfg_cmds = []
+            self.pag = True
+        def write(self, cmd):
+            if any(k in cmd for k in ("SFRames", "EBLer:TOUT", "TBLocks", "BER:TOUT")):
+                self.cfg_cmds.append(cmd)
+            super().write(cmd)
+        def query(self, cmd, timeout=None, expect=None):
+            if "SYST:ERR?" in cmd:
+                self.err_q += 1
+                if self.err_q == 1:
+                    return '-220,"Parameter error;access permission"'
+                return '0,"No error"'
+            if "PSW:STAT?" in cmd or "CSW:STAT?" in cmd:
+                if self.pag:
+                    self.pag = False
+                    return "PAG"
+                return "CEST"
+            return super().query(cmd, timeout=timeout)
+
     seed12 = refsens_epre_for("OB1", "B100")   # ≈ -124.08
+    # -220 权限拒绝必须在等 CEST 后重发配置一次，避免整档空值走上层 60s 重扫
+    _deny = _DenyScpi(knee=-124.0)
+    measure_sensitivity(_deny, dict(cfg, bler_timeout="3", sensitivity="x"),
+                        {"sensitivity"}, band="OB1", bw="B100", theory_seed=seed12)
+    assert len(_deny.cfg_cmds) == 4, _deny.cfg_cmds  # 两轮 × (SFRames + TOUT)
+
     sens_scpi = _SensScpi(knee=-124.0)
     sres = measure_sensitivity(sens_scpi, dict(cfg, sensitivity="x"),
                                {"sensitivity"}, band="OB1", bw="B100",
@@ -14761,6 +14886,28 @@ def run_selftest():
                          "rows": rows, "wide": wide}]}
     ok, err = export_results(result, os.path.join(td, "r.xlsx"), os.path.join(td, "r.txt"))
     assert ok, err
+    # ⑦-e 图示可选：cfg.xlsx_charts=False 时正式导出不含图表页/隐藏标签页；
+    # 之后用 enhance_existing_xlsx 可对已有 xlsx 补图（不重测、不覆盖原文件）。
+    _nochart_cfg = dict(cfg, xlsx_charts=False)
+    _nochart_res = dict(result, cfg=_nochart_cfg)
+    _nc_x = os.path.join(td, "nochart.xlsx")
+    ok_nc, err_nc = export_results(_nochart_res, _nc_x, os.path.join(td, "nochart.txt"))
+    assert ok_nc, err_nc
+    try:
+        from openpyxl import load_workbook as _lw2
+        _wbn = _lw2(_nc_x)
+        assert all("Chart" not in n for n in _wbn.sheetnames), _wbn.sheetnames
+        assert CHART_LABEL_SHEET not in _wbn.sheetnames, _wbn.sheetnames
+        assert "测试结果" in _wbn.sheetnames and "测试配置" in _wbn.sheetnames
+        _wbn.close()
+        _ok_e, _msg_e = enhance_existing_xlsx(_nc_x)
+        assert _ok_e, _msg_e
+        _wb_e = _lw2(os.path.join(td, "nochart_enhanced.xlsx"))
+        assert "灵敏度Chart" in _wb_e.sheetnames, _wb_e.sheetnames
+        assert _wb_e["灵敏度Chart"]._charts, "补图示后应有图表"
+        _wb_e.close()
+    except ImportError:
+        pass
     # xlsx 版式：数值必须是数字单元格（文本型数字会带绿色三角）+ 全表居中 + 列宽自适应
     assert xlsx_cell_value("-96.30") == -96.3 and xlsx_cell_value("12") == 12
     assert xlsx_cell_value("50@0") == "50@0" and xlsx_cell_value("CH50") == "CH50"
@@ -15458,6 +15605,21 @@ def run_selftest():
         assert _wm["conn_state_q"] == "FETC:WCDMa:SIGN:CSW:STAT?"
         assert conn_query() == _wm["conn_state_q"]
         assert conn_ready("CEST") and not conn_ready("ON")
+        # 初始化建网信道按 band 校验（2026-12-12 续测 -222 修复）：cfg 残留
+        # B1 的 10563/9613 配到 B2 会被仪表拒绝，必须回退 B2 带内低信道+配对 UL
+        assert rat_drivers.wcdma_channel_in_band("2", 10563, "dl") is False
+        assert rat_drivers.wcdma_channel_in_band("2", 9662, "dl") is True
+        _wc_bad, _ = build_signaling_init(
+            {"metrics": {}, "wcdma_dl_channel": 10563, "wcdma_ul_channel": 9613},
+            "2", "B050")
+        assert "RFSettings:CARRier1:CHANnel:DL 9662" in "\n".join(_wc_bad), _wc_bad
+        assert "CARRier:CHANnel:UL 9262" in "\n".join(_wc_bad), _wc_bad
+        _wc_ok, _ = build_signaling_init(
+            {"metrics": {}, "wcdma_dl_channel": 9872, "wcdma_ul_channel": 9472},
+            "2", "B050")
+        _wc_ok_s = "\n".join(_wc_ok)
+        assert "RFSettings:CARRier1:CHANnel:DL 9872" in _wc_ok_s, _wc_ok
+        assert "CARRier:CHANnel:UL 9472" in _wc_ok_s, _wc_ok
         # WCDMA 功率档：MINPower 是 LTE 命令，仪表 -141（144304.log 实证）。
         # Pmin 留空 = 协议最小输出功率 TS34.121 §5.4.3（< -49dBm）→ TPOW -50；
         # 有值才走该闭环目标（用户要自定义低功率点时填 -20）。
@@ -15957,6 +16119,130 @@ def run_selftest():
                for c in _wb0["开关谱Chart"]._charts]
         assert len(_t0) == 2 and all("PCL0" in t for t in _t0), _t0
         _wb0.close()
+        # ⑦-c3 图例具像化：GSM 结果表列头 @自定义 是跨频段合并的语义档，
+        # 图例须按各 band 实际中间 PCL 显示（900 族 PCL12 / DCS·PCS PCL7），
+        # 功率页上下限线同步（用户 2026-12-12 反馈）。不依赖运行时 cfg。
+        _wb1 = _WB()
+        _wb1.remove(_wb1.active)
+        _r1 = _wb1.create_sheet("测试结果")
+        _r1.append(["频段", "带宽", "信道", "Power@PCLmax(dBm)", "Power@自定义(dBm)"])
+        for _b, _p in (("GSM 850", 33.0), ("DCS 1800", 30.0)):
+            for _ch in (128, 190, 251):
+                _r1.append([_b, "200kHz", "CH%d" % _ch, _p, _p - 10])
+        _add_metric_charts(_wb1)
+        _pc = _wb1["PowerChart"]._charts
+        assert len(_pc) == 2, len(_pc)
+        _legends = []
+        for _c in _pc:
+            for _s in _c.series:
+                try:
+                    _nm = (_s.tx.strRef.f if _s.tx and _s.tx.strRef
+                           else (_s.tx.v if _s.tx else ""))
+                except Exception:
+                    _nm = ""
+                _legends.append(str(_nm))
+        assert "PCL12" in _legends and "PCL7" in _legends, _legends
+        assert not any("自定义" in _n for _n in _legends), _legends
+        assert "PCL12上限" in _legends and "PCL7下限" in _legends, _legends
+        # ⑦-c4 图例顺序（用户 2026-12-12 要求）：limit 参考线全部排前，实测曲线在后。
+        # 功率页 limit=功率上下限线（名称以「上限/下限」结尾），须在 PCLmax/PCL12 之前。
+        _pw_chart = _pc[0]
+        _pw_legends = []
+        for _s in _pw_chart.series:
+            try:
+                _pw_legends.append(str(_s.tx.strRef.f if _s.tx and _s.tx.strRef
+                                       else (_s.tx.v if _s.tx else "")))
+            except Exception:
+                _pw_legends.append("")
+        _first_data = min([_pw_legends.index(x) for x in ("PCLmax", "PCL12")
+                           if x in _pw_legends] or [999])
+        _last_limit = max([_pw_legends.index(x) for x in _pw_legends
+                           if x.endswith(("上限", "下限"))] or [-1])
+        assert _last_limit < _first_data, _pw_legends   # limit 全在数据前
+        # 功率上下限必须按各档标称功率分别算，不再全用频段 max 档导致完全重合：
+        # 900 族 PCL12=19dBm → 17~21；DCS PCL7=16dBm → 14~18（PCLmax 33→31~35）。
+        _lab = _wb1[CHART_LABEL_SHEET]
+        # 每个图占一个列块（title 在 row1），同名 limit 在多个 band 各有一份，
+        # 必须按 (图标题, 曲线名) 收集，不能只按曲线名（否则 DCS 覆盖 GSM）。
+        _pw_cols, _cur_title = {}, ""
+        for _col in range(1, _lab.max_column + 1):
+            _title = _lab.cell(row=1, column=_col).value
+            if _title:
+                _cur_title = str(_title)
+            _nm = _lab.cell(row=2, column=_col).value
+            if _nm in ("PCL7上限", "PCL7下限", "PCL12上限", "PCL12下限",
+                       "PCLmax上限", "PCLmax下限"):
+                _pw_cols[(_cur_title, _nm)] = _lab.cell(row=3, column=_col).value
+        # TS45.005 表4.1-4a：900 族 PCL12=19dBm±3 → 16~22；
+        # PCLmax(PCL5=33dBm) 按 §4.1.1(ii) 用 class 最大功率容差 ±2 → 31~35
+        assert abs(_pw_cols.get(("GSM 850 Power", "PCL12上限"), 0) - 22.0) < 1e-6, _pw_cols
+        assert abs(_pw_cols.get(("GSM 850 Power", "PCL12下限"), 0) - 16.0) < 1e-6, _pw_cols
+        assert abs(_pw_cols.get(("GSM 850 Power", "PCLmax上限"), 0) - 35.0) < 1e-6, _pw_cols
+        assert abs(_pw_cols.get(("GSM 850 Power", "PCLmax下限"), 0) - 31.0) < 1e-6, _pw_cols
+        # TS 45.005 表4.1-4b：1800 族 PCL7=16dBm±3 → 13~19；
+        # PCLmax(PCL0=30dBm) 用 class 容差 ±2 → 28~32
+        assert abs(_pw_cols.get(("DCS 1800 Power", "PCL7上限"), 0) - 19.0) < 1e-6, _pw_cols
+        assert abs(_pw_cols.get(("DCS 1800 Power", "PCL7下限"), 0) - 13.0) < 1e-6, _pw_cols
+        assert abs(_pw_cols.get(("DCS 1800 Power", "PCLmax上限"), 0) - 32.0) < 1e-6, _pw_cols
+        assert abs(_pw_cols.get(("DCS 1800 Power", "PCLmax下限"), 0) - 28.0) < 1e-6, _pw_cols
+        # 协议分档容差单一数据源（低功率档放宽，PCLmax 用 class±2）
+        assert rat_drivers.gsm_pcl_power_tolerance("GSM 850", 12) == 3.0
+        assert rat_drivers.gsm_pcl_power_tolerance("GSM 850", 5) == 2.0   # PCLmax=class±2
+        assert rat_drivers.gsm_pcl_power_tolerance("GSM 850", 17) == 5.0
+        assert rat_drivers.gsm_pcl_power_tolerance("DCS 1800", 7) == 3.0
+        assert rat_drivers.gsm_pcl_power_tolerance("DCS 1800", 11) == 4.0
+        assert rat_drivers.gsm_pcl_power_tolerance("DCS 1800", 0) == 2.0   # PCLmax=class±2
+        assert rat_drivers.gsm_pcl_power_tolerance("DCS 1800", 5, "extreme") == 4.0
+        # PCS 1900 只有 PCL0~15，没有 PCL30/31（用户 2026-12-12 指出）：
+        # 超工具范围的高功率档一律 None，不能凭协议表凭空造档位。
+        assert rat_drivers.gsm_pcl_allowed("PCS 1900") == (0, 15)
+        assert rat_drivers.gsm_pcl_power_tolerance("PCS 1900", 16) is None
+        assert rat_drivers.gsm_pcl_power_tolerance("PCS 1900", 30) is None
+        assert rat_drivers.gsm_pcl_power_tolerance("DCS 1800", 30) is None
+        assert rat_drivers.gsm_pcl_power_tolerance("GSM 850", 4) is None   # 900 族从 PCL5 起
+        _wb1.close()
+        # ⑦-c5 相差图 limit（用户 2026-12-12 反馈「相差 limit 曲线没显示」）：
+        # 结果表已有 PhaseErr Limit(deg)=5°（TS45.005 §4.6.1 RMS），families 旧版
+        # lim_core=None 从不读它 → 图例只有实测曲线。现须有「limit」且排在最前。
+        _wb2 = _WB()
+        _wb2.remove(_wb2.active)
+        _r2 = _wb2.create_sheet("测试结果")
+        _r2.append(["频段", "带宽", "信道", "PhaseErr@PCLmax(deg)",
+                    "PhaseErr Limit(deg)"])
+        for _ch in (128, 190, 251):
+            _r2.append(["GSM 850", "200kHz", "CH%d" % _ch, 3.2, 5.0])
+        _add_metric_charts(_wb2)
+        assert "PhaseErrChart" in _wb2.sheetnames, _wb2.sheetnames
+        _pe = _wb2["PhaseErrChart"]._charts[0]
+        _pe_names = []
+        for _s in _pe.series:
+            try:
+                _pe_names.append(str(_s.tx.strRef.f if _s.tx and _s.tx.strRef
+                                     else (_s.tx.v if _s.tx else "")))
+            except Exception:
+                _pe_names.append("")
+        assert _pe_names and _pe_names[0] == "limit", _pe_names
+        # limit 值必须是协议的 5°，不是留空
+        _plab = _wb2[CHART_LABEL_SHEET]
+        _pv = [_plab.cell(row=3, column=_c).value
+               for _c in range(1, _plab.max_column + 1)
+               if _plab.cell(row=2, column=_c).value == "limit"]
+        assert _pv and all(abs(v - 5.0) < 1e-6 for v in _pv), _pv
+        _wb2.close()
+        # ⑦-c6 页签顺序（用户 2026-12-12 要求）：所有数据页在图示页之前。
+        _wb3 = _WB()
+        _wb3.remove(_wb3.active)
+        for _n in ("测试结果", "GSM 850", "开关谱", "调制谱",
+                   "PowerChart", "开关谱Chart", "调制谱Chart", CHART_LABEL_SHEET):
+            _wb3.create_sheet(_n)
+        _apply_sheet_order(_wb3)
+        _sn = _wb3.sheetnames
+        _data_end = max(_sn.index("开关谱"), _sn.index("调制谱"))
+        _chart_begin = min(_sn.index(n) for n in
+                           ("PowerChart", "开关谱Chart", "调制谱Chart"))
+        assert _data_end < _chart_begin, _sn
+        assert _sn[-1] == CHART_LABEL_SHEET, _sn
+        _wb3.close()
         # ⑦-d 限值表必须是 3GPP 原表的值（TS 45.005 §4.2.1.3 表 a1)/b1)、§4.2.2 表 4.2-4a）
         #      开关谱是绝对 dBm：≤37 dBm 行 400/600/1200/1800 = -23/-26/-32/-36
         assert rat_drivers.gsm_sw_spectrum_limit(0.4) == -23.0
@@ -17342,6 +17628,7 @@ class App(tk.Tk):
 
         # 终测仪行（仪表型号下拉可扩展；RF口/RX 由接收模式下拉自动决定）
         self.rat_var = V("rat")                 # 制式：LTE / WCDMA / GSM
+        self.xlsx_charts_var = B("xlsx_charts")  # 正式导出是否生成图示页（默认 True）
         self.instrument_var = V("instrument")   # 下拉候选 = INSTRUMENT_MODELS
         # 接口下拉：候选按当前仪表型号取能力表；旧配置没有 cmw_link 时按地址推断，
         # 避免升级后地址是 GPIB 串而接口显示 LAN
@@ -17829,6 +18116,30 @@ class App(tk.Tk):
                 "  频段/带宽、指标文案、信道列标题会随制式同步；\n"
                 "  传输/电源/断点/导出流程不变"))
             self.rat_btns[_name] = _btn
+
+        # 报告图示开关与事后补生成入口（放在制式栏右侧，与制式选择同一行）。
+        # xlsx_charts 默认 True；关掉可显著减小全信道报告体积（隐藏 Chart标签
+        # 数据页 + 图表 XML），需要时在界面点【报告补图示】对已有 xlsx 再生成。
+        self.xlsx_charts_cb = ttk.Checkbutton(
+            rat_bar, text="生成图示", variable=self.xlsx_charts_var)
+        self.xlsx_charts_cb.pack(side="right", padx=(6, 2))
+        _attach_tip(self.xlsx_charts_cb, lambda: (
+            "正式导出的 Excel 是否包含图表页（PowerChart/ACLRChart/EVMChart/\n"
+            "FreqErrChart/PhaseErrChart/灵敏度Chart/开关谱Chart/调制谱Chart）：\n"
+            "• 勾选（默认）：报告带曲线，全信道 GSM 约 2.4MB\n"
+            "• 不勾：只导数据页，约 1.7MB；测试照常进行，判定/标红不受影响\n"
+            "• 事后要补图：点右侧【报告补图示】选已有 xlsx 即可，不用重测\n"
+            "• 测试过程中的 partial 快照不受此开关影响（仍按 partial_charts）"))
+        self.btn_add_charts = ttk.Button(
+            rat_bar, text="报告补图示", width=11, style="Inline.TButton",
+            command=self._enhance_report_dialog)
+        self.btn_add_charts.pack(side="right", padx=(2, 4))
+        _attach_tip(self.btn_add_charts, lambda: (
+            "给已有 Excel 报告补上图表页（不需重新测试，也不改原文件）：\n"
+            "• 选一份本工具导出的实测 xlsx\n"
+            "• 自动加空值标橙、超限标红、各指标图表页与隐藏标签页\n"
+            "• 另存为 <原名>_enhanced.xlsx，原文件保持不动\n"
+            "• 若选的已是 enhanced 文件，会先清理旧图再重建，不会重复叠加"))
 
         # ===== 中间：频段 → 带宽 → 指标，自上而下依次分布 =====
         mid = ttk.Frame(root)
@@ -20249,6 +20560,7 @@ class App(tk.Tk):
         _psu_lan, _psu_gp = self._addr_slots("psu")
         cfg.update({
             "rat": self.rat_var.get().strip(),
+            "xlsx_charts": bool(self.xlsx_charts_var.get()),  # 正式导出是否带图示
             "instrument": self.instrument_var.get().strip(),
             "psu_model": self.psu_model_var.get().strip(),
             "cmw_ip": _cmw_lan,
@@ -20640,6 +20952,23 @@ class App(tk.Tk):
             _start = max(0, min(_start, len(_combos) - 1))
             first = _combos[_start]
             band, bw = first[0], first[1]
+            # 初始化建网必须用首组合的实际信道（combos 第 4 项）：WCDMA 驱动
+            # 旧实现拿 cfg 里的默认 B1 信道 10563/9613，续测首组合是 B2 时就
+            # 下发越界信道，仪表回 -222（2026-12-12 163700.log 实证）。
+            # 用局部副本传给建网命令，不改写用户配置、不污染落盘。
+            _init_cfg = cfg
+            if _norm_rat(cfg.get("rat")) == "WCDMA" and len(first) > 3:
+                try:
+                    _init_dl = int(first[3])
+                except (TypeError, ValueError):
+                    _init_dl = None
+                if _init_dl is not None and rat_drivers.wcdma_channel_in_band(
+                        band, _init_dl, "dl"):
+                    _init_ul = rat_drivers.wcdma_dl_to_ul_uarfcn(band, _init_dl)
+                    _init_cfg = dict(cfg)
+                    _init_cfg["wcdma_dl_channel"] = _init_dl
+                    if _init_ul is not None:
+                        _init_cfg["wcdma_ul_channel"] = _init_ul
             if _start:
                 self.log("[续测] 初始化按第 %d 个组合建网：%s / %s"
                          % (_start + 1, band_label(band) if band else "默认",
@@ -20687,7 +21016,7 @@ class App(tk.Tk):
             # 反了（先 CFUN 再建小区）：模组 CFUN=1 时小区还没起来，扫一圈没信号
             # 就进入 idle 省电模式——等你小区建好，模组已经放弃主动搜网了。
             self.msg_queue.put(("init_progress", "初始化 1/4：仪表已连接，正在建立小区…"))
-            cmds, meta = build_signaling_init(cfg, band, bw)
+            cmds, meta = build_signaling_init(_init_cfg, band, bw)
             for cmd in cmds:
                 scpi.write(cmd)
                 self.log("[SCPI] " + cmd)
@@ -23351,6 +23680,44 @@ class App(tk.Tk):
         except Exception as e:
             self._set_status("打开 config.json 失败: %s" % e)
 
+    def _enhance_report_dialog(self):
+        """【报告补图示】：选已有 xlsx → 补空值标橙/超限标红/各指标图表页。
+
+        复用 enhance_existing_xlsx（与命令行 --enhance-xlsx 同一路径），另存为
+        <原名>_enhanced.xlsx，不覆盖原文件、不重新测量。测量中禁用，避免同一
+        文件被两个线程同时读写。
+        """
+        if getattr(self, "busy", False):
+            messagebox.showwarning("报告补图示", "测量/初始化进行中，结束后再操作。",
+                                   parent=self)
+            return
+        path = filedialog.askopenfilename(
+            parent=self, title="选择要补图示的 Excel 报告",
+            initialdir=RESULT_DIR,
+            filetypes=[("Excel 报告", "*.xlsx"), ("所有文件", "*.*")])
+        if not path:
+            return
+        self._set_status("正在给 %s 补图示…" % os.path.basename(path))
+
+        def worker():
+            try:
+                ok, msg = enhance_existing_xlsx(path)
+            except Exception as exc:
+                ok, msg = False, "补图示异常: %s" % exc
+            self.msg_queue.put(("enhance_done", (ok, msg)))
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _on_enhance_done(self, ok, msg):
+        """报告补图示完成回调（主线程）：日志 + 状态栏 + 结果提示。"""
+        self.log("[报告补图示] %s" % msg)
+        if ok:
+            self._set_status("报告补图示完成: %s" % msg)
+            messagebox.showinfo("报告补图示", "已生成：\n%s" % msg, parent=self)
+        else:
+            self._set_status("报告补图示失败: %s" % msg)
+            messagebox.showerror("报告补图示", msg, parent=self)
+
     # ---------------- 自动消失提示框 ----------------
     def _show_auto_notice(self, title, text, ms=None):
         """非模态提示框：ms 毫秒后自动关闭，无需人工点击确认。
@@ -23466,6 +23833,9 @@ class App(tk.Tk):
                 _n += 1
                 if kind == "log":
                     self._log_direct(payload)
+                    continue
+                if kind == "enhance_done":
+                    self._on_enhance_done(*payload)
                     continue
                 if kind == "at_breaker":
                     # AT 口连续零回显 → 已熔断：日志 + 红字状态栏 + 非模态提示。

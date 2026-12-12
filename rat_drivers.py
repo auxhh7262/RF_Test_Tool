@@ -360,6 +360,32 @@ def wcdma_dl_to_ul_uarfcn(band_key, dl_uarfcn):
         return None
 
 
+def wcdma_channel_in_band(band_key, uarfcn, direction="dl"):
+    """UARFCN 是否落在该 WCDMA 频段的某个 UARFCN 段内（严格范围）。
+
+    wcdma_dl_to_ul_uarfcn() 末尾有「按全段 n_min 偏移」兜底，越界的 DL 也会
+    算出 UL（B2 传 DL10563 返回 10163），不能拿它的返回值判断信道合法性。
+    初始化建网必须做本函数的严格校验，否则把 B1 残留信道配到 B2 会被仪表
+    回 -222 Data out of range（2026-12-12 续测日志实证）。
+    """
+    if uarfcn in (None, ""):
+        return False
+    try:
+        n = int(uarfcn)
+    except (TypeError, ValueError):
+        return False
+    bands, _ = load_band_data(RAT_WCDMA)
+    rec = bands.get(str(band_key).lstrip("Bb")) or bands.get(str(band_key)) or {}
+    segs = ((rec.get("uarfcn") or {}).get(direction) or {}).get("segments") or []
+    for seg in segs:
+        try:
+            if int(seg.get("n_min", 0)) <= n <= int(seg.get("n_max", 0)):
+                return True
+        except (TypeError, ValueError):
+            continue
+    return False
+
+
 def wcdma_uarfcn_freq_mhz(uarfcn, band=None, direction="dl"):
     """WCDMA UARFCN → 中心频率 MHz。
 
@@ -889,6 +915,59 @@ def gsm_pcl_dbm(band_key, pcl):
         return None
 
 
+# ---------------------------------------------------------------------------
+# GSM 各功率控制等级的**输出功率容差**（TS 45.005 表 4.1-4a/4b/4c）
+#   注意：限值不是各档统一 ±2dB，而是随 PCL 分档变化——高功率档 ±2/±3、
+#   低功率档放宽到 ±4/±5。功率图上下限、判定必须按这张表取。
+#   报告按 normal conditions（常规工作环境）取；extreme 供极端条件参考。
+#   table 4.1-4a：GSM400/900/ER/850/700，PCL 0-2=39dBm±2 / 3-15=±3 / 16-19=±5
+#   table 4.1-4b：DCS1800，29=36±2 / 30-8=±3 / 9-13=±4 / 14-19=±5
+#   table 4.1-4c：PCS1900 同 DCS（PCL0/3 class1/2 例外 ±2，本工具按 class3/4）
+# ---------------------------------------------------------------------------
+def gsm_pcl_power_tolerance(band_key, pcl, conditions="normal"):
+    """返回该 PCL 的功率容差 (dB)；取不到返回 None。
+
+    conditions: 'normal'（默认，报告口径）或 'extreme'。
+
+    口径（TS 45.005 §4.1.1）：
+      · 最高功率档（PCLmax：900族=5、DCS/PCS=0）命令功率等于该 power class
+        最大标称功率，按 §4.1.1(ii) 适用 **class 最大功率容差**（表 4.1-1，
+        normal ±2 / extreme ±2.5），不是逐 PCL 表的 ±3。
+      · 其余档按逐 PCL 表 4.1-4a（900 族）/ 4.1-4b（DCS）/ 4.1-4c（PCS）。
+      · 只覆盖工具实际可测范围：900 族 5~19、DCS/PCS 0~15（见 gsm_pcl_allowed）。
+        协议表里 900 族 0~4、DCS 29~31、PCS 30/31 等更高功率档本工具不测
+        （PCS 1900 根本没有 PCL30/31 档），超范围一律返回 None。
+    """
+    try:
+        p = int(pcl)
+    except (TypeError, ValueError):
+        return None
+    fam = gsm_pcl_family(band_key)
+    # §4.1.1(ii)：PCL = 该 class 最大标称功率时用 class 容差（表 4.1-1）
+    if p == gsm_maxpower_pcl(band_key):
+        return 2.0 if str(conditions).lower().startswith("norm") else 2.5
+    # 严格按工具可测范围，超范围一律 None（不凭协议表造档位）
+    lo, hi = gsm_pcl_allowed(band_key)
+    if not (lo <= p <= hi):
+        return None
+    if fam == "900":
+        # TS 45.005 表 4.1-4a：GSM400/900/ER/850/700（本工具测 5~19）
+        if p <= 15:
+            n, e = 3.0, 4.0
+        else:  # 16~19
+            n, e = 5.0, 6.0
+    else:
+        # TS 45.005 表 4.1-4b (DCS) / 4.1-4c (PCS)：本工具测 0~15，
+        # 两族在 0~15 的标称功率与容差完全一致，无需分族。
+        if p <= 8:
+            n, e = 3.0, 4.0
+        elif p <= 13:
+            n, e = 4.0, 5.0
+        else:  # 14~15
+            n, e = 5.0, 6.0
+    return n if str(conditions).lower().startswith("norm") else e
+
+
 def gsm_arfcn_ul_freq_mhz(band_key, arfcn):
     """ARFCN → 上行载波频率 MHz（TS 45.005 表 5.2 口径）。
 
@@ -1127,14 +1206,38 @@ class WcdmaProfile(object):
             c.append("CONF:%s:CARRier:BAND OB%s" % (p, ob))
 
         # 4. 信道配置（参考 L47-50）——直接设 DL，再查 UL 后设 UL
-        try:
-            dl_ch = int(cfg.get("wcdma_dl_channel", 10563) or 10563)
-        except (TypeError, ValueError):
-            dl_ch = 10563
-        try:
-            ul_ch = int(cfg.get("wcdma_ul_channel", 9613) or 9613)
-        except (TypeError, ValueError):
-            ul_ch = dl_ch - 950   # 默认间隔
+        # 2026-12-12 修：旧实现无条件用 B1 默认 10563/9613，与传入 band 无关；
+        # 断点续测按 B2 建网时下发 B1 信道，仪表回 -222 越界。现在按当前 band
+        # 严格校验 cfg 里的信道（可能是上次测别的频段残留），越界则回退到本
+        # 频段低信道 + 协议配对 UL。正常从头测时主流程会传入 combos[0] 的实际
+        # 信道，这里仍保留带内优先，避免误改用户显式指定。
+        _bk = str(band).lstrip("Bb") if band else ""
+
+        def _cfg_ch(key):
+            v = cfg.get(key)
+            if v in (None, ""):
+                return None
+            try:
+                return int(v)
+            except (TypeError, ValueError):
+                return None
+
+        dl_ch = _cfg_ch("wcdma_dl_channel")
+        if dl_ch is not None and _bk and not wcdma_channel_in_band(_bk, dl_ch, "dl"):
+            dl_ch = None
+        if dl_ch is None:
+            try:
+                _rec = load_band_data(RAT_WCDMA)[0].get(_bk) or {}
+                dl_ch = int(wcdma_channel_positions(_rec, 3)[0][1])
+            except (IndexError, TypeError, ValueError):
+                dl_ch = 10563
+        ul_ch = _cfg_ch("wcdma_ul_channel")
+        if ul_ch is not None and _bk and not wcdma_channel_in_band(_bk, ul_ch, "ul"):
+            ul_ch = None
+        if ul_ch is None and _bk:
+            ul_ch = wcdma_dl_to_ul_uarfcn(_bk, dl_ch)
+        if ul_ch is None:
+            ul_ch = dl_ch - 950   # 默认间隔（无频段信息时的最后兜底）
         c.append("CONF:%s:RFSettings:CARRier1:CHANnel:DL %d" % (p, dl_ch))
         c.append("CONF:%s:RFSettings:CARRier:CHANnel:UL %d" % (p, ul_ch))
 
