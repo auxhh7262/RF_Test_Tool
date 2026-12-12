@@ -3576,6 +3576,13 @@ CONFIG_DEFAULTS = {
     # 参考工具实测用 -80：TX 测量点定在这里，既留足链路余量又不会把 UE
     # 压到饱和。灵敏度扫描时由 sens 流程另行改电平，与本项无关。
     "gsm_level": "-80",
+    # 判定限值（2026-12-11 对照 3GPP 核定，详见 rat_drivers 协议常量）：
+    #   evm_lim  : EVM 上限 %；实测上行固定 QPSK → 协议 17.5（16QAM 应 12.5，
+    #              64QAM 9.0，见 EVM_LIMIT_LTE_PCT，当前不测高阶调制）。
+    #   aclr_lim : 仅制式未知时回退；实际 ACLR 按邻道取协议值——LTE E-UTRA=30/
+    #              UTRA1=33/UTRA2=36，WCDMA UTRA1=33/UTRA2=43。
+    #   freq_lim : 仅取不到上行载频时回退；LTE/WCDMA 频差按 0.1ppm×fUL 自动判，
+    #              GSM 按 0.1ppm×ARFCN（原固定 100Hz 在 B1/B41 误杀、B5/B8 放过）。
     "evm_lim": "17.5", "aclr_lim": "30", "freq_lim": "100", "sens_lim": "",
     # 测试场景（TX/RX 公用）：high=Pmax / low=Pmin / both=Pmax+Pmin（两档都测，双列结果）
     # 旧配置键 sens_power_mode 保留为兼容别名，load_config / _read_cfg 会双向同步。
@@ -9586,14 +9593,18 @@ def _make_rows_wcdma(data, limits=None):
     rows.append(["相差", "相位误差 RMS", fmt(data.get("phase")), "deg", ""])
     rows.append(["频差", "载波频率误差", fmt(data.get("freq")), "Hz",
                  judge_max(data.get("freq"), limits.get("freq_lim"))])
+    # ACLR 按邻道取 3GPP 协议值（TS 25.101 表6.11）：UTRA1=33、UTRA2=43 dB。
+    # 旧实现统一用 aclr_lim(30) 会把 30~33 dB 的不合格 UTRA1 误判 PASS。
+    _a1 = rat_drivers.ACLR_LIMIT_WCDMA_UTRA1_DB
+    _a2 = rat_drivers.ACLR_LIMIT_WCDMA_UTRA2_DB
     rows.append(["ACLR", "UTRA1 下邻道 (-5MHz)", fmt(data.get("aclr_utra1_lo")), "dBc",
-                 judge_min(data.get("aclr_utra1_lo"), limits.get("aclr_lim"))])
+                 judge_min(data.get("aclr_utra1_lo"), _a1)])
     rows.append(["ACLR", "UTRA1 上邻道 (+5MHz)", fmt(data.get("aclr_utra1_hi")), "dBc",
-                 judge_min(data.get("aclr_utra1_hi"), limits.get("aclr_lim"))])
+                 judge_min(data.get("aclr_utra1_hi"), _a1)])
     rows.append(["ACLR", "UTRA2 下邻道 (-10MHz)", fmt(data.get("aclr_utra2_lo")), "dBc",
-                 judge_min(data.get("aclr_utra2_lo"), limits.get("aclr_lim"))])
+                 judge_min(data.get("aclr_utra2_lo"), _a2)])
     rows.append(["ACLR", "UTRA2 上邻道 (+10MHz)", fmt(data.get("aclr_utra2_hi")), "dBc",
-                 judge_min(data.get("aclr_utra2_hi"), limits.get("aclr_lim"))])
+                 judge_min(data.get("aclr_utra2_hi"), _a2)])
     psu = data.get("psu_high") or data.get("psu") or {}
     if psu:
         rows.append(["电流", "对应电流 (发射)", fmt(psu.get("current"), 1), "mA", ""])
@@ -9648,14 +9659,23 @@ def make_rows(data, limits=None):
 
     rows.append(["功率", "Power (TX)", fmt(tx_power), "dBm",
                  judge_max(tx_power, limits.get("evm_lim")) if False else ""])
+    # ACLR 按邻道取 3GPP 协议值（TS36.101 表6.6.2.3.1-1 / 6.6.2.3.2-1）：
+    # E-UTRA=30、UTRA1=33、UTRA2=36 dB。旧实现 UTRA 邻道留空不判。
+    _ae = rat_drivers.ACLR_LIMIT_LTE_EUTRA_DB
+    _a1 = rat_drivers.ACLR_LIMIT_LTE_UTRA1_DB
+    _a2 = rat_drivers.ACLR_LIMIT_LTE_UTRA2_DB
     rows.append(["ACLR", "E-UTRA 下邻道", fmt(ac_eutra_lo), "dB",
-                 judge_min(ac_eutra_lo, limits.get("aclr_lim"))])
+                 judge_min(ac_eutra_lo, _ae)])
     rows.append(["ACLR", "E-UTRA 上邻道", fmt(ac_eutra_hi), "dB",
-                 judge_min(ac_eutra_hi, limits.get("aclr_lim"))])
-    rows.append(["ACLR", "UTRA1 下邻道", fmt(ac_utra1_lo), "dB", ""])
-    rows.append(["ACLR", "UTRA1 上邻道", fmt(ac_utra1_hi), "dB", ""])
-    rows.append(["ACLR", "UTRA2 下邻道", fmt(ac_uttra2_lo), "dB", ""])
-    rows.append(["ACLR", "UTRA2 上邻道", fmt(ac_utra2_hi), "dB", ""])
+                 judge_min(ac_eutra_hi, _ae)])
+    rows.append(["ACLR", "UTRA1 下邻道", fmt(ac_utra1_lo), "dB",
+                 judge_min(ac_utra1_lo, _a1)])
+    rows.append(["ACLR", "UTRA1 上邻道", fmt(ac_utra1_hi), "dB",
+                 judge_min(ac_utra1_hi, _a1)])
+    rows.append(["ACLR", "UTRA2 下邻道", fmt(ac_uttra2_lo), "dB",
+                 judge_min(ac_uttra2_lo, _a2)])
+    rows.append(["ACLR", "UTRA2 上邻道", fmt(ac_utra2_hi), "dB",
+                 judge_min(ac_utra2_hi, _a2)])
     rows.append(["EVM", "EVM RMS (low)", fmt(evm_rms), "%",
                  judge_max(evm_rms, limits.get("evm_lim"))])
     rows.append(["EVM", "EVM Peak (low)", fmt(evm_peak), "%", ""])
@@ -9752,6 +9772,10 @@ def _build_fail_flags(wide_values, combo_label, cfg, headers=None,
         }
     except Exception:
         lims = {}
+    # 协议限值按制式取：ACLR 按邻道（LTE E-UTRA30/UTRA1 33/UTRA2 36，
+    # WCDMA UTRA1 33/UTRA2 43），频差按 0.1ppm×fUL。旧实现把 ACLR 邻道
+    # 统一用 30、频差用固定 100Hz，均非协议值（见 rat_drivers 协议常量）。
+    _rat_key = str(cfg.get("rat") or (RAT.key if RAT is not None else "") or "").upper()
     # combo 列数 = wide_headers() 的组合列数，指标列从这之后开始。
     # 2026-12-04 截图 bug：这里曾写 GSM=4 / 其它=3，漏了 Frequency 列
     # （表头是 Band/BW/Channel/Frequency[+PCL] 共 4/5 列），导致所有指标
@@ -9801,15 +9825,23 @@ def _build_fail_flags(wide_values, combo_label, cfg, headers=None,
             # GSM PhaseErr(RMS)：TS 45.005 §4.6.1 ≤ 5°
             fail = abs(fv) > float(_gsm_lims.get("phase") or 0.0)
         elif col_key.startswith("freqerr") or col_key == "freq":
-            lim = lims.get("freq_lim", "")
-            if lim:
+            # LTE/WCDMA 频差：TS 36.101 §6.5.1 / TS 25.101 §6.3 的 0.1ppm×fUL。
+            # 协议限值取不到载频时返回 None → 不判（比固定 100Hz 误判安全）。
+            lim = (lte_wcdma_freq_err_limit_hz(combo_label, _rat_key)
+                   if _rat_key in ("LTE", "WCDMA") else None)
+            if lim is not None:
                 try: fail = abs(fv) > float(lim)
-                except ValueError: pass
+                except (TypeError, ValueError): pass
         elif col_key.startswith("aclr"):
-            lim = lims.get("aclr_lim", "")
-            if lim:
+            # ACLR 按邻道分别判定（越大越好，低于下限即 fail）。
+            # col_key 形如 aclr_eutra_lo / aclr_utra1_hi / aclr_utra2_lo。
+            _nb = ("utra1" if "utra1" in col_key else
+                   "utra2" if "utra2" in col_key else
+                   "eutra1" if "eutra" in col_key else None)
+            lim = rat_drivers.aclr_limit_db(_rat_key, _nb) if _nb else None
+            if lim is not None:
                 try: fail = fv < float(lim)
-                except ValueError: pass
+                except (TypeError, ValueError): pass
         elif col_key.startswith("sensitivity"):
             lim = lims.get("sens_lim", "")
             if lim:
@@ -10691,7 +10723,7 @@ XLSX_COLOR_LEGEND = "红=数值比 limit 差；橙=未测到数据或该档 TX �
 
 
 def xlsx_highlight_kind(header, val, limits=None, sens_limit=None,
-                        combo_limits=None):
+                        combo_limits=None, rat_key=None):
     """判定结果表某个单元格的高亮类型：'fail'（红）/ 'empty'（橙）/ None。
 
     主导出（export_results）与旧报告增强（enhance_existing_xlsx）共用，保证
@@ -10699,14 +10731,15 @@ def xlsx_highlight_kind(header, val, limits=None, sens_limit=None,
 
     表头是导出用的两行表头、并带 @Pmax/@Pmin 场景后缀（如
     "E-UTRA1-L@Pmax\\n(dB)"），这里统一去掉换行/空格后再匹配：
-      - EVM RMS / Freq Error：越小越好，绝对值超上限即 fail（evm_lim/freq_lim）
-      - FreqErr / PhaseErr（GSM 专属表头）：3GPP 固定限值，由 combo_limits
-        传入（freq=0.1ppm×上行载波随 ARFCN 缩放，phase=RMS 5°）；没有
-        combo_limits 就不判（旧报告增强没有组合上下文）
-      - E-UTRA1-L / E-UTRA1-R：邻道泄漏比，越大越好，低于下限即 fail（aclr_lim）
+      - EVM RMS：越小越好，绝对值超 evm_lim 即 fail（实测固定 QPSK→协议 17.5%）
+      - FreqError / 频率误差（LTE/WCDMA）：0.1ppm×上行载频，由 combo_limits.freq
+        传入；取不到载频回退 freq_lim。FreqErr（GSM 专属表头）：0.1ppm×ARFCN。
+      - PhaseErr（GSM）：RMS ≤ 5°，combo_limits.phase；无 combo_limits 不判。
+      - E-UTRA1/UTRA1/UTRA2 邻道：邻道泄漏比，越大越好，低于 3GPP 协议下限即
+        fail（LTE 30/33/36 dB、WCDMA UTRA1=33/UTRA2=43 dB，按 rat_key 取）。
       - Sens@Pmax / Sens@Pmin：越小越好，高于该组合的 3GPP REFSENS 即 fail
         （限值取「Sens limit」列；没有限值就不判）
-      - 其余列（功率/电压/电流/UTRA ACLR/Desense 等）没有配置限值，只判空值
+      - 其余列（功率/电压/电流/Desense 等）没有配置限值，只判空值
     """
     h = str(header or "").replace("\n", "").replace(" ", "")
     if val is None or (isinstance(val, str) and not val.strip()):
@@ -10729,8 +10762,17 @@ def xlsx_highlight_kind(header, val, limits=None, sens_limit=None,
             return None
 
     if h.startswith("EVM") or h.startswith("FreqError") or h.startswith("频率误差"):
-        lim = _lim("evm_lim") if "EVM" in h else _lim("freq_lim")
-        if lim is not None and abs(v) > lim:
+        # EVM：实测上行固定 QPSK，协议上限 17.5%（TS36.101 表6.5.2.1.1-1 /
+        # TS25.101 §6.8.2.1）；仍尊重用户配置的 evm_lim 以保留可调空间。
+        # LTE/WCDMA 频差：改按 0.1ppm×fUL 自动算（combo_limits.freq），不再用
+        # 固定 freq_lim=100；GSM 频差也走 combo_limits.freq（0.1ppm×ARFCN）。
+        if "EVM" in h:
+            lim = _lim("evm_lim")
+        else:
+            lim = (combo_limits or {}).get("freq")
+            if lim is None:
+                lim = _lim("freq_lim")  # 取不到载频时回退旧配置，避免漏判
+        if lim is not None and abs(v) > float(lim):
             return "fail"
     elif h.startswith("FreqErr"):
         # GSM 频差：3GPP 限值随组合 ARFCN 缩放，由调用方按组合算好传入
@@ -10742,9 +10784,16 @@ def xlsx_highlight_kind(header, val, limits=None, sens_limit=None,
         lim = (combo_limits or {}).get("phase")
         if lim is not None and abs(v) > float(lim):
             return "fail"
-    elif h.startswith("E-UTRA1-"):
-        lim = _lim("aclr_lim")
-        if lim is not None and v < lim:
+    elif h.startswith("E-UTRA1-") or h.startswith("UTRA1-") or h.startswith("UTRA2-"):
+        # ACLR 邻道下限按协议：LTE E-UTRA=30/UTRA1=33/UTRA2=36；
+        # WCDMA UTRA1=33/UTRA2=43。越大越好，低于下限即 fail。
+        _rk = str(rat_key or "").upper()
+        _nb = ("eutra1" if h.startswith("E-UTRA1-") else
+               "utra1" if h.startswith("UTRA1-") else "utra2")
+        lim = rat_drivers.aclr_limit_db(_rk, _nb)
+        if lim is None:
+            lim = _lim("aclr_lim")  # 制式未知时回退旧配置
+        if lim is not None and v < float(lim):
             return "fail"
     elif (h.startswith("Sens@") or h.startswith("灵敏度FullBW") or
           h.startswith("大功率灵敏度") or h.startswith("小功率灵敏度")):
@@ -10928,6 +10977,55 @@ def gsm_combo_cell_limits(combo_label):
     return {"freq": lim_f, "phase": float(rat_drivers.GSM_PHASE_RMS_LIMIT)}
 
 
+def lte_wcdma_freq_err_limit_hz(combo_label, rat_key=None):
+    """LTE/WCDMA 频率误差协议限值（Hz）= 0.1 ppm × 上行载频。
+
+    TS 36.101 §6.5.1 / TS 25.101 §6.3：±0.1 ppm，随载频缩放。旧的固定
+    100 Hz 判据在高频段（B1 1950MHz→195Hz）误杀、低频段（B5/B8 850MHz→85Hz）
+    放过，且与 GSM 的 ppm 口径不一致。这里按 combo 解析 band + 信道换算 fUL，
+    取不到频率返回 None（不判定，比误判安全）。
+
+    combo_label 形如 'B1 / 10MHz / 低(CH50)'；WCDMA 信道是 DL UARFCN，需经
+    wcdma_dl_to_ul_uarfcn + wcdma_channel_freq_mhz(...,'ul') 换上行载频；LTE
+    是 DL EARFCN，经 ul_earfcn_from_dl + earfcn_to_ul_center_mhz 换上行。
+    """
+    rk = str(rat_key or (RAT.key if RAT is not None else "") or "").upper()
+    if rk not in ("LTE", "WCDMA"):
+        return None
+    try:
+        parts = [p.strip() for p in str(combo_label or "").split("/")]
+        band = parts[0] if parts else ""
+        _m = re.search(r"CH\s*(\d+)", parts[2] if len(parts) > 2 else "")
+        n = int(_m.group(1)) if _m else None
+        if n is None:
+            return None
+        if rk == "WCDMA":
+            ul_n = rat_drivers.wcdma_dl_to_ul_uarfcn(band, n)
+            f_ul = (rat_drivers.wcdma_channel_freq_mhz(band, ul_n, "ul")
+                    if ul_n is not None else None)
+            ppm = rat_drivers.FREQ_ERR_PPM_WCDMA
+        else:
+            ul_n = ul_earfcn_from_dl(band, n)
+            f_ul = earfcn_to_ul_center_mhz(band, ul_n) if ul_n is not None else None
+            ppm = rat_drivers.FREQ_ERR_PPM_LTE
+        return rat_drivers.freq_err_limit_hz(f_ul, ppm)
+    except Exception:
+        return None
+
+
+def cell_aclr_limits(combo_label, rat_key=None):
+    """按制式返回该组合各邻道的 ACLR 协议限值 dict（GUI 标红 / xlsx 共用）。
+
+    {'eutra1': 30|None, 'utra1': 33, 'utra2': 36|43}；WCDMA 无 E-UTRA 邻道。
+    """
+    rk = str(rat_key or (RAT.key if RAT is not None else "") or "").upper()
+    return {
+        "eutra1": rat_drivers.aclr_limit_db(rk, "eutra1"),
+        "utra1": rat_drivers.aclr_limit_db(rk, "utra1"),
+        "utra2": rat_drivers.aclr_limit_db(rk, "utra2"),
+    }
+
+
 def xlsx_limit_columns(headers, cfg=None, rat_key="LTE"):
     """给结果表每个有判定口径的指标插入一列独立 Limit（灵敏度已有 Sens limit）。
 
@@ -10951,11 +11049,19 @@ def xlsx_limit_columns(headers, cfg=None, rat_key="LTE"):
         if core.startswith("EVM"):
             lim = ("EVM Limit\n(%)", ("cfg", "evm_lim"))
         elif core.startswith("FreqError") or core.startswith("FreqErr"):
+            # GSM 走 0.1ppm×ARFCN；LTE/WCDMA 走 0.1ppm×fUL；两者都随组合缩放，
+            # 与标红判定同口径，不再显示固定 100 Hz。
+            _fk = ("gsm_freq" if rat_key == "GSM" else
+                   "rat_freq" if rat_key in ("LTE", "WCDMA") else "cfg")
             lim = ("FreqErr Limit\n(Hz)",
-                   ("cfg" if rat_key != "GSM" else "gsm_freq",
-                    "freq_lim" if rat_key != "GSM" else None))
+                   (_fk, None if _fk != "cfg" else "freq_lim"))
         elif core.startswith("E-UTRA1-"):
-            lim = ("ACLR Limit\n(dB)", ("cfg", "aclr_lim"))
+            lim = ("ACLR Limit\n(dB)",
+                   ("aclr", "eutra1" if rat_key != "WCDMA" else None))
+        elif core.startswith("UTRA1-"):
+            lim = ("UTRA1 ACLR Limit\n(dB)", ("aclr", "utra1"))
+        elif core.startswith("UTRA2-"):
+            lim = ("UTRA2 ACLR Limit\n(dB)", ("aclr", "utra2"))
         elif core.startswith("PhaseErr"):
             lim = ("PhaseErr Limit\n(deg)", ("gsm_phase", None))
         if lim is not None and lim[0] not in added:
@@ -10978,6 +11084,14 @@ def xlsx_limit_cell_value(descriptor, cfg, combo_label):
         if kind == "gsm_freq":
             v = gsm_combo_cell_limits(combo_label).get("freq")
             return "" if v is None else round(float(v), 2)
+        if kind == "rat_freq":
+            v = lte_wcdma_freq_err_limit_hz(combo_label)
+            return "" if v is None else round(float(v), 2)
+        if kind == "aclr":
+            _rk = str((cfg or {}).get("rat") or
+                      (RAT.key if RAT is not None else "") or "").upper() or "LTE"
+            v = rat_drivers.aclr_limit_db(_rk, key)
+            return "" if v is None else float(v)
         if kind == "gsm_phase":
             v = gsm_combo_cell_limits(combo_label).get("phase")
             return "" if v is None else float(v)
@@ -11301,9 +11415,11 @@ def _add_metric_charts(wb, ws=None, exp_headers=None):
 
     families = (
         ("PowerChart", (("Power", ("Power",), None),)),
-        ("ACLRChart", (("E-UTRA1", ("E-UTRA1-L", "E-UTRA1-R"), "ACLRLimit"),
-                      ("UTRA1", ("UTRA1-L", "UTRA1-R"), "ACLRLimit"),
-                      ("UTRA2", ("UTRA2-L", "UTRA2-R"), "ACLRLimit"))),
+        # ACLR 三子图各按邻道取协议 limit：E-UTRA=30 / UTRA1=33 / UTRA2=36(LTE)
+        # 或 UTRA1=33 / UTRA2=43(WCDMA)。第 4 元组是邻道 key，优先于结果表列。
+        ("ACLRChart", (("E-UTRA1", ("E-UTRA1-L", "E-UTRA1-R"), None, "eutra1"),
+                      ("UTRA1", ("UTRA1-L", "UTRA1-R"), None, "utra1"),
+                      ("UTRA2", ("UTRA2-L", "UTRA2-R"), None, "utra2"))),
         ("EVMChart", (("EVM RMS", ("EVMRMS",), "EVMLimit"),)),
         ("FreqErrChart", (("FreqErr", ("FreqError", "FreqErr"), "FreqErrLimit"),)),
         ("PhaseErrChart", (("PhaseErr", ("PhaseErr",), None),)),
@@ -11342,7 +11458,8 @@ def _add_metric_charts(wb, ws=None, exp_headers=None):
 
     for sheet_name, subgroups in families:
         usable = False
-        for _sub, cores, lim_core in subgroups:
+        for _sg in subgroups:
+            _sub, cores, lim_core = _sg[0], _sg[1], _sg[2]
             if (lim_core and any(c == lim_core for c, _s in parsed)) or \
                     any(c in cores for c, _s in parsed):
                 usable = True
@@ -11388,48 +11505,56 @@ def _add_metric_charts(wb, ws=None, exp_headers=None):
                         xs.append(x)
             if not xs:
                 continue
-            for sub_idx, (sub_title, cores, lim_core) in enumerate(subgroups):
+            for sub_idx, _sg in enumerate(subgroups):
+                sub_title, cores, lim_core = _sg[0], _sg[1], _sg[2]
+                aclr_neighbor = _sg[3] if len(_sg) > 3 else None
                 # WCDMA 没有 E-UTRA 邻道列：整组跳过，不能只靠 limit 造空图
                 if not any(c in cores for c, _s in parsed):
                     continue
                 seen = {}
                 limit_run_idx = []   # limit 数值变化处（各带宽不同）标注纵坐标
-                # limit：绿线，取每个 x 上首个非空 limit 值。WCDMA 旧报告
-                # 结果页没有 ACLR Limit 列，从「测试配置」的 aclr_lim 补线。
-                _aclr_synth = (sheet_name == "ACLRChart" and rat == "WCDMA"
-                               and aclr_lim_num is not None)
-                if lim_core or _aclr_synth:
-                    lim_cols = [i for i, (c, _s) in enumerate(parsed, 1)
-                                if c == lim_core]
-                    lim_by_x = {}
-                    if lim_cols:
-                        for r in range(first, last + 1):
-                            x = _x_label(r)
-                            for lc in lim_cols:
-                                v = ws.cell(row=r, column=lc).value
-                                if v not in (None, ""):
-                                    try:
-                                        lim_by_x.setdefault(x, float(v))
-                                    except (TypeError, ValueError):
-                                        pass
-                                    break
-                    if lim_by_x:
-                        limit_vals = [lim_by_x.get(x) for x in xs]
-                        seen["limit"] = ("00B050", limit_vals)
-                        # 一条 limit 线上只在数值变化的位置标一次纵坐标，
-                        # 与信道无关：带宽不同（如灵敏度 5/10/15/20MHz）
-                        # 时每段各标一次，避免整条线重复同一个数字。
-                        prev = object()
-                        for xi, lv in enumerate(limit_vals):
-                            if lv is None:
-                                prev = object()
-                                continue
-                            if lv != prev:
-                                limit_run_idx.append(xi)
-                                prev = lv
-                    elif _aclr_synth:
-                        seen["limit"] = ("00B050", [aclr_lim_num] * len(xs))
-                        limit_run_idx = [0]
+                # ACLR 限线按邻道取 3GPP 协议值（TS36.101 表6.6.2.3.1-1/6.6.2.3.2-1、
+                # TS25.101 表6.11）：LTE E-UTRA=30/UTRA1=33/UTRA2=36，
+                # WCDMA UTRA1=33/UTRA2=43。旧实现三个子图都画结果表同一个 ACLR
+                # Limit(30) 列，UTRA 邻道限线画错。取不到协议值时回退结果表列/配置。
+                _aclr_proto = (rat_drivers.aclr_limit_db(rat, aclr_neighbor)
+                               if is_aclr and aclr_neighbor else None)
+                _aclr_fallback = (aclr_lim_num if (is_aclr and aclr_neighbor
+                                  and aclr_lim_num is not None) else None)
+                lim_cols = [i for i, (c, _s) in enumerate(parsed, 1)
+                            if c == lim_core] if lim_core else []
+                lim_by_x = {}
+                if lim_cols:
+                    for r in range(first, last + 1):
+                        x = _x_label(r)
+                        for lc in lim_cols:
+                            v = ws.cell(row=r, column=lc).value
+                            if v not in (None, ""):
+                                try:
+                                    lim_by_x.setdefault(x, float(v))
+                                except (TypeError, ValueError):
+                                    pass
+                                break
+                if _aclr_proto is not None:
+                    seen["limit"] = ("00B050", [_aclr_proto] * len(xs))
+                    limit_run_idx = [0]
+                elif lim_by_x:
+                    limit_vals = [lim_by_x.get(x) for x in xs]
+                    seen["limit"] = ("00B050", limit_vals)
+                    # 一条 limit 线上只在数值变化的位置标一次纵坐标，
+                    # 与信道无关：带宽不同（如灵敏度 5/10/15/20MHz）
+                    # 时每段各标一次，避免整条线重复同一个数字。
+                    prev = object()
+                    for xi, lv in enumerate(limit_vals):
+                        if lv is None:
+                            prev = object()
+                            continue
+                        if lv != prev:
+                            limit_run_idx.append(xi)
+                            prev = lv
+                elif _aclr_fallback is not None:
+                    seen["limit"] = ("00B050", [_aclr_fallback] * len(xs))
+                    limit_run_idx = [0]
                 # 数据列：每个匹配列按场景名成一条曲线
                 for i, (core, scen) in enumerate(parsed, 1):
                     if core not in cores:
@@ -12046,11 +12171,16 @@ def export_results(result, path_xlsx, path_txt, detail=True, charts=None):
             """
             if col_idx <= _prefix_n:
                 return None
+            if _rat_key == "GSM":
+                _clim = gsm_combo_cell_limits(combo_label)
+            elif _rat_key in ("LTE", "WCDMA"):
+                # LTE/WCDMA 频差：0.1ppm×fUL，随该组合上行载频缩放
+                _clim = {"freq": lte_wcdma_freq_err_limit_hz(combo_label, _rat_key)}
+            else:
+                _clim = None
             kind = xlsx_highlight_kind(header, val, limits_dict,
                                        refsens_limit_from_combo(combo_label),
-                                       combo_limits=(
-                                           gsm_combo_cell_limits(combo_label)
-                                           if _rat_key == "GSM" else None))
+                                       combo_limits=_clim, rat_key=_rat_key)
             if kind == "fail":
                 return _FAIL_FILL
             if kind == "empty":
@@ -12311,6 +12441,14 @@ def enhance_existing_xlsx(path, out_path=None):
         def _plain(h):
             return str(h or "").replace("\n", "").replace(" ", "")
 
+        # 制式按带宽/邻道列识别（与 _add_metric_charts 同口径）：
+        # 200k=GSM、3.84=WCDMA、含 E-UTRA 邻道或无特殊带宽=LTE。
+        _hs = [_plain(h) for h in headers]
+        _enh_rat = ("GSM" if any("200k" in h for h in _hs) else
+                    "WCDMA" if any("3.84" in h for h in _hs) or
+                    (any(h.startswith("UTRA1-") for h in _hs) and
+                     not any(h.startswith("E-UTRA1-") for h in _hs)) else "LTE")
+
         limit_col = None
         for i, h in enumerate(headers, 1):
             if i > 3 and _plain(h).startswith("Senslimit"):
@@ -12339,7 +12477,8 @@ def enhance_existing_xlsx(path, out_path=None):
             for i, c in enumerate(row, 1):
                 if i <= 3:
                     continue
-                kind = xlsx_highlight_kind(headers[i - 1], c.value, _limits, lim)
+                kind = xlsx_highlight_kind(headers[i - 1], c.value, _limits, lim,
+                                           rat_key=_enh_rat)
                 if kind == "fail":
                     c.fill = fail_fill
                     fail_n += 1
@@ -14221,7 +14360,8 @@ def run_selftest():
     # 2026-12-04 bug：少算 Frequency 列 → Power(20.67<30) 和
     # UTRA2-R(49.33>17.5) 被误标红。用真实档位的合成行回归。
     _fail_cfg = {"metrics": dict(_metrics_all), "evm_lim": "17.5",
-                 "aclr_lim": "30", "freq_lim": "100", "psu_enable": True}
+                 "aclr_lim": "30", "freq_lim": "100", "psu_enable": True,
+                 "rat": "LTE"}  # 协议限值按制式+邻道判定，测试夹具需指定 LTE
     _fh = wide_headers(_metrics_all, "high", True, ["high"])
     _fi = {h.replace("\n", " "): i for i, h in enumerate(_fh)}
     _fw = [""] * len(_fh)
@@ -14723,6 +14863,36 @@ def run_selftest():
                                    {"aclr_lim": "30"}) == "fail"
         assert xlsx_highlight_kind("E-UTRA1-R@Pmin\n(dB)", "40",
                                    {"aclr_lim": "30"}) is None
+        # 2026-12-11 3GPP 协议限值口径（rat_key 传入后按邻道/ppm 判定）：
+        #   ACLR: LTE 30/33/36、WCDMA UTRA1=33/UTRA2=43；旧的统一 30 会放过
+        #         32dB 的 UTRA1(LTE) 和 40dB 的 UTRA2(WCDMA)。
+        assert rat_drivers.aclr_limit_db("LTE", "eutra1") == 30.0
+        assert rat_drivers.aclr_limit_db("LTE", "utra1") == 33.0
+        assert rat_drivers.aclr_limit_db("LTE", "utra2") == 36.0
+        assert rat_drivers.aclr_limit_db("WCDMA", "utra1") == 33.0
+        assert rat_drivers.aclr_limit_db("WCDMA", "utra2") == 43.0
+        assert rat_drivers.aclr_limit_db("WCDMA", "eutra1") is None
+        assert xlsx_highlight_kind("UTRA1-L\n(dB)", "32", {},
+                                   rat_key="LTE") == "fail"      # <33
+        assert xlsx_highlight_kind("UTRA1-L\n(dB)", "33", {},
+                                   rat_key="WCDMA") is None      # =33 合格
+        assert xlsx_highlight_kind("UTRA2-R\n(dB)", "40", {},
+                                   rat_key="WCDMA") == "fail"    # <43
+        assert xlsx_highlight_kind("UTRA2-R\n(dB)", "40", {},
+                                   rat_key="LTE") is None        # >36 合格
+        assert rat_drivers.freq_err_limit_hz(1950, 0.1) == 195.0
+        assert rat_drivers.freq_err_limit_hz(2600, 0.1) == 260.0
+        assert rat_drivers.freq_err_limit_hz(None, 0.1) is None
+        assert rat_drivers.evm_limit_pct("LTE", "QPSK") == 17.5
+        assert rat_drivers.evm_limit_pct("LTE", "16QAM") == 12.5
+        assert rat_drivers.evm_limit_pct("WCDMA", "16QAM") == 14.0
+        # 频差按 0.1ppm×fUL：combo_limits.freq 提供时优先于 freq_lim 回退
+        assert xlsx_highlight_kind("Freq Error@Pmax\n(Hz)", "200", {},
+                                   combo_limits={"freq": 195.0},
+                                   rat_key="LTE") == "fail"      # 200>195
+        assert xlsx_highlight_kind("Freq Error@Pmax\n(Hz)", "120", {},
+                                   combo_limits={"freq": 195.0},
+                                   rat_key="LTE") is None        # 120<195(旧100Hz会误杀)
         # 灵敏度：高于该组合 3GPP REFSENS 才算差；Sens limit 列本身不判
         assert xlsx_highlight_kind("Sens@Pmax\n(dBm)", "-95.5", None, "-96.3") == "fail"
         assert xlsx_highlight_kind("Sens@Pmin\n(dBm)", "-97.0", None, "-96.3") is None

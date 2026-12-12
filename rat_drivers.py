@@ -533,6 +533,66 @@ GSM_PHASE_PEAK_LIMIT = 20.0
 GSM_FREQ_ERR_PPM = 0.1
 GSM_FREQ_ERR_PPM_GSM400 = 0.2
 GSM400_BAND_KEYS = ("GSM_450", "GSM_480")
+
+# ---------------------------------------------------------------------------
+# 3GPP ACLR / EVM / 频率误差 协议限值（单一数据源，2026-12-11 对照规范核定）
+# ---------------------------------------------------------------------------
+# ACLR 邻道下限（dB，越大越好；判定 v < limit 即 FAIL）
+#   WCDMA: TS 25.101 表 6.11 / TS 34.121-1 表 5.10B.1 → ±5MHz=33、±10MHz=43
+#   LTE  : TS 36.101 表 6.6.2.3.1-1 E-UTRA=30；表 6.6.2.3.2-1 UTRA1=33、UTRA2=36
+# 注意：旧实现把 WCDMA 的 UTRA1/UTRA2 与 LTE 的 E-UTRA 混用同一个 30 dB 配置值，
+#       会把 30~33 dB 的不合格 WCDMA UE 误判 PASS（UTRA1）或放过更多（UTRA2）。
+ACLR_LIMIT_WCDMA_UTRA1_DB = 33.0
+ACLR_LIMIT_WCDMA_UTRA2_DB = 43.0
+ACLR_LIMIT_LTE_EUTRA_DB = 30.0
+ACLR_LIMIT_LTE_UTRA1_DB = 33.0
+ACLR_LIMIT_LTE_UTRA2_DB = 36.0
+
+# EVM 上限（%，越小越好；判定 v > limit 即 FAIL）
+#   LTE  : TS 36.101 表 6.5.2.1.1-1 → QPSK/BPSK=17.5、16QAM=12.5、64QAM=9.0
+#   WCDMA: TS 25.101 §6.8.2.1 → QPSK=17.5、16QAM=14.0
+# 本工具上行 RMC 固定 QPSK（build RMC:UL ...,QPSK），故默认取 17.5；16QAM/64QAM
+# 仅供将来扩展调制时按实际调制选值，不参与当前 QPSK 判定。
+EVM_LIMIT_LTE_PCT = {"QPSK": 17.5, "BPSK": 17.5, "16QAM": 12.5, "64QAM": 9.0}
+EVM_LIMIT_WCDMA_PCT = {"QPSK": 17.5, "16QAM": 14.0}
+
+# 频率误差：LTE TS 36.101 §6.5.1 / WCDMA TS 25.101 §6.3 均为 ±0.1 ppm 相对量，
+# 随上行载频缩放。绝对 Hz 限值 = 0.1e-6 × f_UL(Hz) = 0.1 × f_UL(MHz)。
+FREQ_ERR_PPM_LTE = 0.1
+FREQ_ERR_PPM_WCDMA = 0.1
+
+
+def freq_err_limit_hz(f_ul_mhz, ppm):
+    """0.1 ppm 频率误差限值（Hz）= ppm × f_UL(MHz)。f_UL 取不到返回 None。"""
+    try:
+        if f_ul_mhz is None:
+            return None
+        return float(ppm) * float(f_ul_mhz)
+    except (TypeError, ValueError):
+        return None
+
+
+def aclr_limit_db(rat_key, neighbor):
+    """按制式 + 邻道返回 ACLR 协议下限（dB）。
+
+    neighbor: 'eutra1' | 'utra1' | 'utra2'。返回 None 表示该制式无此邻道。
+    """
+    k = str(rat_key or "").upper()
+    if k == "WCDMA":
+        return {"utra1": ACLR_LIMIT_WCDMA_UTRA1_DB,
+                "utra2": ACLR_LIMIT_WCDMA_UTRA2_DB}.get(neighbor)
+    if k == "LTE":
+        return {"eutra1": ACLR_LIMIT_LTE_EUTRA_DB,
+                "utra1": ACLR_LIMIT_LTE_UTRA1_DB,
+                "utra2": ACLR_LIMIT_LTE_UTRA2_DB}.get(neighbor)
+    return None
+
+
+def evm_limit_pct(rat_key, modulation="QPSK"):
+    """按制式 + 调制返回 EVM 协议上限（%）；未知调制回退 QPSK。"""
+    k = str(rat_key or "").upper()
+    table = EVM_LIMIT_WCDMA_PCT if k == "WCDMA" else EVM_LIMIT_LTE_PCT
+    return table.get(str(modulation or "QPSK").upper(), table.get("QPSK"))
 # TS 51.010 语音参考灵敏度（900/850/DCS/PCS 族统一 -102 dBm）：
 # bands.json 没有 refsens 字段时的回退值，用于首信道灵敏度扫描的种子。
 GSM_REFSENS_DBM = -102.0
