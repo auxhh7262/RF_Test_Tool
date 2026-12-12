@@ -4145,6 +4145,84 @@ def checkpoint_pending_done(st):
     return max(0, total - done)
 
 
+def rewind_last_channel(st, cfg=None):
+    """异常关闭续测前：把「中断时正在测的信道」从已完成里回退，让它整条重测。
+
+    背景：断点在每个组合「测完后」落盘，异常关闭瞬间正在测的组合其实还没进
+    items，理论上续测从 done+1 开始就会重测它。但真机上有一类情况会漏：
+      - 异常发生在某个信道刚写完最后一项、下一项还没开始之间，这一项的单点
+        失败被 query_soft 降级成空值/fail，却已被当成「完成」进了 items/done；
+      - GSM 一个信道行含多个 PCL，中断时这一行可能只写了一半 PCL 列，剩下
+        的列是空的，续测若从下一个信道开始，这个半截行就永久留在报告里。
+
+    所以异常关闭（区别于主动【暂停】——暂停是组合边界的干净停顿）续测时，
+    主动把「最后一个完整信道」回退：
+      - GSM：回退末尾同信道（gsm_channel_key 去 PCL 后相同）的所有组合；
+      - LTE/WCDMA 单遍/两段 TX：回退最后 1 个组合；
+      - 两段式 RX 段：回退最后 1 个灵敏度组合（TX 数据保留，只重测灵敏度）。
+
+    返回 (回退条数, 回退到的新 done, 新 phase_done)。**原地修改 st 的
+    items/done/phase_done**，调用方必须随后用 reset=True 重建明细文件并写 meta，
+    否则 jsonl 尾部残留被回退的旧组合、下次读回会错位。
+    """
+    if not st:
+        return 0, 0, 0
+    items = list(st.get("items") or [])
+    total = int(st.get("total") or 0)
+    done = int(st.get("done") or 0)
+    phase = str(st.get("phase") or "tx")
+    phase_done = int(st.get("phase_done") or 0)
+    combos = st.get("combos") or []
+    if not items:
+        return 0, done, phase_done
+
+    # 两段式 RX 段：items = [TX 段 total 条] + [RX 段 phase_done 条]，
+    # 回退最后 1 条 RX 快照即可（它的 TX 数据仍在前 total 条里）。
+    if phase == "rx":
+        if phase_done <= 0 or len(items) <= done:
+            return 0, done, phase_done
+        st["items"] = items[:-1]
+        st["phase_done"] = phase_done - 1
+        return 1, done, phase_done - 1
+
+    n = min(done, len(items))
+    if n <= 0:
+        return 0, done, phase_done
+
+    # 判断是否为 GSM（组合带 PCL）：优先用 cfg 的 rat，回退组合表推断
+    is_gsm = False
+    try:
+        _rat = str((cfg or {}).get("rat") or "").strip().upper()
+        is_gsm = _rat == "GSM"
+    except Exception:
+        pass
+    if not is_gsm and combos:
+        try:
+            is_gsm = any(split_combo(c)[4] is not None for c in combos[:n])
+        except Exception:
+            is_gsm = False
+
+    drop = 1
+    if is_gsm:
+        # 末尾同信道的所有 PCL 一起回退（信道外层、PCL 内层，末尾连续同 key）
+        try:
+            _key = gsm_channel_key(items[n - 1].get("combo", ""))
+            drop = 1
+            for i in range(n - 2, -1, -1):
+                if gsm_channel_key(items[i].get("combo", "")) == _key:
+                    drop += 1
+                else:
+                    break
+        except Exception:
+            drop = 1
+    drop = max(1, min(drop, n))
+
+    new_done = done - drop
+    st["items"] = items[:new_done] + items[n:]
+    st["done"] = new_done
+    return drop, new_done, phase_done
+
+
 # ----------------------------------------------------------------------------
 # SCPI 命令构造（信令模式）
 # ----------------------------------------------------------------------------
@@ -11752,10 +11830,15 @@ def _add_metric_charts(wb, ws=None, exp_headers=None):
                                    1 + anchor_row * v_step)
                 ws_chart.add_chart(chart, anchor)
 
-    # ---- GSM 开关谱 / 调制谱Chart（长表页 → 每组合一张图，横轴=频偏）----
+    # ---- GSM 开关谱 / 调制谱Chart（长表页 → 按 band+PCL 分行、每频偏一图）----
     # 两张长表页表头：频段/带宽/信道/PCL/频偏(MHz)/Limit/Neg/Pos。
-    # 每个 (频段,信道,PCL) 组合一张谱图：Neg/Pos 两条指标曲线 + Limit 绿线，
-    # Limit 在各频偏处取值、数值变化处标注一次（与灵敏度图同口径）。
+    # 2026-12-12 改版（用户要求）：
+    #   · 旧版每个 (频段,信道,PCL) 一张图（横轴=频偏），全信道测试时高达
+    #     1800+ 张，隐藏「Chart标签」页列号累加到 XFP(16396) 超过 Excel 上限
+    #     XFD(16384)，文件被 Excel 判为损坏、打开弹「修复」提示。
+    #   · 新版按 (band,PCL) 分行：一行 = 一个频段的一个功率档；行内每个频偏
+    #     一张图，横轴 = 该组所有信道（按信道号升序），同一频偏的 Neg/Pos 两
+    #     条曲线合在一张图，Limit 绿线作参考。图数降到 ~120 张，彻底不溢出。
     def _orfs_page(src_name, page_name, neg_name, pos_name):
         if src_name not in wb.sheetnames:
             return
@@ -11763,119 +11846,145 @@ def _add_metric_charts(wb, ws=None, exp_headers=None):
         head = [str(c.value or "").replace("\n", "").strip() for c in src[1]]
         if len(head) < 8 or "频偏" not in head[4]:
             return
+        # groups[(band, pcl)][off][chan] = (limit, neg, pos)
         groups = {}
         for r in range(2, src.max_row + 1):
             band = str(src.cell(row=r, column=1).value or "").strip()
             chan = str(src.cell(row=r, column=3).value or "").strip()
-            pcl = str(src.cell(row=r, column=4).value or "").strip()
+            # PCL 在长表里是整数（combo_label_parts 用 int() 写入），DCS/PCS
+            # 的最大功率档恰是 PCL0：不能用 `value or ""`（0 是 falsy 会被吞成
+            # 空串，标题丢 PCL 且与「未设 PCL」混为一组）。只有 None 才当空。
+            _pcl_val = src.cell(row=r, column=4).value
+            pcl = "" if _pcl_val is None else str(_pcl_val).strip()
             off = _to_float(src.cell(row=r, column=5).value)
             lim = _to_float(src.cell(row=r, column=6).value)
             neg = _to_float(src.cell(row=r, column=7).value)
             pos = _to_float(src.cell(row=r, column=8).value)
-            if off is None:
+            if off is None or not chan:
                 continue
-            groups.setdefault((band, chan, pcl), []).append((off, lim, neg, pos))
+            groups.setdefault((band, pcl), {}).setdefault(off, {})[chan] = (
+                lim, neg, pos)
         if not groups:
             return
         wsc = wb.create_sheet(page_name)
-        cols_pr = 3 if len(groups) > 4 else 2
-        for gi, (key, pts) in enumerate(groups.items()):
-            pts.sort(key=lambda t: t[0])
-            xs = ["%g" % p[0] for p in pts]
-            series = [
-                (neg_name, colors[0], [p[2] for p in pts]),
-                (pos_name, colors[1], [p[3] for p in pts]),
-            ]
-            limvals = [p[1] for p in pts]
-            if any(v is not None for v in limvals):
-                series.append(("limit", "00B050", limvals))
-            lim_idx = []
-            prev = object()
-            for xi, lv in enumerate(limvals):
-                if lv is None:
-                    prev = object()
-                    continue
-                if lv != prev:
-                    lim_idx.append(xi)
-                    prev = lv
-            base = 1 + block[0] * 12
-            block[0] += 1
-            lab_col = base
-            # 标题带 PCL 字样（用户 2026-12-11 要求：PCL12 / PCL7），
-            # key=(频段, 信道, PCL)，PCL 需显式写出前缀才不会误读成信道号。
-            _tp = [str(t) for t in key[:2] if str(t).strip()]
-            if key[2]:
-                _tp.append("PCL%s" % key[2])
-            title = " ".join(_tp)
-            ws_lab.cell(row=1, column=lab_col, value=title)
-            ws_lab.cell(row=2, column=lab_col, value="频偏(MHz)")
-            for i, x in enumerate(xs):
-                ws_lab.cell(row=3 + i, column=lab_col, value=x)
-            for j, (name, _c, colvals) in enumerate(series, 1):
-                ws_lab.cell(row=2, column=lab_col + j, value=name)
-                for i, v in enumerate(colvals):
-                    if v is not None:
-                        ws_lab.cell(row=3 + i, column=lab_col + j, value=v)
-            ws_lab.column_dimensions[get_column_letter(lab_col)].width = 24
-            chart = LineChart()
-            chart.title = title
-            chart.style = 13
-            chart.visible_cells_only = False
-            chart.legend.position = "b"
-            chart.legend.overlay = False
-            chart.x_axis.title = None
-            chart.y_axis.title = None
-            chart.width, chart.height = chart_w, chart_h
-            chart.x_axis.majorGridlines = None
-            chart.y_axis.majorGridlines = None
-            chart.x_axis.axPos = "b"
-            chart.y_axis.axPos = "l"
-            chart.x_axis.crosses = "min"
-            chart.x_axis.delete = False
-            chart.y_axis.delete = False
-            chart.x_axis.tickLblPos = "nextTo"
-            chart.y_axis.tickLblPos = "nextTo"
-            chart.x_axis.majorTickMark = "none"
-            chart.y_axis.majorTickMark = "out"
-            chart.x_axis.tickLblSkip = 1
-            chart.y_axis.txPr = RichText(
-                p=[Paragraph(pPr=ParagraphProperties(defRPr=small),
-                             endParaRPr=small)])
-            chart.x_axis.txPr = RichText(
-                p=[Paragraph(pPr=ParagraphProperties(defRPr=tiny),
-                             endParaRPr=tiny)])
-            chart.x_axis.spPr = axis_line
-            chart.y_axis.spPr = axis_line
-            for j, (name, color, _colvals) in enumerate(series, 1):
-                s = Series(Reference(ws_lab, min_col=lab_col + j, min_row=3,
-                                     max_row=2 + len(xs)), title=name)
-                s.marker.symbol = "none"
-                s.graphicalProperties.line.solidFill = color
-                s.graphicalProperties.line.width = 13000
-                s.smooth = False
-                if name == "limit" and lim_idx:
-                    dl = DataLabelList()
-                    dl.showVal = False
-                    dl.showCatName = False
-                    dl.showSerName = False
-                    dl.showLegendKey = False
-                    dl.dLbl = [DataLabel(idx=i, showVal=True,
-                                         showCatName=False,
-                                         showSerName=False,
-                                         showLegendKey=False,
-                                         dLblPos="r") for i in lim_idx]
-                    s.dLbls = dl
-                chart.series.append(s)
-            # 文本类别引用：悬停提示稳定显示频偏值（与主指标图同口径）
-            _cat_ref = Reference(ws_lab, min_col=lab_col, min_row=3,
-                                 max_row=2 + len(xs))
-            chart.set_categories(_cat_ref)
-            for _s in chart.series:
-                if _s.cat is not None and _s.cat.numRef is not None:
-                    _s.cat = AxDataSource(strRef=StrRef(f=str(_cat_ref)))
-            anchor = "%s%d" % (get_column_letter(1 + (gi % cols_pr) * h_step),
-                               1 + (gi // cols_pr) * v_step)
-            wsc.add_chart(chart, anchor)
+
+        def _chan_no(c):
+            _m = re.search(r"(\d+)", c)
+            return int(_m.group(1)) if _m else 0
+
+        group_row = 0
+        for (band, pcl), offmap in groups.items():
+            for oi, off in enumerate(sorted(offmap.keys())):
+                chanmap = offmap[off]
+                chans = sorted(chanmap.keys(), key=_chan_no)
+                xs = chans
+                negs = [chanmap[c][1] for c in chans]
+                poss = [chanmap[c][2] for c in chans]
+                lims = [chanmap[c][0] for c in chans]
+                series = [(neg_name, colors[0], negs),
+                          (pos_name, colors[1], poss)]
+                if any(v is not None for v in lims):
+                    series.append(("limit", "00B050", lims))
+                base = 1 + block[0] * 12
+                block[0] += 1
+                lab_col = base
+                _tp = [band]
+                if pcl:
+                    _tp.append("PCL%s" % pcl)
+                _tp.append("%gMHz" % off)
+                title = " ".join(_tp)
+                ws_lab.cell(row=1, column=lab_col, value=title)
+                ws_lab.cell(row=2, column=lab_col, value="信道")
+                for i, x in enumerate(xs):
+                    ws_lab.cell(row=3 + i, column=lab_col, value=x)
+                for j, (name, _c, colvals) in enumerate(series, 1):
+                    ws_lab.cell(row=2, column=lab_col + j, value=name)
+                    for i, v in enumerate(colvals):
+                        if v is not None:
+                            ws_lab.cell(row=3 + i, column=lab_col + j, value=v)
+                ws_lab.column_dimensions[get_column_letter(lab_col)].width = 24
+                # Limit 水平线（同频偏各信道 limit 相同）只标一次纵坐标
+                lim_idx = []
+                prev = object()
+                for xi, lv in enumerate(lims):
+                    if lv is None:
+                        prev = object()
+                        continue
+                    if lv != prev:
+                        lim_idx.append(xi)
+                        prev = lv
+                # 横轴标签抽稀：整段信道很多（DCS 可达 374 个），按 ~12 个标签
+                # 换算 tickLblSkip，尽量整除 (n-1) 保证首/末信道都显示。
+                _n = len(xs)
+                _want = min(_n, 12)
+                _step = max(1, int(round((_n - 1) / float(max(1, _want - 1))))) \
+                    if _n > 1 else 1
+                if _n > 1:
+                    _best = _step
+                    for _d in range(max(1, _step - 4), _step + 5):
+                        if (_n - 1) % _d == 0 and abs(_d - _step) < abs(_best - _step):
+                            _best = _d
+                    _step = _best
+                chart = LineChart()
+                chart.title = title
+                chart.style = 13
+                chart.visible_cells_only = False
+                chart.legend.position = "b"
+                chart.legend.overlay = False
+                chart.x_axis.title = None
+                chart.y_axis.title = None
+                chart.width, chart.height = chart_w, chart_h
+                chart.x_axis.majorGridlines = None
+                chart.y_axis.majorGridlines = None
+                chart.x_axis.axPos = "b"
+                chart.y_axis.axPos = "l"
+                chart.x_axis.crosses = "min"
+                chart.x_axis.delete = False
+                chart.y_axis.delete = False
+                chart.x_axis.tickLblPos = "nextTo"
+                chart.y_axis.tickLblPos = "nextTo"
+                chart.x_axis.majorTickMark = "none"
+                chart.y_axis.majorTickMark = "out"
+                chart.x_axis.tickLblSkip = max(1, _step - 1)
+                chart.y_axis.txPr = RichText(
+                    p=[Paragraph(pPr=ParagraphProperties(defRPr=small),
+                                 endParaRPr=small)])
+                chart.x_axis.txPr = RichText(
+                    p=[Paragraph(pPr=ParagraphProperties(defRPr=tiny),
+                                 endParaRPr=tiny)])
+                chart.x_axis.spPr = axis_line
+                chart.y_axis.spPr = axis_line
+                for j, (name, color, _colvals) in enumerate(series, 1):
+                    s = Series(Reference(ws_lab, min_col=lab_col + j, min_row=3,
+                                         max_row=2 + len(xs)), title=name)
+                    s.marker.symbol = "none"
+                    s.graphicalProperties.line.solidFill = color
+                    s.graphicalProperties.line.width = 13000
+                    s.smooth = False
+                    if name == "limit" and lim_idx:
+                        dl = DataLabelList()
+                        dl.showVal = False
+                        dl.showCatName = False
+                        dl.showSerName = False
+                        dl.showLegendKey = False
+                        dl.dLbl = [DataLabel(idx=i, showVal=True,
+                                             showCatName=False,
+                                             showSerName=False,
+                                             showLegendKey=False,
+                                             dLblPos="r") for i in lim_idx]
+                        s.dLbls = dl
+                    chart.series.append(s)
+                # 文本类别引用：悬停显示真实信道名
+                _cat_ref = Reference(ws_lab, min_col=lab_col, min_row=3,
+                                     max_row=2 + len(xs))
+                chart.set_categories(_cat_ref)
+                for _s in chart.series:
+                    if _s.cat is not None and _s.cat.numRef is not None:
+                        _s.cat = AxDataSource(strRef=StrRef(f=str(_cat_ref)))
+                anchor = "%s%d" % (get_column_letter(1 + oi * h_step),
+                                   1 + group_row * v_step)
+                wsc.add_chart(chart, anchor)
+            group_row += 1
 
     _orfs_page("开关谱", "开关谱Chart", "Neg", "Pos")
     _orfs_page("调制谱", "调制谱Chart", "Neg", "Pos")
@@ -15243,7 +15352,68 @@ def run_selftest():
         assert _wb_rep["测试结果"].max_row == len(_rep_items) + 1
         _wb_rep.close()
         clear_checkpoint()
-        print("[selftest] 断点续测 OK | 指纹校验 + 明细追加/meta 原子写 + 坏文件容错")
+        # 异常关闭续测：回退「中断时正在测的信道」，整条重测
+        # WCDMA/LTE（无 PCL）：末尾 1 个组合回退
+        _rw_st = {"total": 4, "done": 3, "phase": "tx", "phase_done": 0,
+                  "combos": [("OB1", "B050", "low", 10562),
+                             ("OB1", "B050", "mid", 10700)],
+                  "items": [{"combo": "a"}, {"combo": "b"}, {"combo": "c"}]}
+        _n, _nd, _npd = rewind_last_channel(_rw_st, {"rat": "WCDMA"})
+        assert (_n, _nd) == (1, 2) and len(_rw_st["items"]) == 2, \
+            "无 PCL 制式应回退最后 1 个组合"
+        # GSM（带 PCL）：末尾同信道的全部 PCL 一起回退
+        # combo 标签格式：频段 / 带宽 / 位置(CH) / PCL
+        _g_items = [{"combo": "GSM 850 / 200kHz / CH128 / PCL5"},
+                    {"combo": "GSM 850 / 200kHz / CH128 / PCL12"},
+                    {"combo": "GSM 850 / 200kHz / CH129 / PCL5"},
+                    {"combo": "GSM 850 / 200kHz / CH129 / PCL12"}]
+        _g_st = {"total": 4, "done": 4, "phase": "tx", "phase_done": 0,
+                 "combos": [("GSM_850", "B200", "low", 128, 5)],
+                 "items": list(_g_items)}
+        _n, _nd, _npd = rewind_last_channel(_g_st, {"rat": "GSM"})
+        assert (_n, _nd) == (2, 2) and len(_g_st["items"]) == 2, \
+            "GSM 应回退末尾同信道的全部 PCL（2 个）"
+        assert [x["combo"] for x in _g_st["items"]] == \
+            ["GSM 850 / 200kHz / CH128 / PCL5",
+             "GSM 850 / 200kHz / CH128 / PCL12"]
+        # 两段式 RX 段：只回退最后 1 条灵敏度，done 不变、phase_done 减 1
+        _rx_items = [{"combo": "B1-1"}, {"combo": "B1-2"},
+                     {"combo": "B1-1-S"}, {"combo": "B1-2-S"}]
+        _rx_st = {"total": 2, "done": 2, "phase": "rx", "phase_done": 2,
+                  "combos": [], "items": list(_rx_items)}
+        _n, _nd, _npd = rewind_last_channel(_rx_st, {"rat": "LTE"})
+        assert (_n, _nd, _npd) == (1, 2, 1) and len(_rx_st["items"]) == 3, \
+            "RX 段应只回退最后 1 条灵敏度，TX 数据保留"
+        # 边界：done=0 / 空 items 不回退
+        assert rewind_last_channel({"total": 1, "done": 0, "items": [],
+                                    "phase": "tx", "phase_done": 0,
+                                    "combos": []}, {"rat": "LTE"})[0] == 0
+        # 落盘往返：回退后 reset 重建明细 + 写 meta，读回不得残留被回退的旧组合
+        clear_checkpoint()
+        _rt_key = write_checkpoint_combos(_cfg_a["combos"])
+        _rt_st = {"version": CHECKPOINT_VERSION, "stamp": "20260101_000010",
+                  "cfg_key": _fp, "combos_key": _rt_key,
+                  "total": 3, "done": 3, "phase": "tx", "phase_done": 0,
+                  "items": [{"combo": "r1"}, {"combo": "r2"}, {"combo": "r3"}],
+                  "cfg_slim": {}, "hotspots": []}
+        assert append_checkpoint_items(_rt_st["items"], reset=True)
+        assert write_checkpoint_meta({k: v for k, v in _rt_st.items()
+                                      if k not in ("items", "combos")})
+        _loaded = read_checkpoint()
+        assert _loaded and _loaded["done"] == 3 and len(_loaded["items"]) == 3
+        _n, _nd, _npd = rewind_last_channel(_loaded, {"rat": "LTE"})
+        assert (_n, _nd) == (1, 2)
+        # 模拟 start_measurement 里的重建：reset 明细 + 写精简 meta
+        assert append_checkpoint_items(_loaded["items"], reset=True)
+        assert write_checkpoint_meta({k: v for k, v in _loaded.items()
+                                      if k not in ("items", "combos")})
+        _again = read_checkpoint()
+        assert _again and _again["done"] == 2 and len(_again["items"]) == 2, \
+            "回退后读回：done/items 必须与回退后一致，无残留旧组合"
+        assert [x["combo"] for x in _again["items"]] == ["r1", "r2"]
+        clear_checkpoint()
+        print("[selftest] 断点续测 OK | 指纹校验 + 明细追加/meta 原子写 + "
+              "坏文件容错 + 异常关闭回退最后信道 + 回退落盘往返")
     finally:
         CHECKPOINT_PATH = _old_ck
         shutil.rmtree(_td_ck, ignore_errors=True)
@@ -15770,6 +15940,23 @@ def run_selftest():
         assert "FF5252" not in str(
             _wmd.cell(row=2, column=7).fill.start_color.rgb), "调制谱合格点不该标红"
         _wbx.close()
+        # ⑦-c2 ORFS 图示标题：PCL 在长表里是整数，DCS/PCS 最大功率档 PCL0
+        # 曾被 `value or ""` 吞成空串导致标题丢 PCL（用户 2026-12-12 反馈）。
+        _wb0 = _WB()
+        _wb0.remove(_wb0.active)
+        _r0 = _wb0.create_sheet("测试结果")
+        _r0.append(["频段", "带宽", "信道", "Power@Pmax(dBm)"])
+        _r0.append(["DCS 1800", "200kHz", "CH512", 30.0])
+        _s0 = _wb0.create_sheet("开关谱")
+        _s0.append(["频段", "带宽", "信道", "PCL", "频偏(MHz)",
+                    "Limit(dBm)", "开关谱Neg(dBm)", "开关谱Pos(dBm)"])
+        _s0.append(["DCS 1800", "200kHz", "CH512", 0, 0.4, -23, -30, -31])
+        _s0.append(["DCS 1800", "200kHz", "CH512", 0, 0.6, -26, -32, -33])
+        _add_metric_charts(_wb0)
+        _t0 = [c.title.tx.rich.p[0].r[0].t
+               for c in _wb0["开关谱Chart"]._charts]
+        assert len(_t0) == 2 and all("PCL0" in t for t in _t0), _t0
+        _wb0.close()
         # ⑦-d 限值表必须是 3GPP 原表的值（TS 45.005 §4.2.1.3 表 a1)/b1)、§4.2.2 表 4.2-4a）
         #      开关谱是绝对 dBm：≤37 dBm 行 400/600/1200/1800 = -23/-26/-32/-36
         assert rat_drivers.gsm_sw_spectrum_limit(0.4) == -23.0
@@ -21088,6 +21275,28 @@ class App(tk.Tk):
             except Exception:
                 resume = None
                 _resume_src = ""
+        # 异常关闭续测（非主动【暂停】）：把中断时正在测的信道从已完成里回退，
+        # 从该信道整条重测。否则这个信道的半截指标（空值/fail）会被当成完成
+        # 直接跳过，永久留在最终报告里。主动暂停是组合边界的干净停顿，不回退。
+        if resume is not None and _resume_src != "pause":
+            try:
+                _rw, _nd, _npd = rewind_last_channel(resume, cfg)
+                if _rw:
+                    # 重建明细文件：原 jsonl 尾部有 _rw 条被回退的旧组合，
+                    # 不 reset 的话下次落盘会把新组合追加到这些旧行之后而错位。
+                    append_checkpoint_items(resume.get("items") or [], reset=True)
+                    # meta 只写小字段（剔除 items/combos 大块），保持与原
+                    # _save_run_checkpoint 一致的布局，避免 meta 膨胀
+                    _meta = {k: v for k, v in resume.items()
+                             if k not in ("items", "combos")}
+                    write_checkpoint_meta(_meta)
+                    self._resume_start_idx = _npd if str(resume.get("phase") or "") == "rx" else _nd
+                    self.log("[断点续测] 异常关闭时正在测的信道可能只写了一半指标，"
+                             "已回退最后 %d 个组合：从第 %d 个组合重测（原断点 done=%d）"
+                             % (_rw, (_npd if str(resume.get("phase") or "") == "rx"
+                                      else _nd) + 1, _nd + _rw))
+            except Exception as _exc:
+                self.log("[断点续测] 回退最后信道失败（按原断点续测）：%s" % _exc)
         # 供 _restore_resume_rows / _measure_worker 里的日志选词用
         self._resume_src = _resume_src if resume is not None else ""
         self.save_settings()
