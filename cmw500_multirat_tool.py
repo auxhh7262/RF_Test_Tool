@@ -1144,6 +1144,67 @@ METRIC_LABELS = {
     "sensitivity": "灵敏度",
 }
 
+# 日志文案里的英文缩写 → 英文全称（2026-12-13 用户要求：CEST 这类状态缩写显示完整英文名）。
+# 范围只含 CMW500 连接/注册**状态机**缩写，全称取 R&S CMW500 连接状态机
+# （CESTablished=call established、CONNecting=call setup in progress、
+# REGister/ALERting/PAGing/RELeasing/SIGNaling）。
+# 测量/诊断/仪器术语（ACLR/EVM/FDC/RMC/OCNG/UE/MEV/NCAP/…）按用户 2026-12-13 要求
+# 保持原样不展开——这些是行业通用缩写，展开反而啰嗦。
+# 只作用于日志**正文**：SCPI 命令整行、方括号标签(含时间戳)、含冒号的命令路径一律不动，
+# 保证命令可原样复制排查、标签格式不被撑破。保留缩写+括注全称，便于搜索原关键字。
+LOG_ABBREV_FULL = {
+    "CEST": "Connected Established",
+    "CONN": "Connecting",
+    "ATT": "Attached",
+    "REG": "Registered",
+    "PAG": "Paging",
+    "ADJ": "Adjusting",
+    "PEND": "Pending",
+    "SIGN": "Signaling",
+    "ALER": "Alerting",
+    "REL": "Releasing",
+    "RDY": "Ready",
+    "RUN": "Running",
+}
+# 按长度降序，避免短词抢先匹配；边界用 ASCII 字母数字（中文紧邻不算边界，故可展开"进入CEST"）
+_LOG_ABBREV_RE = re.compile(
+    r"(?<![A-Za-z0-9])(" +
+    "|".join(re.escape(k) for k in sorted(LOG_ABBREV_FULL, key=len, reverse=True)) +
+    r")(?![A-Za-z0-9])")
+
+
+def expand_log_abbreviations(text):
+    """把日志正文里的英文缩写展开为「缩写 (English Full Name)」。
+
+    - 含 [SCPI] 的整行原样返回（命令文本必须保持原样，供复制排查）；
+    - 方括号内容（时间戳 [21:59:34]、标签 [注册复查]/[PSU]）整体保护；
+    - 含冒号的大写命令路径（CONF:LTE:SIGN:CONN 等）整体保护；
+    - 已带括号全称的缩写不重复展开。
+    """
+    s = str(text)
+    if not s or "[SCPI]" in s:
+        return s
+    prot = {}
+
+    def _hold(m):
+        key = "\x01%d\x02" % len(prot)
+        prot[key] = m.group(0)
+        return key
+
+    s = re.sub(r"\[[^\]]*\]", _hold, s)                        # 时间戳 / 方括号标签
+    s = re.sub(r"[A-Z][A-Z0-9]*(?::[A-Z0-9]+)+\??", _hold, s)  # SCPI 命令路径
+
+    def _rep(m):
+        abbr = m.group(0)
+        if m.string[m.end():].lstrip().startswith("("):        # 已带全称，跳过
+            return abbr
+        return "%s (%s)" % (abbr, LOG_ABBREV_FULL.get(abbr, abbr))
+
+    s = _LOG_ABBREV_RE.sub(_rep, s)
+    for key, val in prot.items():
+        s = s.replace(key, val)
+    return s
+
 
 def metric_display_label(key):
     """按当前制式显示指标名（内部键保持不变，切制式只换界面文案）。"""
@@ -8759,6 +8820,20 @@ def measure_tx(scpi, cfg, enabled, log=None, band="", power_mode="high",
     # 也可能是结构性"不适用"字段——B20/15MHz 的**有效**测量同样带 54% 的 NCAP
     # （2026-12-04 134221.log 与 133751.log 同一组合对比实证）。所以 Reliability=3
     # 时不能再按"UE 没发射"提示，否则会把"输入过驱"误导成"重新初始化仪表"。
+    def _cell_bw_mhz():
+        """诊断专用：回读 CMW 当前小区 DL 带宽（MHz），查不到返回 None。
+        只在测量失败的诊断路径调用；直接吞异常、不经 query_soft，避免污染
+        长跑的软失败计数。"""
+        try:
+            _r = scpi.query("CONF:LTE:SIGN:CELL:BAND:DL?")
+        except Exception:
+            return None
+        _m = re.search(r"B?0?(\d+)", str(_r or "").strip().upper())
+        if not _m:
+            return None
+        _v = int(_m.group(1))
+        return _v / 10.0 if _v in (14, 30, 50, 100, 150, 200) else None
+
     if not d["valid"] and d.get("ncap_ratio", 0.0) > 0.5:
         _ncap_pct = d["ncap_ratio"] * 100
         if d.get("reliability") == 3:
@@ -8789,10 +8864,30 @@ def measure_tx(scpi, cfg, enabled, log=None, band="", power_mode="high",
                     "支持与该频点上行链路；不要仅凭本提示重新初始化（目标 BAND/RMC 已\n"
                     "按本组合正确下发）。")
             else:
-                d["diagnosis"] = _head + (
-                    "最可能：RMC/UDCH 的 RB 配置与当前小区带宽失配（例如初始化按 10MHz\n"
-                    "建小区、RMC 仍 N50，组合却切到 1.4MHz）。请重新点【初始化仪表】\n"
-                    "（初始化带宽须与待测组合带宽一致）后再测。")
+                # 动态诊断（2026-12-13）：不再固定提示"初始化带宽失配"。
+                # 现场 LTE_20261212_220036.log 全程 5MHz/N25、从未切带宽，
+                # 却因固定文案误导工程师去重做初始化。这里回读仪表当前小区带宽
+                # 与本组合带宽比对：一致 → UE 上行失联；确实不一致才提示初始化。
+                _expect_mhz = BW_TO_MHZ.get(str(bw or "").strip().upper())
+                _cell_mhz = _cell_bw_mhz()
+                if (_expect_mhz is not None and _cell_mhz is not None and
+                        abs(_expect_mhz - _cell_mhz) > 0.01):
+                    d["diagnosis"] = _head + (
+                        "回读小区带宽 %.1fMHz ≠ 本组合 %.1fMHz：RB 配置与小区带宽确实失配。\n"
+                        "请重新点【初始化仪表】（初始化带宽须与待测组合带宽一致）后再测。"
+                        % (_cell_mhz, _expect_mhz))
+                else:
+                    if _cell_mhz is not None and _expect_mhz is not None:
+                        _bw_note = "（小区带宽 %.1fMHz，与本组合一致）" % _expect_mhz
+                    elif _cell_mhz is None:
+                        _bw_note = "（未能回读小区带宽，未发现明确失配）"
+                    else:
+                        _bw_note = ""
+                    d["diagnosis"] = _head + (
+                        "UE 上行失联%s：CMW 未收到 UE 上行发射。\n"
+                        "查 UE 是否掉网/过热、RF 上行链路；建议重附着（CFUN 0→1 /\n"
+                        "重选网）后复测该频点。此时重新初始化仪表无效。"
+                        % _bw_note)
     # Reliability=3(Overdriven) 但关键字段有有效读数 → 输入临界过载，实测值
     # （功率/EVM/ACLR）仍可用。记录警告后接受结果；仅关键字段全 INV/NAV 才重试/报错。
     d["overdriven_but_usable"] = bool(d["reliability"] == 3 and d["valid"])
@@ -14544,6 +14639,23 @@ def run_selftest():
     assert len(_cmb_full) == 501 and _cmb_full[0][3] == 50 and _cmb_full[-1][3] == 550
     # 自定义信道范围：按首末取合法 EARFCN，优先级高于全信道
     assert METRIC_LABELS["sensitivity"] == "灵敏度"
+    # 日志英文缩写展开（2026-12-13）：仅状态机缩写 CEST/CONN 等带全称；
+    # 测量/诊断术语（ACLR/EVM/FDC/RMC/OCNG/UE…）保持原样；SCPI/方括号标签不动
+    _ex = expand_log_abbreviations
+    assert "CEST (Connected Established)" in _ex("[连接态] 已进入 CEST（CONN 建链）")
+    assert _ex("UE 已注册（CEST）") == \
+        "UE 已注册（CEST (Connected Established)）"
+    assert "CONN (Connecting)" in _ex("CALL ACT CONN")
+    assert _ex("ACLR / EVM / FDC / RMC / OCNG / UE / MEV / NCAP") == \
+        "ACLR / EVM / FDC / RMC / OCNG / UE / MEV / NCAP"
+    # SCPI 命令行整行原样（命令可复制排查）
+    _scpi_line = "[21:59:34] [SCPI] CONF:LTE:SIGN:CONN:UET RMC"
+    assert _ex(_scpi_line) == _scpi_line
+    # 方括号标签/时间戳不动，含冒号命令路径不动
+    assert "[注册复查]" in _ex("[注册复查] CEST：UE 已注册")
+    assert "CONF:LTE:SIGN:CONN:UET" in _ex("[轮询] CONF:LTE:SIGN:CONN:UET -> REG")
+    # 已带全称不重复展开
+    assert _ex("CEST (Connected Established)").count("Connected Established") == 1
     assert len(range_channels("OB1", "B100", 100, 200)) == 101
     assert range_channels("OB1", "B100", 100, 200)[0] == ("范围", 100)
     assert range_channels("OB1", "B100", 200, 100)[-1][1] == 200  # 首末颠倒自动交换
@@ -14800,8 +14912,30 @@ def run_selftest():
     _ncap_resp = ("0," + ",".join(["NCAP"] * 20 + ["INV"] * 10),
                   "0," + ",".join(["NCAP"] * 8))
     _mislead = "请重新点【初始化仪表】"
-    _ncap_def = measure_tx(_FakeScpi(_ncap_resp), cfg_fast, {"maxpower", "evm"})
-    assert _mislead in _ncap_def["diagnosis"], _ncap_def["diagnosis"]
+    # 动态诊断（2026-12-13）：小区带宽与本组合一致 → 提示 UE 上行失联，不再误导初始化
+    class _BwScpi(_FakeScpi):
+        def __init__(self, resp, cell_bw):
+            super().__init__(resp)
+            self.cell_bw = cell_bw
+        def query(self, cmd, timeout=None, expect=None):
+            if "CELL:BAND:DL?" in cmd:
+                return self.cell_bw
+            return super().query(cmd, timeout=timeout, expect=expect)
+    _ncap_def = measure_tx(_BwScpi(_ncap_resp, "B050"), cfg_fast,
+                           {"maxpower", "evm"}, bw="B050")
+    assert "UE 上行失联" in _ncap_def["diagnosis"] and \
+        _mislead not in _ncap_def["diagnosis"], _ncap_def["diagnosis"]
+    # 真的失配（小区 5MHz / 组合 1.4MHz）才提示重新初始化
+    _ncap_mismatch = measure_tx(_BwScpi(_ncap_resp, "B050"), cfg_fast,
+                                {"maxpower", "evm"}, bw="B014")
+    assert _mislead in _ncap_mismatch["diagnosis"] and \
+        "失配" in _ncap_mismatch["diagnosis"], _ncap_mismatch["diagnosis"]
+    # 回读不到小区带宽时也走 UE 失联提示（容错，不误导重新初始化）
+    _ncap_nobw = measure_tx(_BwScpi(_ncap_resp, ""), cfg_fast,
+                            {"maxpower", "evm"}, bw="B050")
+    assert "UE 上行失联" in _ncap_nobw["diagnosis"] and \
+        _mislead not in _ncap_nobw["diagnosis"], _ncap_nobw["diagnosis"]
+    assert "未能回读" in _ncap_nobw["diagnosis"], _ncap_nobw["diagnosis"]
     _ncap_rmc = measure_tx(_FakeScpi(_ncap_resp), cfg_fast,
                            {"maxpower", "evm"}, context="rmc_restore")
     assert "UDCH→RMC" in _ncap_rmc["diagnosis"] and \
@@ -20234,6 +20368,12 @@ class App(tk.Tk):
 
     # ---------------- 日志/状态 ----------------
     def log(self, text):
+        # 英文缩写展开为「缩写 (English Full Name)」（2026-12-13）：日志正文里的
+        # CEST/CONN/UE 等带出全称，SCPI 命令/方括号标签不动。异常降级原文，绝不影响测量。
+        try:
+            text = expand_log_abbreviations(text)
+        except Exception:
+            pass
         if self.run_log:
             self.run_log.write(text)
         if threading.current_thread() is threading.main_thread():
