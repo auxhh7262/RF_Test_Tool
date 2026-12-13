@@ -11884,6 +11884,16 @@ def _add_metric_charts(wb, ws=None, exp_headers=None):
                         # 带宽不同导致 limit 分段时每段标一次。功率上下限
                         # 是水平线，标一次即可。
                         _idxs = limit_run_idx if name == "limit" else [0]
+                        if sheet_name == "FreqErrChart" and name == "limit":
+                            # 频差 limit=0.1ppm×fUL，逐信道随上行载频变化；若在每个
+                            # 数值变化处都标数字，全信道图上会有几十上百个数字糊成
+                            # 一团（用户 2026-12-13 反馈）。每个 band 的上行载频是
+                            # 固定范围，这里只标首/尾两个端点值表示「本频段 limit
+                            # 范围」，limit 阶梯线本身保留，判定精度不变。
+                            _filled = [i for i, v in enumerate(_colvals)
+                                       if v is not None]
+                            _idxs = ([_filled[0], _filled[-1]]
+                                     if len(_filled) > 1 else (_filled[:1] or [0]))
                         _dl = DataLabelList()
                         _dl.showVal = False
                         _dl.showCatName = False
@@ -16229,6 +16239,29 @@ def run_selftest():
                if _plab.cell(row=2, column=_c).value == "limit"]
         assert _pv and all(abs(v - 5.0) < 1e-6 for v in _pv), _pv
         _wb2.close()
+        # ⑦-c7 频差 limit 标签只标首尾两点（用户 2026-12-13 反馈「频率误差的
+        # limit 显示太多糊成一团」）：limit 随载频逐信道变化，旧逻辑在每个数值
+        # 变化处都标一次 → 全信道几十上百个数字。现每 band 只标首/尾两个端点
+        # 值，表示「该频段 limit 范围」，limit 阶梯线本身仍保留。
+        _wb4 = _WB()
+        _wb4.remove(_wb4.active)
+        _r4 = _wb4.create_sheet("测试结果")
+        _r4.append(["频段", "带宽", "信道", "FreqErr@Pmax(Hz)", "FreqErr Limit(Hz)"])
+        _chs4 = (128, 190, 251, 300, 400)
+        for _i, _ch in enumerate(_chs4):
+            _r4.append(["GSM 850", "200kHz", "CH%d" % _ch,
+                        10.0 + _i, 82.4 + _i * 3.2])   # limit 逐点不同
+        _add_metric_charts(_wb4)
+        _fc = _wb4["FreqErrChart"]._charts[0]
+        _lim_series = [s for s in _fc.series
+                       if getattr(s, "dLbls", None) is not None
+                       and getattr(s.dLbls, "dLbl", None)]
+        assert _lim_series, "FreqErr 图应有带数值标签的 limit 系列"
+        _fl_idx = sorted(d.idx for d in _lim_series[0].dLbls.dLbl)
+        assert _fl_idx == [0, len(_chs4) - 1], \
+            "频差 limit 应只标首尾两点，实际 %s" % _fl_idx
+        assert len(_fc.series[0].dLbls.dLbl) <= 2  # limit 排最前且只有两个标签
+        _wb4.close()
         # ⑦-c6 页签顺序（用户 2026-12-12 要求）：所有数据页在图示页之前。
         _wb3 = _WB()
         _wb3.remove(_wb3.active)
