@@ -22553,10 +22553,10 @@ class App(tk.Tk):
             _split_on = (RAT is None and
                          str(cfg.get("phase_split", "1")).strip().lower()
                          not in ("0", "false", "no", "off", ""))
-            # 分段粒度：global（默认，现场已验证）vs band_bw（按频段+带宽分组交错）
-            _gran = ("band_bw" if (_split_on and str(
-                cfg.get("phase_granularity", "global")).strip().lower() == "band_bw")
-                else "global")
+            # 分段粒度：统一走 effective_granularity（配置显式值优先；缺键时按新
+            # 默认 band_bw）。此前这里硬编码 "global" 兜底，和 effective 不一致，
+            # 旧配置缺键时主路径仍落 global。单遍模式仍固定 global。
+            _gran = effective_granularity(cfg) if _split_on else "global"
             _phases, _phase_seq = plan_phase_sequence(
                 cfg["combos"], enabled, _tx_keys_now, _split_on, _gran)
             # 续测：断点 phase=="rx" 表示 TX 段已全完成、RX 段已做 phase_done 个
