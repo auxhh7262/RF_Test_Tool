@@ -3578,12 +3578,14 @@ CONFIG_DEFAULTS = {
     #       只测灵敏度"两轮跑法（094204/100253/095707/100642.log 全过）。
     #   0 = 退回旧行为（同一组合内先 TX 后灵敏度，全程单遍）。
     "phase_split": "1",
-    # 两段式的分段粒度（2026-12-14，默认 global=保持现场已验证行为）：
-    #   global  = 全部组合 TX 跑完 → 全部组合 RX（中断时已测 band 无 RX 数据）
-    #   band_bw = 按 (频段,带宽) 分组，每组内 TX 全跑完再 RX（中断时已完成组有
-    #             完整 TX+RX）。组间切换自带 retune 重配 RMC，不会 Overdriven。
+    # 两段式的分段粒度（2026-12-14；2026-12-14 两份 109 组合 log 对比后默认
+    # 改为 band_bw：总耗时仅快约 3%，但首条完整 TX+RX 从 37 分钟提前到 73 秒）：
+    #   band_bw = 默认。按 (频段,带宽) 分组，每组内 TX 全跑完再 RX（中断时已完成
+    #             组有完整 TX+RX）。组间切换自带 retune 重配 RMC，不会 Overdriven。
+    #   global  = 兼容旧行为：全部组合 TX 跑完 → 全部组合 RX（中断时已测 band
+    #             无 RX 数据）。需要时可在配置里显式写 global 切回。
     # 仅 phase_split=1 且 LTE 时生效；不在界面显示，改 config.json 即可。
-    "phase_granularity": "global",
+    "phase_granularity": "band_bw",
     # 切信道重同步/测量重试（手册 p.1681：切信道使连接进入 Signaling in Progress，
     # UE 需重新同步才可能被调度上行发射）。仅走配置默认值，不在界面显示。
     "chan_settle": "1.5", "mev_retry": "2", "mev_retry_gap": "1.0",
@@ -4197,7 +4199,7 @@ def effective_granularity(cfg):
         split = str((cfg or {}).get("phase_split", "1")).strip().lower() \
             not in ("0", "false", "no", "off", "")
         if (rat in ("", "LTE") and split and
-                str((cfg or {}).get("phase_granularity", "global")).strip().lower()
+                str((cfg or {}).get("phase_granularity", "band_bw")).strip().lower()
                 == "band_bw"):
             return "band_bw"
     except Exception:
@@ -4235,11 +4237,12 @@ def plan_phase_sequence(combos, enabled, tx_keys, split_on, granularity="global"
     """生成本轮的执行序列 [(段, 组合序号, 组合), ...]。
 
     split_on=True 且同时勾了 TX 指标与灵敏度时才分段：
-      · granularity="global"（默认，现场已验证）：TX 段跑完所有组合，RX 段再跑
-        所有组合。两段各自不碰另一套口径（交替跑必在 B20/15MHz 撞 Overdriven）。
-      · granularity="band_bw"（2026-12-14 新增，默认关）：按 (频段,带宽) 分组，
-        每组内先 TX 全部信道再 RX 全部信道，做完一组再做下一组。中断时已完成
-        组有完整 TX+RX，不会像全局两段式「TX 没跑完 → 所有 band 都没有 RX」。
+      · granularity="band_bw"（配置默认）：按 (频段,带宽) 分组，每组内先 TX
+        全部信道再 RX 全部信道，做完一组再做下一组。中断时已完成组有完整
+        TX+RX，不会像全局两段式「TX 没跑完 → 所有 band 都没有 RX」。
+      · granularity="global"（兼容旧行为；函数签名默认值保持，工具配置默认
+        已改为 band_bw）：TX 段跑完所有组合，RX 段再跑所有组合。两段各自不碰
+        另一套口径（交替跑必在 B20/15MHz 撞 Overdriven）。
         Overdriven 只在同 band 同 bw 内 RX→TX 残留发生；组间切换自带 retune
         会重配 RMC（for_tx），故跨组 RX→TX 安全。
     只勾一类指标或 phase_split=0 时返回单遍 "both" 段，行为与旧版完全一致。
@@ -11306,7 +11309,10 @@ def lte_wcdma_freq_err_limit_hz(combo_label, rat_key=None):
     wcdma_dl_to_ul_uarfcn + wcdma_channel_freq_mhz(...,'ul') 换上行载频；LTE
     是 DL EARFCN，经 ul_earfcn_from_dl + earfcn_to_ul_center_mhz 换上行。
     """
-    rk = str(rat_key or (RAT.key if RAT is not None else "") or "").upper()
+    # LTE 的全局 RAT 就是 None（历史设计：None=LTE 原路径），不能当成
+    # 「制式未知」。否则新导出的 LTE 报告 FreqErr Limit 整列为空、频差图
+    # 没有 limit 线（用户 2026-12-14 反馈）。显式 rat_key 始终优先。
+    rk = str(rat_key or (RAT.key if RAT is not None else "LTE") or "LTE").upper()
     if rk not in ("LTE", "WCDMA"):
         return None
     try:
@@ -11388,12 +11394,17 @@ def xlsx_limit_columns(headers, cfg=None, rat_key="LTE"):
     return out, desc
 
 
-def xlsx_limit_cell_value(descriptor, cfg, combo_label):
-    """按 xlsx_limit_columns() 的描述符取该组合的 limit 文本。"""
+def xlsx_limit_cell_value(descriptor, cfg, combo_label, rat_key=None):
+    """按 xlsx_limit_columns() 的描述符取该组合的 limit 文本。
+
+    rat_key 显式传入优先于全局 RAT：LTE 的全局 RAT 为 None，旧实现只看全局
+    会把 LTE 频差 limit 算成空（2026-12-14 频差图无 limit 线根因）。
+    """
     if not descriptor:
         return None
     kind, key = descriptor
     cfg = cfg or {}
+    _rk = str(rat_key or cfg.get("rat") or "").strip().upper() or None
     try:
         if kind == "cfg":
             v = cfg.get(key, "")
@@ -11402,7 +11413,7 @@ def xlsx_limit_cell_value(descriptor, cfg, combo_label):
             v = gsm_combo_cell_limits(combo_label).get("freq")
             return "" if v is None else round(float(v), 2)
         if kind == "rat_freq":
-            v = lte_wcdma_freq_err_limit_hz(combo_label)
+            v = lte_wcdma_freq_err_limit_hz(combo_label, _rk)
             return "" if v is None else round(float(v), 2)
         if kind == "aclr":
             _rk = str((cfg or {}).get("rat") or
@@ -11608,6 +11619,82 @@ def _chart_label_positions(n, intervals=12):
         keep.append(n - 1)
         return keep
     return pos
+
+
+def _legend_column_order(series_data, page, npts):
+    """按「列对齐」重排图例条目顺序（用户 2026-12-14 要求）。
+
+    Excel 图例按行从左到右填充，同一视觉列在 series 序列里相隔「每行条目数」
+    个位置。要让同类信息落在同一列，先按语义分列、再按行优先展开：
+
+    - PowerChart：每档的「上限+下限」各成一列，数据曲线本身放最后一列。
+      双档时图例为「Pmax上限 | -20dBm上限 | Pmax」+「Pmax下限 | -20dBm下限 | -20dBm」，
+      即 Pmax 上/下限在第 1 列、-20dBm 上/下限在第 2 列、Pmax/-20dBm 在第 3 列。
+    - 其它页：limit 独占第 1 列，之后每列是一个邻道(core)的各功率档。
+      ACLR 双邻道双档为「limit | L@Pmax | R@Pmax」+「空 | L@-20 | R@-20」。
+
+    缺失位置用空白占位 series（标题空、白色线、无数据）补齐，保证列不错位。
+    """
+    items = list(series_data or [])
+    if len(items) <= 2:
+        return items
+    # 只对用户明确要求的两类图做列对齐；其余图（灵敏度/EVM/频差/相差）
+    # 保持原「limit 在前、实测在后」顺序，避免插入占位影响既有图例结构。
+    if page not in ("PowerChart", "ACLRChart"):
+        out = list(items)
+        out.sort(key=lambda t: 0 if t[0] == "limit" else 1)
+        return out
+    by_name = {n: (c, v) for n, c, v in items}
+    cols = []
+    if page == "PowerChart":
+        data_names = [n for n, _c, _v in items
+                      if n != "limit" and not str(n).endswith(("上限", "下限"))]
+        if not data_names:
+            return items
+        for dn in data_names:
+            cols.append(["%s上限" % dn, "%s下限" % dn])
+        cols.append(list(data_names))
+    else:  # ACLRChart
+        if "limit" in by_name:
+            cols.append(["limit"])
+        cores, groups = [], {}
+        for n, _c, _v in items:
+            if n == "limit":
+                continue
+            nm = str(n)
+            # ACLR 名如 E-UTRA1-L@Pmax；无 @ 时按同一列处理
+            core = nm.rsplit("@", 1)[0] if "@" in nm else ""
+            if core not in groups:
+                groups[core] = []
+                cores.append(core)
+            groups[core].append(n)
+        for core in cores:
+            cols.append(groups[core])
+    if not cols:
+        return items
+    rows = max(len(c) for c in cols)
+    out = []
+    for r in range(rows):
+        for c in cols:
+            n = c[r] if r < len(c) else None
+            if n is not None and n in by_name:
+                col, vals = by_name[n]
+                out.append((n, col, vals))
+            else:
+                # 占位 series 绝不能用空标题 + 全 None 数据：openpyxl 会生成
+                # <tx><v/></tx> 且 numRef 指向整列空单元格，Excel 判定该 series
+                # 不可读，打开时删除整张 drawing（绘图形状）——2026-12-14 用户
+                # 重生成报告后 ACLR 页 111 张子图全丢、弹修复框即此因。
+                # 改为：空格标题（XML 合法、图例里视觉留白，保住列对齐位置）
+                # + 复制首条有效数据（numRef 区域非空）+ noFill 无线条（图上不可见）。
+                # 占位线色用哨兵，写入时改 noFill——绝不能用白色 FFFFFFFF：
+                # Excel 对实心纯白 series 判非法，打开时删整张 drawing
+                # （ACLR 图全丢+修复框），2026-12-14 血泪教训。
+                _fb = next((v for _n, _c, v in items
+                            if v and any(x is not None for x in v)), None)
+                out.append((" ", "__PLACEHOLDER__",
+                            list(_fb) if _fb else [0] * int(npts)))
+    return out
 
 
 def _add_metric_charts(wb, ws=None, exp_headers=None):
@@ -11856,9 +11943,16 @@ def _add_metric_charts(wb, ws=None, exp_headers=None):
                 bw = str(ws.cell(row=r, column=bw_i).value or "").strip()
                 return ("%s %s" % (bw, x)).strip()
 
-            # 带宽按数值从小到大，带宽内保留原始信道顺序
+            # 带宽按数值从小到大，带宽内保留原始信道顺序。
+            # 同 band 多带宽合并图里，两个带宽之间插一个空白类别点：Excel 折线
+            # 图默认 display_blanks='gap'，空白点既是横轴可见的留白区间，也把
+            # 前一段末点→下一段首点的斜线断开（用户 2026-12-14 反馈灵敏度图上
+            # 1.4/3/5/10MHz 切换处的斜线不该有）。单带宽图不插空，保持原样。
             xs = []
-            for bw in (sorted(bw_vals, key=_bw_sort_key) if multi_bw else [""]):
+            for bw_idx, bw in enumerate(sorted(bw_vals, key=_bw_sort_key)
+                                        if multi_bw else [""]):
+                if multi_bw and bw_idx > 0:
+                    xs.append(None)   # 带宽切换留白：类别空 + 所有 series 空值
                 for r in range(first, last + 1):
                     if multi_bw and \
                             str(ws.cell(row=r, column=bw_i).value or "").strip() != bw:
@@ -11868,6 +11962,7 @@ def _add_metric_charts(wb, ws=None, exp_headers=None):
                         xs.append(x)
             if not xs:
                 continue
+            _is_gap = lambda x: x is None
             for sub_idx, _sg in enumerate(subgroups):
                 sub_title, cores, lim_core = _sg[0], _sg[1], _sg[2]
                 aclr_neighbor = _sg[3] if len(_sg) > 3 else None
@@ -11899,10 +11994,12 @@ def _add_metric_charts(wb, ws=None, exp_headers=None):
                                     pass
                                 break
                 if _aclr_proto is not None:
-                    seen["limit"] = ("00B050", [_aclr_proto] * len(xs))
-                    limit_run_idx = [0]
+                    # 空白类别点必须留空值，否则限线会跨带宽斜连过去
+                    seen["limit"] = ("00B050",
+                                     [None if _is_gap(x) else _aclr_proto for x in xs])
+                    limit_run_idx = [i for i, x in enumerate(xs) if not _is_gap(x)][:1] or [0]
                 elif lim_by_x:
-                    limit_vals = [lim_by_x.get(x) for x in xs]
+                    limit_vals = [None if _is_gap(x) else lim_by_x.get(x) for x in xs]
                     seen["limit"] = ("00B050", limit_vals)
                     # 一条 limit 线上只在数值变化的位置标一次纵坐标，
                     # 与信道无关：带宽不同（如灵敏度 5/10/15/20MHz）
@@ -11916,8 +12013,9 @@ def _add_metric_charts(wb, ws=None, exp_headers=None):
                             limit_run_idx.append(xi)
                             prev = lv
                 elif _aclr_fallback is not None:
-                    seen["limit"] = ("00B050", [_aclr_fallback] * len(xs))
-                    limit_run_idx = [0]
+                    seen["limit"] = ("00B050",
+                                     [None if _is_gap(x) else _aclr_fallback for x in xs])
+                    limit_run_idx = [i for i, x in enumerate(xs) if not _is_gap(x)][:1] or [0]
                 # 数据列：每个匹配列按场景名成一条曲线
                 for i, (core, scen) in enumerate(parsed, 1):
                     if core not in cores:
@@ -11963,16 +12061,18 @@ def _add_metric_charts(wb, ws=None, exp_headers=None):
                         if not _spec:
                             continue
                         _nom, _up, _dn = _spec
-                        # 功率上限/下限同属参考线，统一用 limit 绿（用户要求）
-                        seen["%s上限" % _nm] = ("00B050", [_nom + _up] * len(xs))
-                        seen["%s下限" % _nm] = ("00B050", [_nom - _dn] * len(xs))
-                # 图例顺序（用户 2026-12-12 要求）：所有 limit 线（含功率上/
-                # 下限参考线）统一排在最前，实测曲线在后。sort 稳定，同组内
-                # 保持原插入顺序。
+                        # 功率上限/下限同属参考线，统一用 limit 绿（用户要求）。
+                        # 带宽切换留白处同样必须留空，否则参考线跨段斜连。
+                        seen["%s上限" % _nm] = (
+                            "00B050", [None if _is_gap(x) else _nom + _up for x in xs])
+                        seen["%s下限" % _nm] = (
+                            "00B050", [None if _is_gap(x) else _nom - _dn for x in xs])
+                # 图例顺序（用户 2026-12-14 要求）：按「列对齐」重排——
+                # 功率页每档上/下限与数据同列，其余页 limit 独占首列、邻道
+                # 各档按列排。Excel 图例按行填充，故必须先分列再行优先展开。
                 series_data = [(n, c, v) for n, (c, v) in seen.items()]
-                series_data.sort(key=lambda t: 0 if (
-                    t[0] == "limit" or
-                    str(t[0]).endswith(("上限", "下限"))) else 1)
+                series_data = _legend_column_order(
+                    series_data, sheet_name, len(xs))
                 if not series_data:
                     continue
                 vals_flat = [v for _n, _c, col in series_data for v in col if v is not None]
@@ -11995,28 +12095,30 @@ def _add_metric_charts(wb, ws=None, exp_headers=None):
                     key_parts = key_parts + [bw_vals[0]]
                 full_title = " ".join(str(t) for t in key_parts +
                                       ([sub_title] if sub_title else []))
-                maxlen = max([len(x) for x in xs] or [0])
+                maxlen = max([len(str(x)) for x in xs if not _is_gap(x)] or [0])
                 # 横轴标签密度按「点数」而非「是否多带宽」决定：
                 # - 点数少（多带宽×每带宽 3 信道，最多约 24 个）时全部显示，
                 #   这是用户 2026-12-11「多带宽 3 信道全显示」的明确要求；
                 # - 全信道扫描时点数涨到几百上千，再全画就斜排糊成一团
                 #   （用户 2026-12-14 反馈），改为按标签长度等距抽稀，
                 #   首/末信道仍强制显示。
-                # 注意 xs 已按「带宽分组、带宽内按信道顺序」排好，等距抽稀
-                # 会自然覆盖各带宽段，不会只落在某一个带宽上。
+                # 带宽切换的空白类别点不参与标签显示，只用于断线留白。
                 if len(xs) <= 24:
-                    show = set(range(len(xs)))
+                    show = {i for i, x in enumerate(xs) if not _is_gap(x)}
                 else:
                     cap = max(3, int(96 / max(1, maxlen)))
-                    show = set(_chart_label_positions(len(xs), cap))
+                    show = {i for i in _chart_label_positions(len(xs), cap)
+                            if not _is_gap(xs[i])}
                     show.add(0)
                     show.add(len(xs) - 1)
                 ws_lab.cell(row=1, column=lab_col, value=full_title)
                 ws_lab.cell(row=2, column=lab_col, value="信道")
-                # 每个类别单元格都写真实信道：Excel 折线图悬停提示（tooltip）
-                # 的「类别」取自这些单元格，留空会让该点悬停时看不到信道。
-                # 横轴标签密度改由 x_axis.tickLblSkip 控制（见下方），不再靠
-                # 留空抽稀；之前填 " " 空格还会被 Excel 当有效标签误抽稀。
+                # 类别单元格写真实信道：Excel 折线图悬停提示（tooltip）的
+                # 「类别」取自这些单元格，留空会让该点悬停时看不到信道。
+                # 唯一例外是带宽切换留白点（xs[i]=None）：专门用于断线，
+                # 该点没有数据、也不需要悬停信道。横轴标签密度改由
+                # x_axis.tickLblSkip 控制（见下方），不再靠留空抽稀；之前填
+                # " " 空格还会被 Excel 当有效标签误抽稀。
                 for i, x in enumerate(xs):
                     ws_lab.cell(row=3 + i, column=lab_col, value=x)
                 # 由期望显示的标签数换算 tickLblSkip（Excel「隔 N 个标签画一个」）。
@@ -12045,6 +12147,9 @@ def _add_metric_charts(wb, ws=None, exp_headers=None):
                 chart.title = full_title
                 chart.style = 13
                 chart.visible_cells_only = False
+                # 带宽切换插入的空白类别点必须让折线断开：显式写 gap，
+                # 避免 openpyxl / Excel 版本默认值差异又把跨段斜线连回来。
+                chart.display_blanks = "gap"
                 chart.legend.position = "b"
                 chart.legend.overlay = False
                 chart.x_axis.title = None
@@ -12082,8 +12187,15 @@ def _add_metric_charts(wb, ws=None, exp_headers=None):
                     s = Series(Reference(ws_lab, min_col=lab_col + j, min_row=3,
                                          max_row=2 + len(xs)), title=name)
                     s.marker.symbol = "none"
-                    s.graphicalProperties.line.solidFill = color
-                    s.graphicalProperties.line.width = 13000
+                    if color == "__PLACEHOLDER__":
+                        # 图例占位（列对齐留白）：noFill 无线条，图上不可见，
+                        # 且避免 Excel 判实心纯白 series 非法→删整张 drawing。
+                        # 2026-12-14 血泪教训：FFFFFFFF 白色直接让 ACLR 图全丢。
+                        s.graphicalProperties = GraphicalProperties(
+                            ln=LineProperties(noFill=True))
+                    else:
+                        s.graphicalProperties.line.solidFill = color
+                        s.graphicalProperties.line.width = 13000
                     s.smooth = False
                     _is_pw_bound = str(name).endswith(("上限", "下限"))
                     if (name == "limit" and limit_run_idx) or _is_pw_bound:
@@ -12354,7 +12466,7 @@ def export_results(result, path_xlsx, path_txt, detail=True, charts=None):
         out, wi = [], 0
         for dsc in exp_desc:
             if dsc:
-                out.append(xlsx_limit_cell_value(dsc, cfg, combo_label))
+                out.append(xlsx_limit_cell_value(dsc, cfg, combo_label, _rat_key))
             else:
                 out.append(wide[wi] if wi < len(wide) else "")
                 wi += 1
@@ -12621,7 +12733,7 @@ def export_results(result, path_xlsx, path_txt, detail=True, charts=None):
                 for col_idx, (header, dsc) in enumerate(
                         zip(xlsx_headers, limit_desc), 1):
                     if dsc:
-                        val = xlsx_limit_cell_value(dsc, cfg, combo_label)
+                        val = xlsx_limit_cell_value(dsc, cfg, combo_label, _rat_key)
                     else:
                         val = wide[wi] if wi < len(wide) else ""
                         wi += 1
@@ -12870,6 +12982,31 @@ def enhance_existing_xlsx(path, out_path=None):
                     (any(h.startswith("UTRA1-") for h in _hs) and
                      not any(h.startswith("E-UTRA1-") for h in _hs)) else "LTE")
 
+        # 旧报告的 LTE FreqErr Limit 可能整列为空：旧版 xlsx_limit_cell_value
+        # 依赖全局 RAT，而 LTE 的全局 RAT 恰为 None，协议限被当成「制式未知」
+        # 返回空（2026-12-14 频差图无 limit 线根因）。这里按报表自身制式补回，
+        # 结果表与由它取数的图示页口径一致。
+        if _enh_rat in ("LTE", "WCDMA"):
+            for _sh in wb.worksheets:
+                _sh_headers = [c.value for c in _sh[1]]
+                _fe_col = next((i for i, h in enumerate(_sh_headers, 1)
+                                if re.sub(r"\(.*\)$", "", _plain(h))
+                                == "FreqErrLimit"), None)
+                if _fe_col is None:
+                    continue
+                for _r in range(2, _sh.max_row + 1):
+                    _c = _sh.cell(row=_r, column=_fe_col)
+                    if str(_c.value or "").strip() not in ("", "None"):
+                        continue
+                    _combo = "%s / %s / %s" % (
+                        _sh.cell(row=_r, column=1).value or "",
+                        _sh.cell(row=_r, column=2).value or "",
+                        _sh.cell(row=_r, column=3).value or "")
+                    _fv = lte_wcdma_freq_err_limit_hz(_combo, _enh_rat)
+                    if _fv is not None:
+                        _c.value = round(float(_fv), 2)
+                        _c.number_format = "0.00"
+
         limit_col = None
         for i, h in enumerate(headers, 1):
             if i > 3 and _plain(h).startswith("Senslimit"):
@@ -12888,6 +13025,15 @@ def enhance_existing_xlsx(path, out_path=None):
             if str(_limits.get(_k) or "").strip() in ("", "None"):
                 _limits[_k] = CONFIG_DEFAULTS.get(_k, "")
 
+        # Limit 列本身不判红/橙（导出主路径 _cell_fill 也是这个口径）；
+        # 尤其 FreqErr Limit 归一化后仍以 FreqErr 开头，不跳过会被当实测值。
+        _limit_hdrs = {"EVMLimit", "FreqErrLimit", "ACLRLimit",
+                       "UTRA1ACLRLimit", "UTRA2ACLRLimit",
+                       "PhaseErrLimit", "Senslimit"}
+
+        def _head_key(h):
+            return re.sub(r"\(.*\)$", "", _plain(h))
+
         items = []
         empty_n = fail_n = 0
         for row in ws.iter_rows(min_row=2):
@@ -12896,7 +13042,7 @@ def enhance_existing_xlsx(path, out_path=None):
             # 该行的灵敏度限值 = 「Sens limit」列（没有该列/为空则不判灵敏度）
             lim = row[limit_col - 1].value if limit_col else None
             for i, c in enumerate(row, 1):
-                if i <= 3:
+                if i <= 3 or _head_key(headers[i - 1]) in _limit_hdrs:
                     continue
                 kind = xlsx_highlight_kind(headers[i - 1], c.value, _limits, lim,
                                            rat_key=_enh_rat)
@@ -16405,6 +16551,28 @@ def run_selftest():
         assert len(_mb_charts) == 1, len(_mb_charts)   # 单 band 一张图
         assert _mb_charts[0].x_axis.tickLblSkip > 1, \
             "多带宽全信道横轴标签未抽稀（tickLblSkip=%s）" % _mb_charts[0].x_axis.tickLblSkip
+        # ⑦-c2b2 带宽切换留白（用户 2026-12-14 截图）：1.4MHz→5MHz 之间
+        # 插 1 个空白类别点，所有 series 该点也必须为空（display_blanks='gap'
+        # 才真断线），避免 limit/实测曲线跨带宽斜连。
+        assert _mb_charts[0].display_blanks == "gap", \
+            "带宽切换留白点必须让折线断开（display_blanks=%r）" % _mb_charts[0].display_blanks
+        _mb_lab = _wb_mb[CHART_LABEL_SHEET]
+        _mb_cat_f = _mb_charts[0].series[0].cat.strRef.f
+        _mb_m = re.search(r"\$([A-Z]+)\$(\d+)(?::\$[A-Z]+\$(\d+))?", _mb_cat_f)
+        assert _mb_m, _mb_cat_f
+        _mb_lc, _mb_r1 = _mb_m.group(1), int(_mb_m.group(2))
+        _mb_r2 = int(_mb_m.group(3)) if _mb_m.group(3) else _mb_r1
+        assert _mb_r2 - _mb_r1 + 1 == 121, (_mb_r1, _mb_r2)   # 60+空+60
+        _mb_gap_r = _mb_r1 + 60
+        assert _mb_lab["%s%d" % (_mb_lc, _mb_gap_r)].value is None, \
+            "带宽切换处类别应为空白（留白断线）"
+        for _s in _mb_charts[0].series:
+            _vm = re.search(r"\$([A-Z]+)\$(\d+)(?::\$[A-Z]+\$(\d+))?",
+                            _s.val.numRef.f or "")
+            assert _vm, _s.val.numRef.f
+            _vc = _vm.group(1)
+            assert _mb_lab["%s%d" % (_vc, _mb_gap_r)].value is None, \
+                "带宽切换留白点 series 必须为空：%s" % (_vc,)
         _wb_mb.close()
         # ⑦-c3 图例具像化：GSM 结果表列头 @自定义 是跨频段合并的语义档，
         # 图例须按各 band 实际中间 PCL 显示（900 族 PCL12 / DCS·PCS PCL7），
@@ -16431,8 +16599,9 @@ def run_selftest():
         assert "PCL12" in _legends and "PCL7" in _legends, _legends
         assert not any("自定义" in _n for _n in _legends), _legends
         assert "PCL12上限" in _legends and "PCL7下限" in _legends, _legends
-        # ⑦-c4 图例顺序（用户 2026-12-12 要求）：limit 参考线全部排前，实测曲线在后。
-        # 功率页 limit=功率上下限线（名称以「上限/下限」结尾），须在 PCLmax/PCL12 之前。
+        # ⑦-c4 图例列对齐（用户 2026-12-14 要求，取代 12-12 的「limit 全在前」）：
+        # Excel 图例按行填充，同档上/下限须落在同一列。双档期望：
+        #   行1=[d0上限, d1上限, d0数据]，行2=[d0下限, d1下限, d1数据]。
         _pw_chart = _pc[0]
         _pw_legends = []
         for _s in _pw_chart.series:
@@ -16441,11 +16610,40 @@ def run_selftest():
                                        else (_s.tx.v if _s.tx else "")))
             except Exception:
                 _pw_legends.append("")
-        _first_data = min([_pw_legends.index(x) for x in ("PCLmax", "PCL12")
-                           if x in _pw_legends] or [999])
-        _last_limit = max([_pw_legends.index(x) for x in _pw_legends
-                           if x.endswith(("上限", "下限"))] or [-1])
-        assert _last_limit < _first_data, _pw_legends   # limit 全在数据前
+        _pw_dnames = ("PCLmax", "PCL12", "PCL7", "-20dBm")
+        assert len(_pw_legends) == 6 and \
+            _pw_legends[0].endswith("上限") and _pw_legends[1].endswith("上限") and \
+            _pw_legends[2] in _pw_dnames and \
+            _pw_legends[3].endswith("下限") and _pw_legends[4].endswith("下限") and \
+            _pw_legends[5] in _pw_dnames, _pw_legends
+        # ⑦-c5 图例列对齐（用户 2026-12-14 两张截图）：
+        # (a) ACLR：limit 独占首列，L 邻道第2列、R 邻道第3列，两档上下排列；
+        #     series 顺序 = limit,L@Pmax,R@Pmax,空,L@-20,R@-20（空占位保列对齐）。
+        _ac = [("limit", "00B050", [30.0]),
+               ("E-UTRA1-L@Pmax", "C00000", [44.0]),
+               ("E-UTRA1-R@Pmax", "1F77B4", [45.0]),
+               ("E-UTRA1-L@-20dBm", "9467BD", [40.0]),
+               ("E-UTRA1-R@-20dBm", "E377C2", [41.0])]
+        _ac_order = _legend_column_order(_ac, "ACLRChart", 2)
+        assert [x[0] for x in _ac_order] == [
+            "limit", "E-UTRA1-L@Pmax", "E-UTRA1-R@Pmax",
+            " ", "E-UTRA1-L@-20dBm", "E-UTRA1-R@-20dBm"], \
+            [x[0] for x in _ac_order]
+        # 占位 series 必须「非空标题 + 非空数据」：空标题<v/>会让 Excel
+        # 删整张 drawing（2026-12-14 ACLR 图全丢），空数据同样有风险。
+        assert _ac_order[3][0] == " " and \
+            _ac_order[3][1] == "__PLACEHOLDER__" and \
+            any(v is not None for v in _ac_order[3][2]), \
+            "占位须空格标题(非空)+noFill哨兵+有数据"
+        # 所有 series 标题必须非空字符串：空标题经 openpyxl 写成 <tx><v/></tx>，
+        # Excel 判该 series 非法 → 删除整张 drawing（ACLR 图全丢）。
+        assert all(isinstance(x[0], str) and x[0] != ""
+                   for x in _ac_order), [x[0] for x in _ac_order]
+        # (b) 灵敏度等非列对齐图：仍保持 limit 在最前，不插占位。
+        _se = [("PCLmax", "C00000", [-100.0]), ("limit", "00B050", [-102.0]),
+               ("PCLmin", "1F77B4", [-99.0])]
+        assert [x[0] for x in _legend_column_order(_se, "灵敏度Chart", 2)] == \
+            ["limit", "PCLmax", "PCLmin"]
         # 功率上下限必须按各档标称功率分别算，不再全用频段 max 档导致完全重合：
         # 900 族 PCL12=19dBm → 17~21；DCS PCL7=16dBm → 14~18（PCLmax 33→31~35）。
         _lab = _wb1[CHART_LABEL_SHEET]
@@ -17224,6 +17422,9 @@ def run_selftest():
         assert last_combo_data(_mix, "b").get("power") == 21.0
         assert last_combo_data(_mix, "z") is None
         # granularity 推导：LTE+split+band_bw 才生效，GSM/关分段一律 global
+        # 默认已改为 band_bw（配置未显式指定时也走分段，兼容旧配置缺失该键）
+        assert CONFIG_DEFAULTS["phase_granularity"] == "band_bw"
+        assert effective_granularity({"rat": "LTE", "phase_split": "1"}) == "band_bw"
         assert effective_granularity({"rat": "LTE", "phase_split": "1",
                                       "phase_granularity": "band_bw"}) == "band_bw"
         assert effective_granularity({"rat": "LTE", "phase_split": "0",
@@ -17261,6 +17462,22 @@ def run_selftest():
             assert _lh_multi.count(_hn) == 1, (_hn, _lh_multi)
         assert xlsx_limit_cell_value(
             _ld[_lh.index("EVM Limit\n(%)")], {"evm_lim": "17.5"}, "") == "17.5"
+        # LTE 的全局 RAT=None 不能被当成「制式未知」：否则频差 Limit 列整列空、
+        # 频差图没有 limit 线（2026-12-14 用户截图）。cfg.rat 或显式 rat_key
+        # 都必须能算出 0.1ppm×fUL。
+        _prev_global_rat = globals()["RAT"]
+        try:
+            globals()["RAT"] = None   # 不写 RAT=...，否则 run_selftest 内 RAT 变局部变量
+            for _call in (
+                    lambda: xlsx_limit_cell_value(("rat_freq", None),
+                                                  {"rat": "LTE"},
+                                                  "B1 / 10MHz / 低(CH50)"),
+                    lambda: xlsx_limit_cell_value(("rat_freq", None), {},
+                                                  "B1 / 10MHz / 低(CH50)", "LTE")):
+                _fv_lte = _call()
+                assert isinstance(_fv_lte, float) and 100 < _fv_lte < 300, _fv_lte
+        finally:
+            globals()["RAT"] = _prev_global_rat
         set_rat("GSM")
         _gh, _gd = xlsx_limit_columns(
             wide_headers({k: True for k in all_metric_keys_now()}, "high", True),
