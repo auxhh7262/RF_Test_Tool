@@ -3578,6 +3578,12 @@ CONFIG_DEFAULTS = {
     #       只测灵敏度"两轮跑法（094204/100253/095707/100642.log 全过）。
     #   0 = 退回旧行为（同一组合内先 TX 后灵敏度，全程单遍）。
     "phase_split": "1",
+    # 两段式的分段粒度（2026-12-14，默认 global=保持现场已验证行为）：
+    #   global  = 全部组合 TX 跑完 → 全部组合 RX（中断时已测 band 无 RX 数据）
+    #   band_bw = 按 (频段,带宽) 分组，每组内 TX 全跑完再 RX（中断时已完成组有
+    #             完整 TX+RX）。组间切换自带 retune 重配 RMC，不会 Overdriven。
+    # 仅 phase_split=1 且 LTE 时生效；不在界面显示，改 config.json 即可。
+    "phase_granularity": "global",
     # 切信道重同步/测量重试（手册 p.1681：切信道使连接进入 Signaling in Progress，
     # UE 需重新同步才可能被调度上行发射）。仅走配置默认值，不在界面显示。
     "chan_settle": "1.5", "mev_retry": "2", "mev_retry_gap": "1.0",
@@ -4150,15 +4156,27 @@ def clear_checkpoint():
             pass
 
 
-def merge_phase_items(items, total):
-    """把两段式的「TX 段 N 条 + RX 段 K 条」明细合并成每组合一条。
+def merge_phase_items(items, total, granularity="global"):
+    """把多段式的明细合并成每组合一条。
 
-    两段式下 items 是「先 Append 全部 TX 结果，再 Append 灵敏度结果」，长度最多
-    2×total；RX 段每条都是「TX 数据 + 灵敏度」的完整快照，所以后者直接覆盖前者。
-    单遍模式（或还没进 RX 段）时长度 ≤ total，原样返回，不做任何拷贝开销。
+    global 两段式：items 是「先 Append 全部 TX 结果，再 Append 灵敏度结果」，
+      长度最多 2×total；RX 段每条都是「TX 数据 + 灵敏度」完整快照，后者覆盖前者。
+      单遍模式（或还没进 RX 段）长度 ≤ total，原样返回，无拷贝开销。
+    band_bw 分段式（2026-12-14）：items 按 (band,bw) 分组交错追加——每组的
+      TX 若干条紧接着 RX 若干条，同一 combo 出现两次（tx 快照 + rx 完整快照）。
+      按 combo label 分组取最后一条（rx 覆盖 tx），并保持首次出现顺序。
     """
     items = list(items or [])
     n = int(total or 0)
+    if granularity == "band_bw":
+        by_combo = {}
+        order = []
+        for it in items:
+            k = it.get("combo", "") if isinstance(it, dict) else ""
+            if k not in by_combo:
+                order.append(k)
+            by_combo[k] = it
+        return [by_combo[k] for k in order]
     if n <= 0 or len(items) <= n:
         return items
     out = items[:n]
@@ -4168,14 +4186,65 @@ def merge_phase_items(items, total):
     return out
 
 
-def plan_phase_sequence(combos, enabled, tx_keys, split_on):
+def effective_granularity(cfg):
+    """从配置推导本轮实际采用的分段粒度（仅 LTE + phase_split 时可能 band_bw）。
+
+    集中这一处判断，主循环与断点恢复/关窗导出的消费端口径一致。断点 meta 里
+    显式存了 granularity，恢复时优先信断点值（见 checkpoint_granularity）。
+    """
+    try:
+        rat = _norm_rat((cfg or {}).get("rat"))
+        split = str((cfg or {}).get("phase_split", "1")).strip().lower() \
+            not in ("0", "false", "no", "off", "")
+        if (rat in ("", "LTE") and split and
+                str((cfg or {}).get("phase_granularity", "global")).strip().lower()
+                == "band_bw"):
+            return "band_bw"
+    except Exception:
+        pass
+    return "global"
+
+
+def last_combo_data(items, combo_label):
+    """从明细里倒序找某 combo 最近一条的完整 data（band_bw 交错序列复用 TX 用）。
+
+    band_bw 下 items 按 (band,bw) 分组交错追加：同组的 TX 条目在前、RX 条目在后，
+    处理某 combo 的 RX 时要复用它同组 TX 的指标。不能再用 items[idx-1]（那是
+    global 两段式的前提），而按 combo label 倒序找最近一条即可。
+    """
+    for _it in reversed(list(items or [])):
+        if isinstance(_it, dict) and _it.get("combo") == combo_label:
+            return _it.get("data")
+    return None
+
+
+def resume_combo_index(st):
+    """从断点取「续测该从哪个 combo 建网」的 0-based 序号。
+
+    global/单遍：done 就是完成的 combo 数，直接沿旧语义。
+    band_bw：done 是 seq 条目数（可能 2×组合数），不能用它当 combo 序号；
+             落盘时单独存了 resume_combo_idx（当前 seq 条目的 combo 全局序号）。
+    """
+    st = st or {}
+    if str(st.get("granularity") or "global") == "band_bw":
+        return max(0, int(st.get("resume_combo_idx") or 0))
+    return int(st.get("done") or 0)
+
+
+def plan_phase_sequence(combos, enabled, tx_keys, split_on, granularity="global"):
     """生成本轮的执行序列 [(段, 组合序号, 组合), ...]。
 
-    split_on=True 且同时勾了 TX 指标与灵敏度时，切成「TX 段 + RX 段」两遍：
-    先把所有组合的 TX 测完，再把所有组合的灵敏度测完，两段各自不碰另一套
-    口径（实机 2026-12-04：只测 TX / 只测灵敏度都能过，交替跑必在 B20/15MHz
-    撞 Reliability=3 Overdriven）。只勾一类指标或 phase_split=0 时返回单遍
-    的 "both" 段，行为与旧版完全一致。
+    split_on=True 且同时勾了 TX 指标与灵敏度时才分段：
+      · granularity="global"（默认，现场已验证）：TX 段跑完所有组合，RX 段再跑
+        所有组合。两段各自不碰另一套口径（交替跑必在 B20/15MHz 撞 Overdriven）。
+      · granularity="band_bw"（2026-12-14 新增，默认关）：按 (频段,带宽) 分组，
+        每组内先 TX 全部信道再 RX 全部信道，做完一组再做下一组。中断时已完成
+        组有完整 TX+RX，不会像全局两段式「TX 没跑完 → 所有 band 都没有 RX」。
+        Overdriven 只在同 band 同 bw 内 RX→TX 残留发生；组间切换自带 retune
+        会重配 RMC（for_tx），故跨组 RX→TX 安全。
+    只勾一类指标或 phase_split=0 时返回单遍 "both" 段，行为与旧版完全一致。
+
+    返回的组合序号 i 始终是 combos 里的全局序号（从 1 起），保证断点/报告对齐。
     """
     if split_on:
         phases = []
@@ -4187,8 +4256,24 @@ def plan_phase_sequence(combos, enabled, tx_keys, split_on):
             phases = ["both"]
     else:
         phases = ["both"]
+    combos = list(combos or [])
+    if granularity == "band_bw" and phases == ["tx", "rx"]:
+        # combos 按 band→bw→信道 排序，同 (band,bw) 连续；顺序扫描切块即可。
+        # 组内先 tx 全部、再 rx 全部；局部 combos 序号用全局 i，不重编号。
+        seq = []
+        gi = 0
+        while gi < len(combos):
+            gj = gi + 1
+            key = (combos[gi][0], combos[gi][1])
+            while gj < len(combos) and (combos[gj][0], combos[gj][1]) == key:
+                gj += 1
+            for ph in phases:
+                for i in range(gi + 1, gj + 1):
+                    seq.append((ph, i, combos[i - 1]))
+            gi = gj
+        return phases, seq
     seq = [(ph, i, c) for ph in phases
-           for i, c in enumerate(combos or [], 1)]
+           for i, c in enumerate(combos, 1)]
     return phases, seq
 
 
@@ -4240,6 +4325,18 @@ def rewind_last_channel(st, cfg=None):
     combos = st.get("combos") or []
     if not items:
         return 0, done, phase_done
+
+    # band_bw 分段（2026-12-14）：done 是 seq 条目位置、items 每条 seq 一条
+    # （按组 TX/RX 交错），phase 恒 tx。回退最后 1 条 seq 条目、done 减 1 即可。
+    # 若回退的是 RX 条目，该 combo 的 TX 数据仍在前一条，续测重跑 RX 会重新
+    # 生成完整快照覆盖；若回退的是 TX 条目，续测重跑 TX。resume_combo_idx 保留
+    # （指向被回退的 combo 本身）。GSM 不走 band_bw，故无需按信道回退多条。
+    if str(st.get("granularity") or "global") == "band_bw":
+        if done <= 0 or len(items) <= 0:
+            return 0, done, phase_done
+        st["items"] = items[:-1]
+        st["done"] = done - 1
+        return 1, done - 1, phase_done
 
     # 两段式 RX 段：items = [TX 段 total 条] + [RX 段 phase_done 条]，
     # 回退最后 1 条 RX 快照即可（它的 TX 数据仍在前 total 条里）。
@@ -5783,6 +5880,16 @@ _AT_BREAKER = {"misses": 0, "port": "", "open": False}
 _AT_BREAKER_LOCK = threading.Lock()
 _AT_BREAKER_NOTIFY = None    # fn(text)：GUI 注册后用于往消息队列推提示
 
+# 本轮切换统计（2026-12-14）：所有 AT 恢复都汇流到 at_cfun_recover 的
+# CFUN=0→1，用模块级计数器累加；主循环开始时清零、收尾时打一行，便于从长
+# log 一眼看出耗时结构与异常切换。模块级函数拿不到 App 实例，故用全局字典。
+_SWITCH_STATS = {"at": 0}
+
+
+def reset_switch_stats():
+    """每轮测量开始时清零切换统计。"""
+    _SWITCH_STATS["at"] = 0
+
 
 def set_at_breaker_notify(fn):
     """注册熔断提示回调（GUI 启动时接上，转成消息队列里的 at_breaker 消息）。"""
@@ -6884,6 +6991,7 @@ def at_cfun_recover(port, log=None, settle=2.0):
 
         if log:
             log("[AT恢复] %s > AT+CFUN=0（关RF，UE 脱网）" % port)
+        _SWITCH_STATS["at"] += 1
         one("AT+CFUN=0")
         _raise_if_stopped()
         time.sleep(settle)
@@ -11888,15 +11996,19 @@ def _add_metric_charts(wb, ws=None, exp_headers=None):
                 full_title = " ".join(str(t) for t in key_parts +
                                       ([sub_title] if sub_title else []))
                 maxlen = max([len(x) for x in xs] or [0])
-                if multi_bw:
-                    # 多带宽图必须把每个带宽的 3 个信道全部标出来，不能抽稀
+                # 横轴标签密度按「点数」而非「是否多带宽」决定：
+                # - 点数少（多带宽×每带宽 3 信道，最多约 24 个）时全部显示，
+                #   这是用户 2026-12-11「多带宽 3 信道全显示」的明确要求；
+                # - 全信道扫描时点数涨到几百上千，再全画就斜排糊成一团
+                #   （用户 2026-12-14 反馈），改为按标签长度等距抽稀，
+                #   首/末信道仍强制显示。
+                # 注意 xs 已按「带宽分组、带宽内按信道顺序」排好，等距抽稀
+                # 会自然覆盖各带宽段，不会只落在某一个带宽上。
+                if len(xs) <= 24:
                     show = set(range(len(xs)))
                 else:
-                    # 首尾信道必须显示，中间按等距抽稀（用户 2026-12-11 要求）。
-                    # 标签斜排后水平投影变小，密度可放宽，避免中间只剩零星几个。
                     cap = max(3, int(96 / max(1, maxlen)))
-                    show = (set(_chart_label_positions(len(xs), cap))
-                            if len(xs) > 2 else set(range(len(xs))))
+                    show = set(_chart_label_positions(len(xs), cap))
                     show.add(0)
                     show.add(len(xs) - 1)
                 ws_lab.cell(row=1, column=lab_col, value=full_title)
@@ -12849,13 +12961,19 @@ def export_checkpoint_report(reason="异常退出恢复", log=None, out_dir=None
     cfg["combos"] = [tuple(c) for c in (st.get("combos") or [])]
     now = datetime.datetime.now()
     stamp = st.get("stamp") or now.strftime("%Y%m%d_%H%M%S")
+    _gran = st.get("granularity") or "global"
+    # band_bw 断点明细按组交错（同一 combo 有 tx/rx 两条），导出前必须合并；
+    # global 保持原样（其 RX 段覆盖语义由下游导出自行处理，避免改动既有行为）。
+    _items = (merge_phase_items(st["items"], st.get("combo_total") or 0, _gran)
+              if _gran == "band_bw" else list(st["items"]))
+    _combo_total = int(st.get("combo_total") or 0) or int(st.get("total") or 0)
     result = {
         "time": now.isoformat(timespec="seconds"),
         "start_time": st.get("created_at") or now.isoformat(timespec="seconds"),
         "end_time": now.isoformat(timespec="seconds"),
-        "cfg": cfg, "items": list(st["items"]), "all_invalid": False,
+        "cfg": cfg, "items": _items, "all_invalid": False,
         "interrupted": True, "interrupt_reason": reason,
-        "progress": st.get("done"), "total": st.get("total"),
+        "progress": len(_items), "total": _combo_total,
     }
     os.makedirs(out_dir or RESULT_DIR, exist_ok=True)
     _out = out_dir or RESULT_DIR
@@ -13539,6 +13657,14 @@ def run_selftest():
     #     零回显，6 次 AT 恢复各硬等 20s，合计 123s 纯浪费）---
     # 连续 2 次「整次会话零回显」即熔断 → 之后所有 AT 立即失败、不再等待；
     # 有回显 / 重新检测 AT 口 / 新一轮测量都会清零。
+    # 切换统计计数器（2026-12-14）：reset 清零；at_cfun_recover 成功送达后 +1。
+    # 这里用模块级字典直接验证计数/清零语义，不打真实串口。
+    reset_switch_stats()
+    assert _SWITCH_STATS["at"] == 0
+    _SWITCH_STATS["at"] += 1
+    assert _SWITCH_STATS["at"] == 1
+    reset_switch_stats()
+    assert _SWITCH_STATS["at"] == 0
     at_breaker_reset()
     assert not at_breaker_open()
     _at_note_result("COM_TEST", False)          # 第 1 次零回显：先不熔断
@@ -16263,6 +16389,23 @@ def run_selftest():
                for c in _wb0["开关谱Chart"]._charts]
         assert len(_t0) == 2 and all("PCL0" in t for t in _t0), _t0
         _wb0.close()
+        # ⑦-c2b 多带宽全信道横轴抽稀（用户 2026-12-14 反馈「灵敏度横坐标
+        # 糊成一团」）：多带宽合并图点数涨到几百上千时，tickLblSkip 必须 >1
+        # （等距抽稀），不能像「每带宽 3 信道」那样全画。首/末类别仍保留。
+        _wb_mb = _WB()
+        _wb_mb.remove(_wb_mb.active)
+        _rmb = _wb_mb.create_sheet("测试结果")
+        _rmb.append(["频段", "带宽", "信道", "Sens@Pmax(dBm)", "Senslimit(dBm)"])
+        for _bw, _base in (("1.4MHz", 18000), ("5MHz", 20000)):
+            for _i in range(60):
+                _rmb.append(["B1", _bw, "CH%d" % (_base + _i),
+                             -110.0 + _i * 0.01, -105.0])
+        _add_metric_charts(_wb_mb)
+        _mb_charts = _wb_mb["灵敏度Chart"]._charts
+        assert len(_mb_charts) == 1, len(_mb_charts)   # 单 band 一张图
+        assert _mb_charts[0].x_axis.tickLblSkip > 1, \
+            "多带宽全信道横轴标签未抽稀（tickLblSkip=%s）" % _mb_charts[0].x_axis.tickLblSkip
+        _wb_mb.close()
         # ⑦-c3 图例具像化：GSM 结果表列头 @自定义 是跨频段合并的语义档，
         # 图例须按各 band 实际中间 PCL 显示（900 族 PCL12 / DCS·PCS PCL7），
         # 功率页上下限线同步（用户 2026-12-12 反馈）。不依赖运行时 cfg。
@@ -17047,6 +17190,56 @@ def run_selftest():
         assert len(_mg) == 2 and _mg[0]["data"].get("sens") == -100.5
         assert _mg[1]["data"]["s"] == 2, "没补灵敏度的组合保留 TX 段记录"
         assert len(merge_phase_items(_it[:2], 2)) == 2, "单遍模式不得改变条数"
+        # --- band_bw 分段（2026-12-14）：按 (band,bw) 分组，组内 TX→RX ---
+        _cb2 = [("OB1", "B050", "低", 100), ("OB1", "B050", "中", 200),
+                ("OB1", "B100", "低", 300), ("OB3", "B050", "低", 400)]
+        _ph2, _sq2 = plan_phase_sequence(_cb2, _txk | {"sensitivity"}, _txk,
+                                         True, "band_bw")
+        assert _ph2 == ["tx", "rx"], _ph2
+        # 组1(OB1/B050)两信道 TX→RX，组2(OB1/B100)一信道 TX→RX，组3(OB3/B050)同
+        assert [s[0] for s in _sq2] == (
+            ["tx", "tx", "rx", "rx", "tx", "rx", "tx", "rx"]), _sq2
+        assert [s[1] for s in _sq2] == [1, 2, 1, 2, 3, 3, 4, 4], _sq2
+        # 默认 granularity=global 行为不变
+        assert [s[0] for s in plan_phase_sequence(
+            _cb2, _txk | {"sensitivity"}, _txk, True)[1]] == (
+            ["tx"] * 4 + ["rx"] * 4)
+        # 单遍时即使传 band_bw 也退化成 both（不分段）
+        assert plan_phase_sequence(_cb2, _txk, _txk, True, "band_bw")[0] == ["both"]
+        # band_bw 合并：交错明细按 combo 分组取最后一条（rx 覆盖 tx），顺序=首次出现
+        _it2 = [{"combo": "a", "data": {"t": 1}},      # 组1 TX a
+                {"combo": "b", "data": {"t": 2}},      # 组1 TX b
+                {"combo": "a", "data": {"t": 1, "s": -100}},  # 组1 RX a（完整）
+                {"combo": "b", "data": {"t": 2, "s": -99}},   # 组1 RX b
+                {"combo": "c", "data": {"t": 3}}]      # 组2 TX c（未做 RX）
+        _mg2 = merge_phase_items(_it2, 5, "band_bw")
+        assert [x["combo"] for x in _mg2] == ["a", "b", "c"], _mg2
+        assert _mg2[0]["data"].get("s") == -100 and _mg2[2]["data"].get("s") is None
+        # band_bw RX 复用 TX：交错明细里按 combo label 倒序找到本 combo 的 TX 数据，
+        # 不能用 items[idx-1]（那会拿到别的 combo）
+        _mix = [{"combo": "a", "data": {"power": 22.0}},
+                {"combo": "b", "data": {"power": 21.0}},
+                {"combo": "a", "data": {"power": 22.0, "sens": -100}}]
+        assert last_combo_data(_mix, "a").get("power") == 22.0
+        assert last_combo_data(_mix, "b").get("power") == 21.0
+        assert last_combo_data(_mix, "z") is None
+        # granularity 推导：LTE+split+band_bw 才生效，GSM/关分段一律 global
+        assert effective_granularity({"rat": "LTE", "phase_split": "1",
+                                      "phase_granularity": "band_bw"}) == "band_bw"
+        assert effective_granularity({"rat": "LTE", "phase_split": "0",
+                                      "phase_granularity": "band_bw"}) == "global"
+        assert effective_granularity({"rat": "GSM", "phase_split": "1",
+                                      "phase_granularity": "band_bw"}) == "global"
+        # band_bw 断点回退：done=seq位置，回退最后 1 条、done 减 1
+        _bw_st = {"granularity": "band_bw", "done": 4, "total": 8,
+                  "phase": "tx", "phase_done": 0,
+                  "resume_combo_idx": 2,
+                  "items": [{"combo": "a"}, {"combo": "b"},
+                            {"combo": "a"}, {"combo": "b"}]}
+        _rw, _nd, _np = rewind_last_channel(_bw_st, {"rat": "LTE"})
+        assert _rw == 1 and _nd == 3 and len(_bw_st["items"]) == 3, (_rw, _nd)
+        assert resume_combo_index(_bw_st) == 2, "band_bw 建网起点用 resume_combo_idx"
+        assert checkpoint_pending_done(_bw_st) == 5, "seq 剩余 8-3=5"
         set_rat("GSM")
         assert gsm_pcl_list_for("GSM_850", {
             "power_scenarios": ["high", "low", "custom"],
@@ -20718,7 +20911,7 @@ class App(tk.Tk):
         for _k in ("at_tdd_cmds", "at_lock_enable", "at_lock_lte",
                    "at_lock_wcdma", "at_lock_gsm",
                    "gsm_call_dial_cmd", "gsm_call_answer_cmd",
-                   "phase_split"):
+                   "phase_split", "phase_granularity"):
             if _k in (self.cfg_loaded or {}):
                 cfg[_k] = self.cfg_loaded[_k]
         _rx_mode = rx_path_from_ui(self.rx_path_var.get())
@@ -21792,11 +21985,13 @@ class App(tk.Tk):
                     _meta = {k: v for k, v in resume.items()
                              if k not in ("items", "combos")}
                     write_checkpoint_meta(_meta)
-                    self._resume_start_idx = _npd if str(resume.get("phase") or "") == "rx" else _nd
+                    _is_bw = str(resume.get("granularity") or "global") == "band_bw"
+                    self._resume_start_idx = (
+                        resume_combo_index(resume) if _is_bw else
+                        (_npd if str(resume.get("phase") or "") == "rx" else _nd))
                     self.log("[断点续测] 异常关闭时正在测的信道可能只写了一半指标，"
-                             "已回退最后 %d 个组合：从第 %d 个组合重测（原断点 done=%d）"
-                             % (_rw, (_npd if str(resume.get("phase") or "") == "rx"
-                                      else _nd) + 1, _nd + _rw))
+                             "已回退最后 %d 条：从第 %d 个组合重测（原断点 done=%d）"
+                             % (_rw, self._resume_start_idx + 1, _nd + _rw))
             except Exception as _exc:
                 self.log("[断点续测] 回退最后信道失败（按原断点续测）：%s" % _exc)
         # 供 _restore_resume_rows / _measure_worker 里的日志选词用
@@ -22123,6 +22318,14 @@ class App(tk.Tk):
                         "如需等更久，可把 config.json 的 ue_reg_wait 调大（秒）。"))
                     return
             _stopped = ""      # "" = 正常跑完；"pause"/"stop" = 用户中断
+            # === 本轮切换统计（2026-12-14）===
+            # AT 恢复在模块级 at_cfun_recover 里累加（所有恢复汇流于此），这里
+            # 清零；换频段/换带宽/跨双工在主循环的切换点就地计数。收尾打一行，
+            # 便于从长 log 一眼看耗时结构与异常切换次数。
+            reset_switch_stats()
+            _sw_band = 0
+            _sw_bw = 0
+            _sw_duplex = 0
             # === TX/RX 两段式（phase_split，仅 LTE）===
             # 同一组合内"先 TX 后灵敏度"会让下一个组合的 TX 撞上 RX 口径残留：
             # 灵敏度段把上行 RMC 换成 N20@LOW、UE 压到 MINPower，回切 TX 时
@@ -22133,22 +22336,41 @@ class App(tk.Tk):
             _split_on = (RAT is None and
                          str(cfg.get("phase_split", "1")).strip().lower()
                          not in ("0", "false", "no", "off", ""))
+            # 分段粒度：global（默认，现场已验证）vs band_bw（按频段+带宽分组交错）
+            _gran = ("band_bw" if (_split_on and str(
+                cfg.get("phase_granularity", "global")).strip().lower() == "band_bw")
+                else "global")
             _phases, _phase_seq = plan_phase_sequence(
-                cfg["combos"], enabled, _tx_keys_now, _split_on)
+                cfg["combos"], enabled, _tx_keys_now, _split_on, _gran)
             # 续测：断点 phase=="rx" 表示 TX 段已全完成、RX 段已做 phase_done 个
+            # band_bw 下不用 phase/phase_done —— 断点 done 直接是已完成的 seq 条目数。
             _rx_start = 0
             if resume and str(resume.get("phase") or "") == "rx":
                 _rx_start = int(resume.get("phase_done") or 0)
             if len(_phases) > 1:
-                self.log("[两段式] TX/RX 分段执行：先测完 %d 个组合的 TX 指标，"
-                         "再测完 %d 个组合的灵敏度（避免灵敏度段 RX 口径残留"
-                         "导致 TX 输入过驱）" % (total, total))
+                if _gran == "band_bw":
+                    self.log("[两段式·band_bw] 按频段+带宽分组执行：每组先测完该组"
+                             "所有信道的 TX，再测该组灵敏度；已完成组有完整 TX+RX，"
+                             "组间切换自带 retune 重配 RMC（规避 Overdriven）")
+                else:
+                    self.log("[两段式] TX/RX 分段执行：先测完 %d 个组合的 TX 指标，"
+                             "再测完 %d 个组合的灵敏度（避免灵敏度段 RX 口径残留"
+                             "导致 TX 输入过驱）" % (total, total))
             _rx_done = _rx_start
-            for _ph, idx, combo in _phase_seq:
+            # seq 总长：band_bw/global 两段=2×组合数，单遍=组合数。
+            # band_bw 下断点把「seq 条目」当逻辑组合：done=已执行条目数，
+            # meta.total=seq 长度，phase 固定 tx，这样 read_checkpoint 线性读、
+            # checkpoint_pending_done=total-done、rewind 回退末条都能直接复用。
+            _seq_len = len(_phase_seq)
+            for _si, (_ph, idx, combo) in enumerate(_phase_seq, 1):
                 _en = (enabled if _ph == "both" else
                        ((enabled & _tx_keys_now) if _ph == "tx"
                         else (enabled & {"sensitivity"})))
-                if _ph == "rx":
+                if _gran == "band_bw":
+                    # 按 seq 位置续测；phase=="rx" 的旧断点在 band_bw 下不会出现
+                    if _si <= start_idx:
+                        continue
+                elif _ph == "rx":
                     if idx <= _rx_start:
                         continue
                 elif idx <= start_idx:
@@ -22208,6 +22430,15 @@ class App(tk.Tk):
                 # 这类名字也取不到值。
                 duplex_change = (RAT is None and bool(band) and bool(last_cell[0])
                                  and band_duplex(band) != band_duplex(last_cell[0]))
+                # 切换计数：换频段（band 变）与换带宽（band 同、bw 变）分开记，
+                # 跨双工重建单独记。仅在真正发生 retuning 时才算，静态日志不污染。
+                if retuning:
+                    if band != last_cell[0]:
+                        _sw_band += 1
+                    elif bw != last_cell[1]:
+                        _sw_bw += 1
+                if duplex_change:
+                    _sw_duplex += 1
                 if duplex_change and self.log:
                     self.log("[频段快切] FDD↔TDD 跨双工切换 → 强制重建小区"
                              "（duplex 只能在 CELL OFF 后切换）")
@@ -22484,9 +22715,16 @@ class App(tk.Tk):
                         set_sens_power(scpi, cfg, first_pm, self.log)
 
                 # 两段式：RX 段复用 TX 段已测到的数据（灵敏度结果叠加在同一份 data 上）
-                if _ph == "rx" and len(items) >= idx:
-                    _prev = (items[idx - 1] or {}).get("data") or {}
-                    data = dict(_prev)
+                if _ph == "rx":
+                    _prev = None
+                    if _gran == "band_bw":
+                        # band_bw：items 按组交错（TX/RX 相邻），items[idx-1] 不再
+                        # 是同 combo 的 TX 数据。按 combo label 倒序找最近一条，
+                        # 即本 combo 同组的 TX 快照，复用其 TX 指标。
+                        _prev = last_combo_data(items, label)
+                    elif len(items) >= idx:
+                        _prev = (items[idx - 1] or {}).get("data")
+                    data = dict(_prev) if _prev else {}
                     data.pop("_sens_by_mode", None)
                 else:
                     data = {}
@@ -22686,7 +22924,7 @@ class App(tk.Tk):
                         # 已测好的组合必须先落盘再走：旧实现直接 return，整轮白测
                         # （2026-12-04 133751.log 12 个组合测完 6 个就中止，一个报告
                         # 都没出）。partial 报告带"测量中止"标注，不会冒充完整数据。
-                        _kept = merge_phase_items(items, total)
+                        _kept = merge_phase_items(items, total, _gran)
                         if _kept:
                             self.log("[中止] 已完成的 %d/%d 个组合先导出 partial 报告，"
                                      "避免整轮白测" % (len(_kept), total))
@@ -23092,7 +23330,15 @@ class App(tk.Tk):
                 # 崩溃都不丢进度"的关键——13 小时那次的教训就是只在收尾导出。
                 # 两段式：RX 段把 done 固定成 total（TX 段已全完成），进度记在
                 # phase_done，续测时才知道灵敏度做到了第几个组合。
-                if _ph == "rx":
+                if _gran == "band_bw":
+                    # band_bw：断点进度按 seq 条目计（done=_si, total=_seq_len），
+                    # 明细里每条 seq 一条（tx/rx 交错），合并由 granularity 参数
+                    # 走按 combo 分组。额外记 combo_total 供报告/日志用真实组合数。
+                    self._save_run_checkpoint(cfg, _si, _seq_len, items, sens_hotspots,
+                                              phase="tx", phase_done=0,
+                                              granularity=_gran, combo_total=total,
+                                              resume_combo_idx=max(0, idx - 1))
+                elif _ph == "rx":
                     _rx_done = idx
                     self._save_run_checkpoint(cfg, total, total, items, sens_hotspots,
                                               phase="rx", phase_done=_rx_done)
@@ -23102,7 +23348,8 @@ class App(tk.Tk):
                 # 同步保存：让已完成的结果随时能打开查看，不必等整轮跑完
                 # （txt 按 partial_txt_every/partial_txt_interval 限频；
                 #   xlsx 按 partial_every / partial_interval 限频）
-                self._write_snapshot(cfg, merge_phase_items(items, total), _start_dt)
+                self._write_snapshot(cfg, merge_phase_items(items, total, _gran),
+                                     _start_dt)
 
                 # --- 实时显示：GSM 同一信道只占一行，多 PCL 更新同一行 ---
                 if is_gsm_rat():
@@ -23155,13 +23402,17 @@ class App(tk.Tk):
                 else:
                     self.msg_queue.put(("row", _row_payload + (_fail_flags,)))
 
+            # === 本轮切换统计汇总（含中断路径，故放在 _stopped 判断之前）===
+            self.log("[切换统计] 本轮：换频段 %d 次 / 换带宽 %d 次 / 跨双工重建 "
+                     "%d 次 / AT恢复 %d 次" %
+                     (_sw_band, _sw_bw, _sw_duplex, _SWITCH_STATS["at"]))
             # === 用户点【暂停】/【停止】：按中断收尾，不导出正式报告 ===
             if _stopped:
-                self._finish_stopped(merge_phase_items(items, total),
+                self._finish_stopped(merge_phase_items(items, total, _gran),
                                      _start_dt, cfg, total, _stopped)
                 return
             # 汇总有效性：若勾选了 CMW 射频指标却全部无效 → UE 未注册/未发射
-            _merged_items = merge_phase_items(items, total)
+            _merged_items = merge_phase_items(items, total, _gran)
             rf_enabled = bool(enabled & _tx_keys_now)
             any_valid = any((it["data"].get("valid", True)) for it in _merged_items)
             all_invalid = bool(rf_enabled and _merged_items and not any_valid)
@@ -23207,9 +23458,14 @@ class App(tk.Tk):
             # 在长等待里（等 UE 注册、切频段后重附着）点了暂停/停止：这不是故障，
             # 走同一条中断收尾，绝不能弹 traceback 让人以为工具崩了。
             try:
+                self.log("[切换统计] 本轮：换频段 %d 次 / 换带宽 %d 次 / 跨双工重建 "
+                         "%d 次 / AT恢复 %d 次" %
+                         (locals().get("_sw_band", 0), locals().get("_sw_bw", 0),
+                          locals().get("_sw_duplex", 0), _SWITCH_STATS["at"]))
                 self._finish_stopped(
                     merge_phase_items(locals().get("items") or [],
-                                      locals().get("total") or 0),
+                                      locals().get("total") or 0,
+                                      locals().get("_gran", "global")),
                     locals().get("_start_dt"),
                     locals().get("cfg") or {},
                     locals().get("total") or 0,
@@ -23218,13 +23474,21 @@ class App(tk.Tk):
                 self.log("[中断] 收尾失败：%s" % _e)
         except Exception as exc:
             tb = traceback.format_exc()
+            try:
+                self.log("[切换统计] 本轮：换频段 %d 次 / 换带宽 %d 次 / 跨双工重建 "
+                         "%d 次 / AT恢复 %d 次" %
+                         (locals().get("_sw_band", 0), locals().get("_sw_bw", 0),
+                          locals().get("_sw_duplex", 0), _SWITCH_STATS["at"]))
+            except Exception:
+                pass
             # 真机事故（LTE_20261126_195411）：连续跑 13.4 小时、完成 1629/7096
             # 个组合后，一次瞬时 STAT? 超时把整轮打断；而导出只在正常收尾执行，
             # 于是 13 小时的数据一个文件都没留下。这里补一条应急导出，把已经测完
             # 的组合存成 *_partial.xlsx / .txt，宁可带"中途中断"标记也不丢数据。
             try:
                 _done_items = merge_phase_items(locals().get("items") or [],
-                                                locals().get("total") or 0)
+                                                locals().get("total") or 0,
+                                                locals().get("_gran", "global"))
                 if _done_items:
                     self._export_partial(_done_items, locals().get("_start_dt"),
                                          locals().get("cfg") or {}, exc)
@@ -23232,7 +23496,8 @@ class App(tk.Tk):
                 self.log("[导出] 中断应急导出失败：%s（原始数据见日志）" % _e)
             # 断点已在每个组合结束时落盘：重启工具会自动从下一个组合接着测
             _n_done = len(merge_phase_items(locals().get("items") or [],
-                                            locals().get("total") or 0))
+                                            locals().get("total") or 0,
+                                            locals().get("_gran", "global")))
             if _n_done:
                 self.log("[断点] 本轮中断，已完成 %d 个组合的断点已保留，"
                          "重启工具会自动接着测" % _n_done)
@@ -23311,9 +23576,11 @@ class App(tk.Tk):
         live = getattr(self, "_live_run", None)
         if not live:
             return export_checkpoint_report(reason, log=self.log)
-        # 两段式：内存里是「TX 段 N 条 + RX 段 K 条」，导出前先合并成每组合一条
+        # 两段式：内存里是「TX 段 N 条 + RX 段 K 条」（band_bw 下按组交错），
+        # 导出前先合并成每组合一条；口径从 cfg 推导，与落盘时一致。
         snapshot = merge_phase_items(list(live.get("items") or []),
-                                     live.get("total") or 0)
+                                     live.get("total") or 0,
+                                     effective_granularity(live.get("cfg") or {}))
         if not snapshot:
             return None
         cfg = live.get("cfg") or {}
@@ -23516,7 +23783,9 @@ class App(tk.Tk):
 
     # ---------------- 断点续测 ----------------
     def _save_run_checkpoint(self, cfg, done, total, items, hotspots,
-                             phase="tx", phase_done=0):
+                             phase="tx", phase_done=0,
+                             granularity="global", combo_total=0,
+                             resume_combo_idx=0):
         """每测完一个组合落一次断点：明细追加 + meta 原子写。
 
         明细（.items.jsonl）只追加本次新增的组合，写入量与组合数成正比；
@@ -23553,6 +23822,13 @@ class App(tk.Tk):
             # 两段式：此刻测的是哪一段、该段已完成多少组合（单遍模式恒为 tx/0）
             "phase": str(phase or "tx"),
             "phase_done": int(phase_done or 0),
+            # band_bw 分段（2026-12-14）：done/total 是 seq 条目进度，这里的
+            # granularity 标识让恢复时能选对合并口径；combo_total 是真组合数。
+            "granularity": str(granularity or "global"),
+            "combo_total": int(combo_total or 0),
+            # band_bw：当前 seq 条目对应的 combo 全局序号（初始化建网用，
+            # 因为 done 此时是 seq 位置而非 combo 序号）
+            "resume_combo_idx": int(resume_combo_idx or 0),
             # 完整配置去掉 combos（combos 在独立文件）：异常退出后可据此
             # 重建一份带指标列/图表的标准 xlsx，而不只是工具内部格式的 jsonl
             "cfg_slim": {k: v for k, v in cfg.items() if k != "combos"},
@@ -23588,7 +23864,9 @@ class App(tk.Tk):
         """把断点里已完成的行回填到结果表，续测时进度从断点接着走。"""
         # 两段式：断点里可能是「TX 段 N 条 + RX 段 K 条」，回填按组合合并后的
         # 一份算（否则同一组合会回填出两行，RX 段那一行还是重复的）
-        items = merge_phase_items(st.get("items") or [], st.get("total") or 0)
+        items = merge_phase_items(st.get("items") or [], st.get("combo_total") or
+                                  st.get("total") or 0,
+                                  st.get("granularity") or "global")
         if not items:
             return
         _tag = "暂停续测" if getattr(self, "_resume_src", "") == "pause" else "断点续测"
@@ -23631,11 +23909,22 @@ class App(tk.Tk):
         self._watchdog_hold(3600.0)
         try:
             _match = (resume_fingerprint(cfg) == st.get("cfg_key"))
+            # band_bw 分段：断点粒度变了则执行顺序/合并口径都不同，必须从头测。
+            # 旧断点无 granularity 字段 → 视为 global，与当前默认一致时仍可续。
+            _gran_now = effective_granularity(cfg)
+            _gran_st = str(st.get("granularity") or "global")
+            if _gran_now != _gran_st:
+                _match = False
         except Exception:
             _match = False
         _sum = st.get("summary") or {}
+        # band_bw：done/total 是 seq 条目数，显示换算成组合数
+        if str(st.get("granularity") or "global") == "band_bw":
+            _ct = int(st.get("combo_total") or st.get("total") or 0)
+            _prog = ("%d / %d 个 seq 条目（约 %d 个组合）"
+                     % (st["done"], st["total"], _ct))
         # 两段式：RX 段（灵敏度）未完成时 done 已经是 total，直接显示会像"全测完了"
-        if str(st.get("phase") or "") == "rx":
+        elif str(st.get("phase") or "") == "rx":
             _prog = ("TX 指标 %d / %d（已完成）｜灵敏度 %d / %d"
                      % (st["total"], st["total"],
                         int(st.get("phase_done") or 0), st["total"]))
@@ -23838,11 +24127,12 @@ class App(tk.Tk):
 
     def _begin_resume(self, st):
         """断点续测正式开跑：先按待测组合建网（初始化），再接着测。"""
+        _ci = resume_combo_index(st)
         self.log("[断点续测] 自动继续：已完成 %d/%d，从第 %d 个组合开始"
-                 % (st["done"], st["total"], st["done"] + 1))
+                 % (st["done"], st["total"], _ci + 1))
         self._set_status("断点续测：正在自动初始化仪表…")
         self._resume_pending = st
-        self._resume_start_idx = int(st["done"])
+        self._resume_start_idx = _ci
         self.initialize()
 
     def _open_config(self):
