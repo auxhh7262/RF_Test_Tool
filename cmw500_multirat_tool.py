@@ -11627,9 +11627,10 @@ def _legend_column_order(series_data, page, npts):
     Excel 图例按行从左到右填充，同一视觉列在 series 序列里相隔「每行条目数」
     个位置。要让同类信息落在同一列，先按语义分列、再按行优先展开：
 
-    - PowerChart：每档的「上限+下限」各成一列，数据曲线本身放最后一列。
-      双档时图例为「Pmax上限 | -20dBm上限 | Pmax」+「Pmax下限 | -20dBm下限 | -20dBm」，
-      即 Pmax 上/下限在第 1 列、-20dBm 上/下限在第 2 列、Pmax/-20dBm 在第 3 列。
+    - PowerChart：有协议 limit 的每档「上限+下限」各成一列，数据曲线本身放最后一列。
+      LTE/GSM 双档都有 limit 时图例为「Pmax上限 | -20dBm上限 | Pmax」+
+      「Pmax下限 | -20dBm下限 | -20dBm」；WCDMA 只有 Pmax 有协议上下限，低功率
+      档（如 -20dBm）没有 limit，故只两列：「Pmax上限 | Pmax」+「Pmax下限 | -20dBm」。
     - 其它页：limit 独占第 1 列，之后每列是一个邻道(core)的各功率档。
       ACLR 双邻道双档为「limit | L@Pmax | R@Pmax」+「空 | L@-20 | R@-20」。
 
@@ -11652,7 +11653,12 @@ def _legend_column_order(series_data, page, npts):
         if not data_names:
             return items
         for dn in data_names:
-            cols.append(["%s上限" % dn, "%s下限" % dn])
+            _up, _lo = "%s上限" % dn, "%s下限" % dn
+            # 只为真正有协议 limit 的档建列：WCDMA 低功率档（如 -20dBm）协议
+            # 无上下限，硬建一列全是占位会让图例多出整列空白（用户 2026-12-14
+            # 要求 WCDMA 也按 LTE 列规则：limit 上/下限一列，Pmax/-20dBm 一列）。
+            if _up in by_name or _lo in by_name:
+                cols.append([_up, _lo])
         cols.append(list(data_names))
     else:  # ACLRChart
         if "limit" in by_name:
@@ -11716,6 +11722,7 @@ def _add_metric_charts(wb, ws=None, exp_headers=None):
     from openpyxl.chart.shapes import GraphicalProperties
     from openpyxl.chart.text import RichText
     from openpyxl.chart.label import DataLabelList, DataLabel
+    from openpyxl.chart.layout import Layout, ManualLayout
     from openpyxl.drawing.line import LineProperties
     from openpyxl.drawing.text import (Paragraph, ParagraphProperties,
                                        CharacterProperties, RichTextProperties)
@@ -12152,6 +12159,17 @@ def _add_metric_charts(wb, ws=None, exp_headers=None):
                 chart.display_blanks = "gap"
                 chart.legend.position = "b"
                 chart.legend.overlay = False
+                if sheet_name == "PowerChart":
+                    # 图例列对齐（用户 2026-12-14）：Excel 底部图例默认把 4 条
+                    # 全挤在一行，limit 上/下限无法同列。实测把图例区域宽度
+                    # 限定到「列数×单条目宽」（2 列≈图宽 40%，3 列≈59%）、
+                    # 高度留两行后，Excel 自动按行优先排成 N 列——第 1 列即
+                    # 上/下限，最后一列即各功率档实测值。
+                    _ncol = 1 + sum(1 for n, _c, _v in series_data
+                                    if str(n).endswith("上限"))
+                    chart.legend.layout = Layout(manualLayout=ManualLayout(
+                        x=0.02, y=0.86,
+                        w=min(0.92, 0.19 * _ncol + 0.02), h=0.12))
                 chart.x_axis.title = None
                 chart.y_axis.title = None
                 # 纵轴自适应：保留 openpyxl 默认（不设 min/max/majorUnit）。
@@ -16639,6 +16657,19 @@ def run_selftest():
         # Excel 判该 series 非法 → 删除整张 drawing（ACLR 图全丢）。
         assert all(isinstance(x[0], str) and x[0] != ""
                    for x in _ac_order), [x[0] for x in _ac_order]
+        # (a2) WCDMA 只有 Pmax 有协议上下限：-20dBm 不建空 limit 列，图例
+        #      2 列×2 行 =「Pmax上限|Pmax」+「Pmax下限|-20dBm」（用户截图）。
+        _wc = [("Pmax上限", "00B050", [25.0]), ("Pmax下限", "00B050", [21.0]),
+               ("Pmax", "C00000", [23.0]), ("-20dBm", "1F77B4", [-20.0])]
+        _wc_order = [x[0] for x in _legend_column_order(_wc, "PowerChart", 4)]
+        assert _wc_order == ["Pmax上限", "Pmax", "Pmax下限", "-20dBm"], _wc_order
+        # (a3) GSM 两档都有协议 limit：2 个 limit 列 + 1 个结果列，无占位。
+        _gs = [("PCLmax上限", "00B050", [35.0]), ("PCLmax下限", "00B050", [31.0]),
+               ("PCL12上限", "00B050", [22.0]), ("PCL12下限", "00B050", [16.0]),
+               ("PCLmax", "C00000", [33.0]), ("PCL12", "1F77B4", [19.0])]
+        _gs_order = [x[0] for x in _legend_column_order(_gs, "PowerChart", 4)]
+        assert _gs_order == ["PCLmax上限", "PCL12上限", "PCLmax",
+                             "PCLmax下限", "PCL12下限", "PCL12"], _gs_order
         # (b) 灵敏度等非列对齐图：仍保持 limit 在最前，不插占位。
         _se = [("PCLmax", "C00000", [-100.0]), ("limit", "00B050", [-102.0]),
                ("PCLmin", "1F77B4", [-99.0])]
