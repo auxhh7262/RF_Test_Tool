@@ -129,6 +129,8 @@
   "init_popup_ms": "3000",
   "ue_reg_wait": "180",
   "_comment_ue_reg": "初始化只负责把小区建起来（ON,ADJ），UE 是否注册与初始化成败无关：板子冷启动慢时初始化仍算成功，指示灯显示「等待 UE 注册」，后台每 3s 查一次 PSW:STAT?。点【开始测试】时若还没注册，会先等 ue_reg_wait 秒（默认 180），等到就开测；等不到只结束这一轮，小区保持建立，板子注册后直接再点【开始测试】即可，不必重新初始化。",
+  "wcdma_reg_settle_s": "8",
+  "_comment_wcdma_reg_settle": "WCDMA 首次建链前的注册稳定窗口（秒，默认 8）。CFUN=0→1 冷启后仅 5s 扫网，CSW 刚报 REG 属「新生 REG」（UE 的 NAS/RRC 层尚未稳，本板子 CFUN=1 从不报 +CPIN: READY），此时立刻发 ACT CONN 会走 PAG→CONN→回落 ON、首次必失败（多份现场 log 实证）。要求连续本秒数稳定处于纯 REG 才发 ACT CONN；期间掉回 ON/SIGN 会重新计时，自行进入 CEST 则跳过 ACT CONN；最多等 40s，超时按原逻辑继续（重试兜底不变）。设 0 关闭该窗口、退回旧行为。仅 WCDMA 生效；手动操作时 UE 早已稳定注册，此窗口会很快通过。",
   "at_port": "",
   "at_cmd": "AT; AT+CEREG?; AT+CFUN?",
   "at_tdd_cmds": "AT*BAND=5",

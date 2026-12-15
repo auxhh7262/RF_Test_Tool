@@ -3403,6 +3403,10 @@ def link_modes_for(device, model=None):
 
 
 PSU_DEFAULT_SAMPLES = 3
+# 电源测量查询超时（2026-12-14）：正常 E36312A 毫秒级应答；旧实现用默认
+# 10s + 重试 20s，一旦地址填错/掉线，单次查询就白等 30s。压到 2s 且不重试，
+# 真正掉线时每个组合最多损失 2s（重连仍按 30s 节流在后台尝试）。
+PSU_MEAS_TIMEOUT_S = 2.0
 
 # 运行数据目录：唯一一套，LTE/WCDMA/GSM 共用（单 LTE 工具已停止维护并归档）。
 # 日志/报告按制式前缀区分（LTE_ / WCDMA_ / GSM_），不再按目录区分。
@@ -3600,10 +3604,20 @@ CONFIG_DEFAULTS = {
     # 慢时几十秒才注册上是常态，旧流程把它当初始化失败、逼用户重初始化，反而
     # 重建小区让板子重新搜网。现在注册失败不再影响初始化，只在开测前等这么久。
     "ue_reg_wait": "180",
+    # WCDMA 首次建链前的「注册稳定窗口」（秒）：CFUN=0→1 冷启后只等 5s 扫网，
+    # CSW 刚报 REG 是「新生 REG」（无需掉线重扫，UE 的 NAS/RRC 尚未稳），此时立刻
+    # 发 ACT CONN 会走 PAG→CONN→回落 ON（多份 log 首次 100% 失败）。要求连续本秒数
+    # 稳定处于 REG 才发 ACT CONN；0=关闭（退回旧行为）。仅 WCDMA 生效。
+    "wcdma_reg_settle_s": "8",
     # AT 控制串口（USB 口接 DUT 模组 AT 口）：空/"auto" = 启动时自动识别（AT 握手探测）
     "at_port": "",
     # AT 指令输入框内容：关闭工具时保存，下次启动恢复（多条用 ; 分隔依次执行）
     "at_cmd": "",
+    # 模组版本读取（2026-12-14）：初始化探测到可用 AT 口后自动下发一次版本查询，
+    # 回读内容写进 TXT/XLSX 报告的「测试配置」页，便于追溯被测件固件版本。
+    # at_version_enable=0 或 at_version_cmd 留空可关闭；命令可在 config.json 改。
+    "at_version_cmd": "at*readver",
+    "at_version_enable": "1",
     # TDD 小区帧结构（3GPP TS 36.211）：ULDL=上下行子帧配置 0~6，SSUB=特殊子帧 0~9
     # 仅 TDD 频段（OB33~OB53）生效；需 CMW-KS550 选件，启动时自动探测授权。
     "tdd_uldl": "1",
@@ -5439,6 +5453,29 @@ def psu_reconnect_reset():
     _PSU_RECONNECT["fail"] = 0
 
 
+def psu_idn_ok(idn):
+    """校验 *IDN? 是否真的是程控电源，返回 (ok, 原因)。
+
+    2026-12-14 事故：GSM/WCDMA 现场把电源 IP 填成了另一台 CMW500
+    （10.38.186.167，IDN=Rohde&Schwarz,CMW,...）。旧实现只判断 IDN 非空
+    就把界面点成「● 已连接」，之后每次功耗快照对 MEAS:CURR? 等满
+    10s+20s 重试（约 30s/次，每组合 60~120s），WCDMA 一轮 35 分钟里
+    23.6 分钟全耗在电源超时上。这里按型号白名单识别真电源，CMW 等
+    非电源设备一律拒绝，连接阶段就直接失败，不再进入功耗读取。
+    """
+    s = str(idn or "").strip()
+    up = s.upper()
+    if not up:
+        return False, "未返回 IDN"
+    if ("CMW" in up) or ("ROHDE" in up) or ("R&S" in up):
+        return False, "连到的不是程控电源而是仪表（IDN=%s）" % s
+    # 本工具支持的电源型号：E36312A / E3631A / 66300 系列（66309/66311/66319 等）
+    for kw in ("E363", "E364", "6630", "6631", "6632", "6633", "66309", "66319"):
+        if kw in up:
+            return True, ""
+    return False, "无法识别为程控电源（IDN=%s）" % s
+
+
 def psu_try_reconnect(psu, log=None):
     """断线后重建 PSU socket（LAN / VISA-GPIB 通用），成功返回 True。
 
@@ -5470,6 +5507,9 @@ def psu_try_reconnect(psu, log=None):
                 idn = ""
         if not (idn or "").strip():
             raise ScpiError("重连后未返回 IDN（设备无响应/地址不通）")
+        ok_idn, why = psu_idn_ok(idn)
+        if not ok_idn:
+            raise ScpiError("重连后设备不匹配：%s" % why)
         psu.write("SYST:REM")
         _PSU_RECONNECT["fail"] = 0
         if log:
@@ -5524,7 +5564,7 @@ def _read_psu_snapshot_once(psu, cfg, log=None):
     currents, volts = [], []
     for i in range(n):
         try:
-            resp = psu.query(cur_cmd)
+            resp = psu.query(cur_cmd, timeout=PSU_MEAS_TIMEOUT_S, retry=0)
         except Exception as e:
             if log:
                 log("[PSU] ⚠️ %s 超时：%s" % (cur_cmd, type(e).__name__))
@@ -5539,7 +5579,7 @@ def _read_psu_snapshot_once(psu, cfg, log=None):
         # 这里保留它作为兼容回退，两条老配置都能正常工作。
         if cfg.get("psu_readv", cfg.get("psu_read_voltage", True)):
             try:
-                r2 = psu.query(volt_cmd)
+                r2 = psu.query(volt_cmd, timeout=PSU_MEAS_TIMEOUT_S, retry=0)
             except Exception as e:
                 if log:
                     log("[PSU] ⚠️ %s 超时：%s" % (volt_cmd, type(e).__name__))
@@ -5626,6 +5666,19 @@ def query_soft(scpi, cmd, timeout=None, expect=None, log=None, ctx=""):
     return resp
 
 
+def stall_state_hit(state_text, stall_states):
+    """状态文本是否落在停滞态集合内——按 token 精确匹配。
+
+    2026-12-15 095820.log：原「子串匹配」让 "ON" 命中 "CONN"/"CONNECTING"，
+    把 WCDMA 建链必经的 CONN 中间态误判成停滞 ON，5s 就提前放弃重试。
+    token 化后 CONN/CEST/CONNECTING 都不再被 "ON"/"ATT" 子串误伤。
+    """
+    if not stall_states:
+        return False
+    tokens = set(t for t in re.split(r"[^A-Z]+", (state_text or "").upper()) if t)
+    return any(s in tokens for s in stall_states)
+
+
 def wait_for(scpi, query_cmd, predicate, timeout, interval=0.3, log=None,
              query_timeout=None, expect=None, log_repeat=False,
              stall_s=0.0, stall_states=()):
@@ -5687,8 +5740,7 @@ def wait_for(scpi, query_cmd, predicate, timeout, interval=0.3, log=None,
         # 心跳式比较：只要响应落在 stall_states 就续计，跳出集合则重置，
         # 因此 SIGN↔ON 来回跳也算"卡在中间态"，不会因状态变动而一直续命。
         if stall_s > 0 and stall_states:
-            _tok = (last or "").upper()
-            if any(s in _tok for s in stall_states):
+            if stall_state_hit(last, stall_states):
                 if time.time() - t_stall >= stall_s:
                     if log:
                         log("[轮询] 停滞 %.1fs 处于中间态 %s，提前结束等待"
@@ -5749,7 +5801,10 @@ def conn_cest(state_text):
 
 
 def wait_att_then_cest(scpi, log, conn_q, act_cmd, reg_ok, reg_st,
-                       att_timeout=10.0, cest_timeout=8.0):
+                       # WCDMA 实测 PAG 约 6s + CONN→CEST 约 2s（2026-12-15
+                       # 100808.log），8s 上限卡在边界会误判失败、白跑一次重试，
+                       # 提到 12s 让第二次重试一次到位。
+                       att_timeout=10.0, cest_timeout=12.0):
     """初始化建链：盯住 ATT，一到就重发 ACT CONN，尽快推到 CEST。
 
     真机 2026-12-04 17:15 那轮：注册阶段停滞在 ON 退出后发过一次 ACT CONN
@@ -5772,6 +5827,82 @@ def wait_att_then_cest(scpi, log, conn_q, act_cmd, reg_ok, reg_st,
         cest_timeout, 0.5, log, query_timeout=2.0, expect=RE_PSW,
         stall_s=5.0, stall_states=("ATT", "SIGN", "ON"))
     return ok, st
+
+
+def wait_reg_stable(scpi, log, conn_q, settle_s, expect=None,
+                    query_timeout=2.0, max_wait=40.0):
+    """WCDMA 首次建链前等 CSW 注册态「连续稳定」settle_s 秒。
+
+    2026-12-15 多份 log（101806/100808/095820/085422/222210）实证：CFUN=0→1
+    冷启后只等 5s 扫网，CSW 刚报 REG 是「新生 REG」——UE 的 NAS/RRC 层还没稳
+    （本板子 CFUN=1 从不报 +CPIN: READY，等于没有协议栈就绪确认），此时发
+    ACT CONN 必走 PAG→CONN→回落 ON，首次 100% 失败；等 UE 回落重扫约 30s 后
+    第二次才 CEST。手动操作因 UE 早已稳定注册，REG→PAG→CEST 一次成功。
+
+    本函数只轮询 CSW 状态（不碰 AT 串口，避免 DTR 打断扫网）：
+      - 纯 REG（不含 PAG/CONN/CEST）连续保持 settle_s 秒 → 返回 (True, "stable")；
+      - 期间掉回 ON/SIGN/OFF/无响应 → 稳定计时重置；
+      - 自行进入 CEST → 返回 (True, "cest")，调用方应跳过 ACT CONN；
+      - 距最后一次 REG 掉线超过 max_wait → 返回 (False, "timeout")，调用方按
+        原逻辑继续（不阻断）；另有 max_wait*2.5 绝对硬上限防反复抖动死等。
+
+    超时按「距最后一次 REG」而非「窗口起点」算：103454.log 里首次 REG 后
+    自发掉线重扫 33s，第二次 REG 后只稳 7s 就撞上旧「起点+40s」被误判超时。
+    改为软超时后，一次完整的「掉线→重扫→再注册」周期不会被误杀。
+    """
+    if not settle_s or settle_s <= 0:
+        return True, "off"
+    _mw = max(1.0, float(max_wait))
+    # 绝对硬上限：防 UE 反复 REG↔ON 抖动、软超时被不断刷新而无限等。
+    _abs_deadline = time.time() + _mw * 2.5
+    t_stable = None
+    t_last_reg = None    # 最后一次见到 REG 的时刻——软超时按「距最后 REG」算，
+                         # 而非窗口起点。103454.log：首次 REG 后掉线重扫 33s，
+                         # 第二次 REG 后只稳 7s 就撞上旧「起点+40s」硬限被误判超时。
+    last = ""
+    while time.time() < _abs_deadline:
+        _now = time.time()
+        try:
+            last = scpi.query(conn_q, timeout=query_timeout, expect=expect) or ""
+        except Exception as exc:
+            if log:
+                log("[注册稳定] 查询异常: %s" % exc)
+            last = ""
+        _u = (last or "").upper()
+        _tok = set(t for t in re.split(r"[^A-Z]+", _u) if t)
+        if "CEST" in _tok:
+            if log:
+                log("[注册稳定] 等待期间已进入 CEST，跳过 ACT CONN")
+            return True, "cest"
+        # 纯 REG 才算稳定前置态：PAG/CONN 是 ACT CONN 之后才有的过渡态，
+        # 若出现说明外部已在建链，不当作「待建链的稳定 REG」。
+        if "REG" in _tok and not (_tok & {"PAG", "CONN"}):
+            t_last_reg = _now
+            if t_stable is None:
+                t_stable = _now
+                if log:
+                    log("[注册稳定] 进入 REG，开始 %.1fs 稳定计时" % settle_s)
+            elif _now - t_stable >= settle_s:
+                if log:
+                    log("[注册稳定] REG 连续稳定 %.1fs，允许建链" % settle_s)
+                return True, "stable"
+        else:
+            if t_stable is not None and log:
+                log("[注册稳定] REG 被打断（当前 %s）——UE 侧自发重注册（本函数未发"
+                    " ACT CONN/AT 命令），重新计时" % (last or "无响应"))
+            t_stable = None
+            # 软超时：本次掉线持续超过 max_wait 才放弃。重新 REG 会刷新
+            # t_last_reg，所以「掉线→重扫→再注册」的完整周期不会被误判。
+            if t_last_reg is not None and _now - t_last_reg >= _mw:
+                if log:
+                    log("[注册稳定] REG 后持续掉线 %.0fs（当前 %s），放弃等待、按原逻辑继续"
+                        % (_now - t_last_reg, last or "无响应"))
+                return False, "timeout"
+        time.sleep(0.5)
+    if log:
+        log("[注册稳定] %.0fs 内 REG 反复抖动未稳定 %.1fs（当前 %s），按原逻辑继续"
+            % (_mw * 2.5, settle_s, last or "无响应"))
+    return False, "timeout"
 
 
 def conn_registered(state_text):
@@ -6042,7 +6173,7 @@ def rank_at_ports(ports, prefer=""):
     return ordered
 
 
-def _probe_one_at_port(dev, timeout=AT_PROBE_TIMEOUT):
+def _probe_one_at_port(dev, timeout=AT_PROBE_TIMEOUT, fail_sink=None):
     """打开单个串口探测 AT 回显，有 OK 即认为该口可用。
 
     2026-12-04 现场实证：手动串口助手打开 COM13 发 AT 有 OK，但工具探测全
@@ -6057,7 +6188,12 @@ def _probe_one_at_port(dev, timeout=AT_PROBE_TIMEOUT):
     ser = None
     try:
         ser = serial.Serial(dev, AT_PORT_BAUD, timeout=0.3, write_timeout=0.5)
-    except Exception:
+    except Exception as e:
+        # 端口能枚举却被别的工具独占打开时，Serial() 直接抛 PermissionError
+        # （Windows 串口独占）。这与「打开成功但模组不回 AT」是两回事：
+        # 前者要提示关掉占用程序，后者才查模组上电/线松。区分开避免误判。
+        if fail_sink is not None:
+            fail_sink.append((dev, str(e)))
         return False
     try:
         # 必须与 at_send_sequence 一致：部分模组 DTR/RTS 未置位就不响应 AT。
@@ -6112,11 +6248,15 @@ def probe_at_port(ports=None, prefer="", timeout=AT_PROBE_TIMEOUT, log=None):
     ordered = rank_at_ports(ports or [], prefer=prefer)[:AT_PROBE_MAX_PORTS]
     hits = []
     for dev, desc in ordered:
-        ok = _probe_one_at_port(dev, timeout=timeout)
-        hits.append((dev, desc, "OK" if ok else "无回显"))
+        failed = []
+        ok = _probe_one_at_port(dev, timeout=timeout, fail_sink=failed)
+        reason = "OK" if ok else ("被占用/打不开" if failed else "无回显")
+        hits.append((dev, desc, reason))
         if log:
-            log("[AT] 探测 %s%s → %s" % (dev, ("  " + desc) if desc else "",
-                                        "有回显" if ok else "无回显"))
+            log("[AT] 探测 %s%s → %s%s" % (
+                dev, ("  " + desc) if desc else "",
+                "有回显" if ok else reason,
+                ("（%s）" % failed[0][1][:80]) if failed else ""))
         if ok:
             return dev, hits
     return "", hits
@@ -6275,6 +6415,101 @@ def at_send_sequence(port, cmds, log=None, tag="AT", wait_one=8.0):
                 ser.close()
             except Exception:
                 pass
+
+
+# ---------------------------------------------------------------------------
+# 模组版本（at*readver，2026-12-14）
+# 进程内缓存：正式报告、过程中快照、崩溃恢复报告共用同一个值，
+# 不用在每个 result 组装点都补键；手动发同一条指令也会更新这里。
+# ---------------------------------------------------------------------------
+_UE_VERSION = {"value": "", "cmd": "at*readver", "port": "", "ts": 0.0}
+
+
+def ue_version_value():
+    """当前已读到的模组版本字符串（空串表示还没读到）。"""
+    return str(_UE_VERSION.get("value") or "")
+
+
+def _parse_at_version(cmd, lines):
+    """从 AT 回显里提取版本文本：丢掉命令回显与 OK/ERROR，其余原样保留。
+
+    模组返回格式各家不同（纯文本 / `*READVER: "x.y"` 都见过），这里不猜测
+    前缀，保留完整行，用户看报告时能直接对应日志原文。
+    """
+    out = []
+    _cmd = str(cmd or "").strip().lower()
+    for raw in lines or []:
+        s = str(raw or "").strip()
+        if not s:
+            continue
+        low = s.lower()
+        if low in ("ok", "error") or low.startswith("+cme error"):
+            continue
+        if low == _cmd:          # 串口回显的命令本身
+            continue
+        # 现场首用实证（2026-12-14 新板）：模组会先回一行 "*readver:" 标题、
+        # 再回 "(AP: ...)" / "(WCN: ...)" 若干行。冒号后无值的 * 开头行是标题，
+        # 不是版本内容，混进报告会让人误读。
+        if low.startswith("*") and ":" in low and not low.split(":", 1)[1].strip():
+            continue
+        out.append(s)
+    return " / ".join(out)
+
+
+def at_read_version(port, cmd, log=None, wait=3.0):
+    """在 AT 口下发版本查询（默认 at*readver），返回版本字符串。
+
+    只读查询，**不参与 AT 熔断计数**：版本读不到不能影响后续 CFUN/锁网主流程。
+    调用方须避开 AT*BAND 之后的扫网缓冲期（那段时间严禁碰串口）。
+    """
+    cmd = str(cmd or "").strip()
+    if not cmd or not port or not serial:
+        return ""
+    try:
+        ser = serial.Serial(port, AT_PORT_BAUD, timeout=1.0)
+    except Exception as e:
+        if log:
+            log("[版本] %s 打不开，跳过版本读取: %s" % (port, e))
+        return ""
+    try:
+        _raise_if_stopped()
+        ser.dtr = True
+        ser.rts = True
+        time.sleep(0.3)
+        ser.reset_input_buffer()
+        ser.write((cmd + "\r\n").encode())
+        if log:
+            log("[版本] %s > %s" % (port, cmd))
+        t0 = time.time()
+        lines = []
+        while time.time() - t0 < wait:
+            data = ser.readline()
+            if not data:
+                continue
+            line = data.decode(errors="replace").strip()
+            if not line:
+                continue
+            if log:
+                log("[版本] %s < %s" % (port, line))
+            lines.append(line)
+            if (line.lower() in ("ok", "error") or
+                    line.lower().startswith("+cme error")):
+                break
+        val = _parse_at_version(cmd, lines)
+        _UE_VERSION.update({"value": val, "cmd": cmd,
+                            "port": port, "ts": time.time()})
+        return val
+    except RunStopped:
+        raise
+    except Exception as e:
+        if log:
+            log("[版本] 读取异常: %s %s" % (type(e).__name__, e))
+        return ""
+    finally:
+        try:
+            ser.close()
+        except Exception:
+            pass
 
 
 def at_tdd_prep(cfg, log=None):
@@ -12512,6 +12747,8 @@ def export_results(result, path_xlsx, path_txt, detail=True, charts=None):
         lines.append("结束时间: %s" % _et)
         if _el:
             lines.append("总耗时: %s（%.1f 秒）" % (_el, result.get("elapsed_sec", 0)))
+        lines.append("模组版本: %s" % (
+            result.get("ue_version") or ue_version_value() or "未读取到"))
         lines.append("CMW500: %s  %s" %
                      (link_desc(link_addr(cfg, "cmw"), cfg.get("cmw_port")),
                       rx_path_desc(cfg.get("rx_path"), cfg)))
@@ -12874,6 +13111,8 @@ def export_results(result, path_xlsx, path_txt, detail=True, charts=None):
         ws3.append(["结束时间", _et])
         if _el:
             ws3.append(["总耗时", "%s (%.1f 秒)" % (_el, result.get("elapsed_sec", 0))])
+        ws3.append(["模组版本", result.get("ue_version") or
+                    ue_version_value() or "未读取到"])
         for k in ("cmw_ip", "cmw_port", "rf", "rx", "enp", "eatt", "rsrp",
                   "pmax", "freq", "psu_enable", "psu_channel",
                   "psu_voltage", "sens_start", "sens_stop", "sens_step",
@@ -13794,8 +14033,25 @@ def run_selftest():
     assert CONFIG_DEFAULTS["init_popup_ms"] == "3000"
     # 初始化不再要求 UE 已注册：注册只在开测前等（ue_reg_wait 秒）
     assert CONFIG_DEFAULTS["ue_reg_wait"] == "180"
+    assert CONFIG_DEFAULTS["wcdma_reg_settle_s"] == "8"  # WCDMA 注册稳定窗口默认 8s
     assert CONFIG_DEFAULTS["at_port"] == ""   # AT 口默认空，下拉手动选择
     assert CONFIG_DEFAULTS["at_cmd"] == ""    # AT 指令输入框默认空，关闭/发送时持久化
+    # 模组版本读取（at*readver，2026-12-14）
+    assert CONFIG_DEFAULTS["at_version_cmd"] == "at*readver"
+    assert CONFIG_DEFAULTS["at_version_enable"] == "1"
+    assert _parse_at_version("at*readver",
+                             ["at*readver", "ASR1802 V1.2.3", "OK"]) == \
+        "ASR1802 V1.2.3"
+    assert _parse_at_version("at*readver", ["ERROR", ""]) == ""
+    # 现场新板回显：先一行 "*readver:" 标题，再 AP/WCN 两行；标题不能进报告
+    assert _parse_at_version(
+        "at*readver", ["at*readver", "*readver:",
+                       "(AP: lark_evb-userdebug 17)", "(WCN: AIC8800)", "OK"]) == \
+        "(AP: lark_evb-userdebug 17) / (WCN: AIC8800)"
+    _uv_save = ue_version_value()
+    _UE_VERSION.update({"value": "SELFTEST-VER", "ts": 0.0})
+    assert ue_version_value() == "SELFTEST-VER"
+    _UE_VERSION.update({"value": _uv_save, "ts": 0.0})
     assert CONFIG_DEFAULTS["at_auto_recover"] == "1"   # 掉线 AT CFUN 自动恢复默认启用
     assert CONFIG_DEFAULTS["at_recover_wait"] == "60"  # CFUN=1 后回网等待（SIGN 抖动 3 轮提前判负）
     # _at_recovery_port 解析优先级：显式 at_port > 探测口 at_port_detected > None
@@ -13960,6 +14216,21 @@ def run_selftest():
             assert _probe_one_at_port("COM_MOCK_DTR", timeout=0.4) is True
             assert _dtr_seen.get("dtr") is True and _dtr_seen.get("rts") is True, \
                 "AT 探测必须置 DTR/RTS，与实际发命令一致"
+            # 端口被别的工具独占：Serial() 抛 PermissionError → 必须归到
+            # 「被占用/打不开」而非「无回显」，日志才能提示关占用程序。
+            class _BusySerial(object):
+                def __init__(self, *a, **kw):
+                    raise PermissionError(13, "另一个程序正在使用此文件")
+            serial.Serial = _BusySerial
+            _sink = []
+            assert _probe_one_at_port("COM_BUSY", timeout=0.4,
+                                      fail_sink=_sink) is False
+            assert _sink and "COM_BUSY" in _sink[0][0], \
+                "端口被占用时必须经 fail_sink 上报，供日志区分无回显"
+            _p, _hits = probe_at_port([("COM_BUSY", "ASR Modem")],
+                                      prefer="", timeout=0.4)
+            assert _p == "" and _hits[0][2] == "被占用/打不开", \
+                "probe_at_port 必须把打不开的口标成被占用，不能混为无回显"
         finally:
             serial.Serial = _real_serial_cls
         assert probe_at_port([], prefer="") == ("", [])    # --- wait_for 轮询日志降噪（2026-12-01：35 万行日志里 14.5 万行是重复的
@@ -14114,6 +14385,35 @@ def run_selftest():
     _ok6, _st6 = wait_att_then_cest(_cs6, None, "Q", "ACT CONN",
                                     True, "ATT", att_timeout=1, cest_timeout=1)
     assert _ok6 and _st6 == "CEST" and _cs6.writes == [], (_ok6, _st6, _cs6.writes)
+    # 停滞态 token 精确匹配（2026-12-15 095820.log）：CONN/CONNECTING 是
+    # WCDMA 建链必经中间态，不得被 "ON" 子串误判成停滞；CEST/REG 也不命中。
+    _stall = ("ATT", "SIGN", "ON")
+    assert not stall_state_hit("CONN", _stall), "CONN 被 ON 子串误判为停滞"
+    assert not stall_state_hit("CONN (Connecting)", _stall)
+    assert stall_state_hit("ON", _stall)
+    assert stall_state_hit("SIGN (Signaling)", _stall)
+    # WCDMA 注册稳定窗口（2026-12-15）：连续纯 REG 才放行，PAG/CONN 不算稳定。
+    _cs7 = _ConnScpi(["REG", "REG", "REG"])
+    _cl7 = []
+    assert wait_reg_stable(_cs7, _cl7.append, "Q", 0.1) == (True, "stable"), _cl7
+    _cs8 = _ConnScpi(["CEST"])
+    assert wait_reg_stable(_cs8, None, "Q", 0.1) == (True, "cest")
+    # 中途掉回 ON 打断稳定计时（重新计时后仍需在 REG 上待满窗口）
+    _cs9 = _ConnScpi(["REG", "ON", "REG", "REG"])
+    _cl9 = []
+    assert wait_reg_stable(_cs9, _cl9.append, "Q", 0.1) == (True, "stable"), _cl9
+    assert any("重新计时" in s for s in _cl9), _cl9
+    # 窗口内超时 → (False, "timeout")，调用方按原逻辑继续（不阻断）
+    _cs10 = _ConnScpi(["REG"] * 3)
+    assert wait_reg_stable(_cs10, None, "Q", 100, max_wait=0.3) == (False, "timeout")
+    # 掉线→重扫→再注册完整周期不得被「起点+上限」误判超时（103454.log）：
+    # REG→ON(2轮)→REG→REG 稳定。旧逻辑在起点+max_wait 就放弃，新逻辑按距
+    # 最后一次 REG 计算，能等到第二次 REG 后稳定。
+    _cs10b = _ConnScpi(["REG", "ON", "ON", "REG", "REG", "REG"])
+    assert wait_reg_stable(_cs10b, None, "Q", 0.3, max_wait=2.0) == (True, "stable")
+    # settle_s=0 关闭窗口，立即放行且不查询
+    _cs11 = _ConnScpi(["ON"])
+    assert wait_reg_stable(_cs11, None, "Q", 0) == (True, "off") and _cs11.n == 0
     # --- 暂停/停止探针：模块级长等待（AT 恢复 CFUN、切 TDD 前 AT 序列）靠它中断 ---
     set_run_stop_probe(None)
     assert run_stop_mode_now() == ""
@@ -14775,7 +15075,7 @@ def run_selftest():
             self.n_conn += 1
             self.connected = True
             self.broken = False     # 重连后恢复
-            return "FAKE PSU,SN001"
+            return "Keysight Technologies,E36312A,SN001"
 
         def write(self, cmd):
             assert cmd == "SYST:REM"
@@ -14784,8 +15084,17 @@ def run_selftest():
             if self.broken:
                 raise ConnectionResetError("socket closed")
             if cmd == "*IDN?":
-                return "FAKE PSU,SN001"   # 快照前心跳
+                return "Keysight Technologies,E36312A,SN001"   # 快照前心跳
             return "+0.512"         # A → ×1000 = 512 mA
+    # 电源 IDN 校验（2026-12-14）：错连 CMW500 必须被拒绝，真电源才放行
+    assert psu_idn_ok("Keysight Technologies,E36312A,MY61004137,2.1.3")[0]
+    assert psu_idn_ok("HEWLETT-PACKARD,E3631A,0,2.4")[0]
+    assert psu_idn_ok("Agilent Technologies,66319D,MY00000000,A")[0]
+    _bad_ok, _bad_why = psu_idn_ok(
+        "Rohde&Schwarz,CMW,1201.0002k50/170868,3.7.172")
+    assert not _bad_ok and "不是程控电源" in _bad_why
+    assert not psu_idn_ok("")[0]
+    assert not psu_idn_ok("Tektronix,MSO5204B,SN1")[0]
     _cfg_psu = {"psu_enable": True, "psu_model": "E36312A",
                 "psu_channel": "P6V", "psu_samples": 1, "psu_readv": False}
     psu_reconnect_reset()
@@ -15653,6 +15962,10 @@ def run_selftest():
                 assert str(_c.alignment.horizontal) == "left", \
                     "配置页 %s 未靠左（%s）" % (_c.coordinate, _c.alignment.horizontal)
         assert _ws_cfg["B2"].value is not None
+        # 模组版本（at*readver）必须进「测试配置」页，即便没读到也要留痕
+        assert any(str(_ws_cfg.cell(row=_r, column=1).value or "").strip() == "模组版本"
+                   for _r in range(2, _ws_cfg.max_row + 1)), \
+            "测试配置页缺少模组版本行"
         # 灵敏度探底页「原始返回」列：宽度按内容展开（上限 RAW_COL_MAX_W）且自动换行
         _ws_sens = _wb["灵敏度探底"]
         _rawL = _ws_sens.cell(row=1, column=_ws_sens.max_column).column_letter
@@ -20860,8 +21173,13 @@ class App(tk.Tk):
                                                   log=self.log if manual else None)
                     at_probe_store(suggest, bool(suggest))
                     if not suggest:
+                        busy = [d for d, _s, st in hits if st == "被占用/打不开"]
+                        if busy:
+                            self.log("[AT] %s 打不开（已被其它程序占用：串口助手/别的测试工具"
+                                     "都开着同一个口）→ 请关掉占用程序；设备管理器里能看到"
+                                     " COM 口 ≠ 本工具能打开" % "、".join(busy))
                         self.log("[AT] %d 个口全部无 AT 回显（模组未插/未上电/线松，"
-                                 "或都不在列表里）" % len(ports))
+                                 "或端口被占用）" % len(ports))
                     elif manual:
                         self.log("[AT] 默认选 %s（modem device 优先，已实测有回显）"
                                  % suggest)
@@ -20899,10 +21217,12 @@ class App(tk.Tk):
                     probed, _hits = probe_at_port(ports, prefer=cur, log=self.log)
                     ok = bool(probed)
                     at_probe_store(probed, ok)
+                    _busy = [d for d, _s, st in _hits if st == "被占用/打不开"]
+                    _detail = ("%s 有回显" % probed) if ok else (
+                        ("%s 被占用/打不开" % "、".join(_busy)) if _busy else "全部无回显")
                     self.log("[AT] %sAT 口探测：%s（枚举 %d 口）"
                              % ("上电后重新做一次" if force_probe else "开跑前补做一次",
-                                ("%s 有回显" % probed) if ok else "全部无回显",
-                                len(ports)))
+                                _detail, len(ports)))
                 elif force_probe:
                     self.log("[AT] 上电后仍未枚举到任何 COM 口（检查 DUT USB/驱动）")
             except Exception as _exc:
@@ -20976,6 +21296,12 @@ class App(tk.Tk):
             self.msg_queue.put(("at_done", None))
             return
         any_resp = [False]   # 手动发送是否读到任何回显（用于解除 AT 熔断）
+        # 手动发送版本查询时，把回读内容同步进报告用的版本缓存
+        try:
+            _ver_cmd = str(load_config().get("at_version_cmd") or
+                           "at*readver").strip().lower()
+        except Exception:
+            _ver_cmd = "at*readver"
         try:
             def run():
                 ser = None
@@ -21009,6 +21335,7 @@ class App(tk.Tk):
                             self.log("[AT] %s < 写入失败: %s" % (port, e))
                             continue
                         t0 = time.time()
+                        resp_lines = []
                         while time.time() - t0 < 8.0:
                             try:
                                 data = ser.readline()
@@ -21021,8 +21348,17 @@ class App(tk.Tk):
                             if line:
                                 any_resp[0] = True
                                 self.log("[AT] %s < %s" % (port, line))
+                                resp_lines.append(line)
                                 if line in ("OK", "ERROR") or line.startswith("+CME ERROR"):
                                     break
+                        # 手动发的若是版本查询，同样写进报告缓存
+                        if resp_lines and cmd.strip().lower() == _ver_cmd:
+                            _val = _parse_at_version(cmd, resp_lines)
+                            _UE_VERSION.update({"value": _val, "cmd": cmd,
+                                                "port": port, "ts": time.time()})
+                            self._ue_version = _val
+                            self.log("[版本] 已记录模组版本: %s" %
+                                     (_val or "未读取到"))
                         if len(cmds) > 1:
                             time.sleep(0.3)   # 条与条之间留模组处理间隙
                 finally:
@@ -21476,7 +21812,6 @@ class App(tk.Tk):
                 psu.close()
                 time.sleep(0.2)
                 idn = psu.connect()
-            psu.write("SYST:REM")
         except Exception as e:
             psu.close()
             self.log("[电源连接] ⚠️ 失败：%s — %s" % (
@@ -21492,6 +21827,29 @@ class App(tk.Tk):
                      "功耗数据跳过" % desc)
             self.log("[电源连接] 提示：请确认电源地址与链路可达；射频指标不受影响")
             self.psu_label.config(text="⚠️ 无响应（功耗跳过）", foreground="#e67e22")
+            return None
+        # 2026-12-14：IDN 非空 ≠ 是电源。现场错连 CMW500 也会回 IDN，
+        # 必须校验设备类型，否则界面误显示「已连接」且每个组合白等 60~120s。
+        ok_idn, why = psu_idn_ok(idn)
+        if not ok_idn:
+            try:
+                psu.close()
+            except Exception:
+                pass
+            self.log("[电源连接] ⚠️ 设备不匹配：%s — %s，功耗采集跳过"
+                     % (desc, why))
+            self.log("[电源连接] 提示：请核对电源 IP/GPIB 地址（当前填 %s）；"
+                     "射频指标不受影响" % desc)
+            self.psu_label.config(text="⚠️ 设备不匹配（功耗跳过）",
+                                  foreground="#e67e22")
+            return None
+        try:
+            psu.write("SYST:REM")
+        except Exception as e:
+            psu.close()
+            self.log("[电源连接] ⚠️ 失败：%s — %s" % (
+                desc, str(e) if isinstance(e, ScpiError) else type(e).__name__))
+            self.psu_label.config(text="⚠️ 连接失败（功耗跳过）", foreground="#e67e22")
             return None
         self.psu = psu
         self.psu_label.config(text="● 已连接", foreground="#2e7d32")
@@ -21729,6 +22087,21 @@ class App(tk.Tk):
             # 只有探测明确有回显口时才做 CFUN/锁网；全无回显则整段跳过，
             # 让 UE 靠小区信号自然注册，不打扰模组。
             _probed, _probed_ok, _probed_ts = at_probe_result()
+
+            # --- 读取模组版本（at*readver，由配置指定）---
+            # 只读查询，放在 AT 探测成功之后、CFUN 冷启动之前。
+            # 绝不放到 AT*BAND 之后的「扫网缓冲期」——那段严禁碰串口，
+            # 重新打开串口置 DTR/RTS 会打断模组扫网（见下方步骤 ③ 注释）。
+            self._ue_version = ""
+            if (str(cfg.get("at_version_enable", "1")).strip().lower()
+                    not in ("0", "false", "no", "off")):
+                _vcmd = str(cfg.get("at_version_cmd") or "at*readver").strip()
+                if _vcmd and _at_port_any and _probed_ok:
+                    self._ue_version = at_read_version(
+                        _at_port_any, _vcmd, self.log)
+                self.log("[版本] 模组版本: %s" % (
+                    self._ue_version or "未读取到（AT 口无回显或未配置指令）"))
+
             if _probed_ok and _probed:
                 if _at_port_any:
                     _cold_ok = gsm_cold_start_at(
@@ -21813,16 +22186,73 @@ class App(tk.Tk):
                 self.log("[连接态] %s（%s）" % (
                     _reg_st or "无响应",
                     "UE 已注册" if _reg_ok else "未等到注册，继续尝试建链"))
+
+                # --- WCDMA 首次建链前的「注册稳定窗口」（2026-12-15）---
+                # 多份 log 实证：CFUN=0→1 冷启后 5s 扫网刚报 REG 是「新生 REG」，
+                # 立刻发 ACT CONN 必走 PAG→CONN→回落 ON（首次 100% 失败）；等 UE
+                # 回落重扫约 30s 第二次才 CEST。手动操作因 UE 早已稳定注册，
+                # REG→PAG→CEST 一次成功。这里要求连续 wcdma_reg_settle_s 秒纯
+                # REG 才放行，把首次建链推迟到 UE 真正稳定后。仅 WCDMA 生效。
+                _pre_cest = False
+                if _reg_ok and RAT is not None and RAT.key == "WCDMA":
+                    try:
+                        _settle_s = float(cfg.get("wcdma_reg_settle_s", 8) or 0)
+                    except (TypeError, ValueError):
+                        _settle_s = 8.0
+                    if _settle_s > 0:
+                        self.msg_queue.put(
+                            ("init_progress", "初始化 4/4：等待 UE 注册稳定…"))
+                        _stable_ok, _stable_why = wait_reg_stable(
+                            scpi, self.log, _conn_q, _settle_s)
+                        if _stable_ok and _stable_why == "cest":
+                            _pre_cest = True
+
                 self.msg_queue.put(("init_progress", "初始化 4/4：正在建立业务信道…"))
-                scpi.write(_conn_act)
-                self.log("[SCPI] " + _conn_act)
-                # 注册没等到（停滞在中间态）时盯住 ATT，一到就重发 ACT CONN
-                # 推进 CEST；注册已成功则直接确认 CEST。
-                _conn_ok, st = wait_att_then_cest(
-                    scpi, self.log, _conn_q, _conn_act, _reg_ok, _reg_st)
-                self.log("[连接态] %s（CONN 建链）"
-                         % ("已进入 CEST" if _conn_ok else
-                            ("当前 %s" % (st or "无响应"))))
+                # ACT CONN 建链失败自愈（2026-12-15 WCDMA 085422/222210 日志实证）：
+                # 冷启后模组刚扫网注册（CSW=REG 仅 5s）就发 ACT CONN，常走
+                # PAG→CONN 后回落 ON（脱网），初始化却按「尚无业务信道」收尾；
+                # 仪器上表现为「先注册、随即掉线」，直到点【开始测试】等它重新
+                # REG 才恢复。这里失败后自动等模组重新注册并重发 ACT CONN。
+                _conn_ok, st = False, _reg_st
+                for _try in range(3):
+                    # 稳定窗口期间 UE 已自行进入 CEST（无需 ACT CONN）：
+                    # 直接判就绪，避免多余 ACT CONN 打断已建好的业务信道。
+                    if _try == 0 and _pre_cest:
+                        _conn_ok, st = True, "CEST"
+                        self.log("[连接态] 注册稳定窗口内已进入 CEST，跳过 ACT CONN")
+                        break
+                    if _try > 0:
+                        _now_ok, _now_st = wait_for(
+                            scpi, _conn_q, conn_ready, 30.0, 0.6, self.log,
+                            query_timeout=2.0, expect=RE_PSW,
+                            stall_s=25.0, stall_states=("SIGN", "OFF"))
+                        _reg_ok, _reg_st = _now_ok, _now_st
+                        self.log("[连接] 第 %d/3 次重试建链：当前 %s（%s）"
+                                 % (_try + 1, _now_st or "无响应",
+                                    "UE 已重新注册" if _now_ok
+                                    else "未等到注册，停止重试"))
+                        if not _now_ok:
+                            break
+                    # 重试前若 UE 已自行进入 CEST（100808.log 第3次重试时状态已是
+                    # CEST），不要再发 ACT CONN——多余命令会打断已建好的业务信道。
+                    if _try > 0 and conn_cest(_now_st):
+                        _conn_ok, st = True, _now_st
+                        self.log("[连接态] 重试前已是 %s，跳过 ACT CONN 直接就绪" % st)
+                        break
+                    scpi.write(_conn_act)
+                    self.log("[SCPI] " + _conn_act)
+                    _conn_ok, st = wait_att_then_cest(
+                        scpi, self.log, _conn_q, _conn_act, _reg_ok, _reg_st)
+                    self.log("[连接态] %s（CONN 建链）"
+                             % ("已进入 CEST" if _conn_ok else
+                                ("当前 %s" % (st or "无响应"))))
+                    if _conn_ok:
+                        break
+                    _st_tok = set(re.split(r"[^A-Z]+",
+                                           str(st or "").upper())) - {""}
+                    if _st_tok & {"ON", "SIGN", "OFF"}:
+                        self.log("[连接] 建链失败后 UE 回落 %s（脱网）→ "
+                                 "等模组重新注册后重试建链" % (st or "无响应"))
             if conn_ready(st):
                 self.log("[连接状态] %s（已注册/业务信道已建立）" % st)
                 self.msg_queue.put(("init_done",
@@ -21904,6 +22334,13 @@ class App(tk.Tk):
             if stop.is_set():
                 return
             now = time.time()
+            if not _gsm and st != prev:
+                # 非 GSM 也记录状态跳变：2026-12-15 用户反馈「初始化完仪器上
+                # 先注册又掉线」时，旧日志无任何状态轨迹可查；记一行就能直接
+                # 看到 ON→REG（重新注册）/REG→ON（掉线）的时刻。
+                self.log("[注册] 状态 %s → %s"
+                         % (prev or "（起始）", st or "无响应"))
+                prev = st
             if conn_ready(st):
                 self.msg_queue.put(("ue_reg", st))
                 self.log("[注册] UE 已就绪（%s，业务信道已建立）" % st)
@@ -23676,6 +24113,7 @@ class App(tk.Tk):
                 "elapsed_sec": round(_secs, 1),
                 "elapsed_str": _fmt_elapsed(_secs),
                 "cfg": cfg, "items": _merged_items, "all_invalid": all_invalid,
+                "ue_version": getattr(self, "_ue_version", "") or ue_version_value(),
             }
             if resume:
                 # 报告里留痕：这一份是「上次测到 X 后继续」合并出来的
@@ -25259,10 +25697,15 @@ class App(tk.Tk):
             _elapsed_text = "  总耗时 %s（%.1fs）  平均 %.1fs/组合" % (
                 _el, result.get("elapsed_sec", 0),
                 (result.get("elapsed_sec", 0) / n) if n else 0)
-            try:
-                self.elapsed_label.config(text=_elapsed_text.strip())
-            except Exception:
-                pass
+        # 模组版本一并显示在结果区（与报告「测试配置」页同源）
+        _uv_text = result.get("ue_version") or ue_version_value()
+        _label_text = _elapsed_text.strip()
+        if _uv_text:
+            _label_text = (_label_text + "  模组版本 " + _uv_text).strip()
+        try:
+            self.elapsed_label.config(text=_label_text)
+        except Exception:
+            pass
 
         if exp.get("ok"):
             self._set_status("测量完成：%d 组合，报告已生成 %s / %s%s" %
