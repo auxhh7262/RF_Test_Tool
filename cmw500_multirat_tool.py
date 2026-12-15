@@ -3570,8 +3570,15 @@ CONFIG_DEFAULTS = {
     # 每组合两个功率档，2.5s 比 4s 省 3s（约 11% 总时长）。
     "tpc_settle": "2.5",
     # Rel=3 输入过驱时用于诊断的闭环目标功率（dBm）。只在"确有信号但满功率
-    # 打饱和"的极少数情况用到，读数仅写日志、不参与上报。
+    # 打饱和"的极少数情况用到。ovd_reuse_reduced=1 时该功率下的有效读数会作为
+    # 本组合结果上报并标注"过驱降功率复测"（功率项不作 Pmax 判定）。
     "ovd_clt_power": "-10",
+    # 方案A（2026-12-15）：过驱降功率复测有效 → 采用该数据并标注，不再推回
+    # MAXPower 反复过驱。1=启用（推荐）；0=旧行为（仅诊断、仍推回 MAXPower）。
+    "ovd_reuse_reduced": "1",
+    # 方案C（2026-12-15）：单个组合 CMW 上行测量全无效时，记"无效"行后跳过、
+    # 继续测剩余组合（收尾统一导出完整报告）。1=启用（推荐）；0=旧行为（中止整轮）。
+    "skip_invalid_combo": "1",
     # TX/RX 两段式（仅 LTE 生效，默认 1）：
     #   1 = 先跑完所有组合的 TX 指标，再跑完所有组合的灵敏度。RX 段（灵敏度）
     #       会把仪表与 UE 一起拖进 RX 口径（OCNG ON / 下行扫到 -128dBm / 功控
@@ -3613,10 +3620,12 @@ CONFIG_DEFAULTS = {
     "at_port": "",
     # AT 指令输入框内容：关闭工具时保存，下次启动恢复（多条用 ; 分隔依次执行）
     "at_cmd": "",
-    # 模组版本读取（2026-12-14）：初始化探测到可用 AT 口后自动下发一次版本查询，
-    # 回读内容写进 TXT/XLSX 报告的「测试配置」页，便于追溯被测件固件版本。
-    # at_version_enable=0 或 at_version_cmd 留空可关闭；命令可在 config.json 改。
+    # 模组版本读取（2026-12-14 / 2026-12-15）：初始化探测到可用 AT 口后依次下发
+    # at_version_cmd 与 at_version_cmd2，回读内容写进 TXT/XLSX 报告「测试配置」页。
+    # 两条结果一致只留一个；不一致两条都留（带命令名前缀）。
+    # at_version_enable=0 关闭；某条命令留空则不读该条；可在 config.json 改。
     "at_version_cmd": "at*readver",
+    "at_version_cmd2": "at*cgmr",
     "at_version_enable": "1",
     # TDD 小区帧结构（3GPP TS 36.211）：ULDL=上下行子帧配置 0~6，SSUB=特殊子帧 0~9
     # 仅 TDD 频段（OB33~OB53）生效；需 CMW-KS550 选件，启动时自动探测授权。
@@ -6422,12 +6431,93 @@ def at_send_sequence(port, cmds, log=None, tag="AT", wait_one=8.0):
 # 进程内缓存：正式报告、过程中快照、崩溃恢复报告共用同一个值，
 # 不用在每个 result 组装点都补键；手动发同一条指令也会更新这里。
 # ---------------------------------------------------------------------------
-_UE_VERSION = {"value": "", "cmd": "at*readver", "port": "", "ts": 0.0}
+_UE_VERSION = {"value": "", "cmd": "at*readver", "port": "", "ts": 0.0,
+               "entries": {}}
+
+
+def _format_version_entries(entries):
+    """把按命令收集的版本结果合并成展示串。
+
+    所有非空结果一致 → 只留一个（延续历史报告的单值展示）；
+    不一致 → 每条带命令名前缀、用 " | " 分隔，两条都保留，绝不互相覆盖。
+    """
+    pairs = [(str(k or "").strip(), str(v or "").strip())
+             for k, v in (entries or {}).items()
+             if str(v or "").strip()]
+    if not pairs:
+        return ""
+    # 只忽略大小写与首尾/连续空白差异，不模糊比对内容不同的版本
+    if len({" ".join(v.split()).lower() for _, v in pairs}) == 1:
+        return pairs[0][1]
+    return " | ".join("%s: %s" % (k, v) for k, v in pairs)
+
+
+def version_multiline(text):
+    """把版本展示串转成多行，报告 TXT/XLSX 与结果区共用。
+
+    - 命令间 " | "、at*readver 条目间 " / " → 换行（只拆两侧带空白的 "/"，
+      版本内容里本身含裸 "/" 如日期不动）；
+    - at*cgmr 返回形如 `*CGMR: "v1::v2::v3","t1::t2::"`，按 `","` 与 `::`
+      逐字段拆行并去掉引号，第一行带 `AT*CGMR:` 前缀，便于对照指令。
+    """
+    s = str(text or "").strip()
+    if not s:
+        return ""
+    s = re.sub(r"\s*\|\s*", "\n", s)
+    s = re.sub(r"\s+/\s+", "\n", s)
+    out = []
+    for raw in s.splitlines():
+        line = raw.strip()
+        if not line:
+            continue
+        m = re.match(r"^(AT\*CGMR:)?\s*\*CGMR:\s*", line, re.I)
+        if m:
+            # 去掉 "*CGMR:" 前缀与包裹引号，按 "," / "::" 拆字段
+            body = line[m.end():].replace('","', "\n").replace('"', "")
+            fields = []
+            for part in body.split("\n"):
+                for f in re.split(r"::", part):
+                    f = f.strip().strip('"').strip()
+                    if f:
+                        fields.append(f)
+            if fields:
+                out.append("AT*CGMR: " + fields[0])
+                out.extend(fields[1:])
+            else:
+                out.append("AT*CGMR:")
+        else:
+            out.append(line)
+    return "\n".join(out)
 
 
 def ue_version_value():
-    """当前已读到的模组版本字符串（空串表示还没读到）。"""
-    return str(_UE_VERSION.get("value") or "")
+    """当前已读到的模组版本展示串（空串表示还没读到）。"""
+    entries = _UE_VERSION.get("entries") or {}
+    if not entries:
+        # 兼容旧调用点/测试直接写 value 的写法
+        return str(_UE_VERSION.get("value") or "")
+    return _format_version_entries(entries)
+
+
+def version_entries():
+    """按命令拆分的版本字典（只读副本）。"""
+    return dict(_UE_VERSION.get("entries") or {})
+
+
+def _version_cache_set(cmd, val, port=""):
+    """记录单条版本指令的结果，并同步合并展示串；空结果清除该条旧值。"""
+    key = str(cmd or "").strip().upper()
+    if not key:
+        return ue_version_value()
+    entries = dict(_UE_VERSION.get("entries") or {})
+    text = str(val or "").strip()
+    if text:
+        entries[key] = text
+    else:
+        entries.pop(key, None)
+    _UE_VERSION.update({"entries": entries, "cmd": cmd, "port": port,
+                        "ts": time.time(), "value": _format_version_entries(entries)})
+    return _UE_VERSION["value"]
 
 
 def _parse_at_version(cmd, lines):
@@ -6496,9 +6586,8 @@ def at_read_version(port, cmd, log=None, wait=3.0):
                     line.lower().startswith("+cme error")):
                 break
         val = _parse_at_version(cmd, lines)
-        _UE_VERSION.update({"value": val, "cmd": cmd,
-                            "port": port, "ts": time.time()})
-        return val
+        _version_cache_set(cmd, val, port)
+        return ue_version_value()
     except RunStopped:
         raise
     except Exception as e:
@@ -6510,6 +6599,25 @@ def at_read_version(port, cmd, log=None, wait=3.0):
             ser.close()
         except Exception:
             pass
+
+
+def at_read_versions(port, cmds, log=None, wait=3.0):
+    """依次下发多条版本指令（默认 at*readver / at*cgmr），返回合并展示串。
+
+    逐条复用 at_read_version：每条各自开关串口、各自写缓存。两条之间留
+    0.3s 给模组处理下一条；某条读不到不覆盖另一条已读到的结果。
+    """
+    out = ""
+    _cmds = []
+    for c in cmds or []:
+        c = str(c or "").strip()
+        if c and c.lower() not in [x.lower() for x in _cmds]:
+            _cmds.append(c)
+    for i, c in enumerate(_cmds):
+        if i:
+            time.sleep(0.3)
+        out = at_read_version(port, c, log, wait)
+    return out
 
 
 def at_tdd_prep(cfg, log=None):
@@ -9100,6 +9208,13 @@ def measure_tx(scpi, cfg, enabled, log=None, band="", power_mode="high",
 
     d = one_shot()
     attempt = 1
+    # 方案A（2026-12-15）：过驱组合降功率复测。降功率后测得的 EVM/ACLR/频偏
+    # 在本板真实有效（105137.log 组合91 连续 4 次降到 -10dBm 均有效），但功率
+    # 绝对值不是 Pmax 口径，必须显式标注、不可当满功率结果判定。
+    # ovd_reuse_reduced=1 启用；0=退回旧行为（仅诊断、仍推回 MAXPower）。
+    _ovd_reuse = str(cfg.get("ovd_reuse_reduced", "1")) == "1"
+    _reduced_used = False
+    _reduced_dbm = None
     while not d["valid"] and attempt <= retry:
         if log:
             log("[重试 %d/%d] 上行测量全 INV/NAV（Reliability=%s：%s）。"
@@ -9116,8 +9231,7 @@ def measure_tx(scpi, cfg, enabled, log=None, band="", power_mode="high",
             # （B20/15MHz/低）连续 3 次都是 Rel=3 + NCAP 54%，落在旧的
             # "NCAP≤50%" 阈值之外，诊断根本没跑，白丢了一次定位机会。
             # 把 UE 降到闭环中等功率复测：若有效 ⇒ 链路正常、仅满功率把分析仪
-            # 前端打饱和（该动仪表输入衰减/上行期望电平）；若仍无效 ⇒ 根本不是
-            # 电平问题，而是上行没被调度。诊断值只写日志、不参与上报。
+            # 前端打饱和；若仍无效 ⇒ 根本不是电平问题，而是上行没被调度。
             try:
                 _clt = float(cfg.get("ovd_clt_power", -10) or -10)
             except (TypeError, ValueError):
@@ -9132,14 +9246,35 @@ def measure_tx(scpi, cfg, enabled, log=None, band="", power_mode="high",
                 _diag = one_shot()
                 if log:
                     log("[Overdriven诊断] Rel=3 且 NCAP 仅 %.0f%% → 降到 "
-                        "CLTPower=%s dBm 复测：%s（%s）。%s"
+                        "CLTPower=%s dBm 复测：%s（%s）。"
                         % (_ncap * 100, "%g" % _clt,
                            "有效" if _diag["valid"] else "仍无效",
-                           _diag["reliability_text"],
-                           "链路正常、仅满功率过驱 → 应降仪表输入衰减或抬高"
-                           "上行期望电平，而不是反复重发 MAXPower。"
-                           if _diag["valid"] else
-                           "降功率后仍无效 → 不是电平问题，查上行调度。"))
+                           _diag["reliability_text"]))
+                # 降功率复测有效 → 直接采用该数据并标注，不再推回 MAXPower：
+                # 旧实现随后 ensure_tx_meas_ready 按 MAXPower 重发，必然再次
+                # 过驱 → 全 INV → 6 次后中止整轮（105137/101252.log 实证）。
+                if _diag["valid"] and _ovd_reuse:
+                    _diag["attempts"] = attempt + 1  # 含本次诊断测量
+                    _diag["reduced_power_used"] = True
+                    _diag["reduced_power_dbm"] = _clt
+                    _diag["overdriven_recovered"] = True
+                    _diag["diagnosis"] = (
+                        "【过驱降功率复测】满功率上行把 CMW 输入端打饱和（Rel=3 "
+                        "Overdriven），已降到闭环 %g dBm 复测取得有效数据。\n"
+                        "EVM/ACLR/频率误差等相对指标可用；但发射功率绝对值"
+                        "不是 Pmax 满功率口径，功率项不可作为 Pmax 判定依据。\n"
+                        "治本方向：降低仪表输入衰减或抬高上行期望电平。" % _clt)
+                    if log:
+                        log("[过驱降功率] 采用 %g dBm 复测数据（EVM/ACLR/频偏有效），"
+                            "已标注「过驱降功率复测」，不再推回 MAXPower。" % _clt)
+                    d = _diag
+                    _reduced_used = True
+                    _reduced_dbm = _clt
+                    break
+                if log and not _diag["valid"]:
+                    log("[Overdriven诊断] 降功率后仍无效 → 不是电平问题，查上行调度。")
+                if log and not _ovd_reuse:
+                    log("[Overdriven诊断] ovd_reuse_reduced=0：仅诊断，推回本档功率继续。")
             except Exception as _e:
                 if log:
                     log("[Overdriven诊断] 降功率诊断失败：%s"
@@ -9160,8 +9295,11 @@ def measure_tx(scpi, cfg, enabled, log=None, band="", power_mode="high",
         d = one_shot()
         attempt += 1
 
-    d["attempts"] = attempt
-    d["diagnosis"] = diagnose_reliability(d["reliability"], cfg)
+    if not _reduced_used:
+        d["attempts"] = attempt
+        d["diagnosis"] = diagnose_reliability(d["reliability"], cfg)
+    # 降功率复测有效时 diagnosis 已在上面写成「过驱降功率复测」专属标注，
+    # 不被通用 diagnose_reliability 覆盖（此时 rel=0 会给出无关文案）。
     # NCAP 大片出现时覆盖诊断。注意 NCAP 有两层含义：既可能是"没捕获到上行"，
     # 也可能是结构性"不适用"字段——B20/15MHz 的**有效**测量同样带 54% 的 NCAP
     # （2026-12-04 134221.log 与 133751.log 同一组合对比实证）。所以 Reliability=3
@@ -11138,7 +11276,7 @@ def make_wide_row(combo_label, data, limits=None, metrics=None,
         modes = ["high", "low"] if mode == "both" else [mode]
     # TX 指标按公用测试场景取值：both 同时输出 @Pmax/@Pmin 两套；
     # 单场景只输出该档一套（缺该档数据时兜底用另一档，兼容旧报告数据）。
-    def _tx_vals(_ma, _ac, invalid=None):
+    def _tx_vals(_ma, _ac, invalid=None, reduced_dbm=None):
         vals = {
             "maxpower": fmt(at(_ma, 17)),
             "aclr_eutra_lo": fmt(at(_ac, 3)),
@@ -11155,6 +11293,11 @@ def make_wide_row(combo_label, data, limits=None, metrics=None,
         # 只有 entry 带 valid=False 才标；从未测过的档仍留空（兼容旧断点）。
         if invalid:
             return {k: invalid for k in vals}
+        # 方案A：过驱降功率复测——功率绝对值非本档口径，标为文本不可当
+        # 合格 Pmax 值（判定/高亮按"降功率"前缀识别为提示色）；EVM/ACLR/
+        # 频偏等相对指标仍保留实测数值，供参考。
+        if reduced_dbm is not None:
+            vals["maxpower"] = "降功率复测(%gdBm)" % reduced_dbm
         return vals
     # 各档 TX 必须用「真的在该档测过」的数据（_tx_by_mode / mod_avg_low）。
     # 多档缺某档数据时留空——绝不回退复制 Pmax 的值，否则 @Pmin 列看起来
@@ -11174,8 +11317,10 @@ def make_wide_row(combo_label, data, limits=None, metrics=None,
         if entry.get("valid") is False:
             _rel = entry.get("reliability")
             _invalid = ("无效(Rel%s)" % _rel) if _rel not in (None, "") else "无效"
-        tx_by_mode[pm] = _tx_vals(entry.get("mod_avg") or [],
-                                  entry.get("aclr") or [], _invalid)
+        tx_by_mode[pm] = _tx_vals(
+            entry.get("mod_avg") or [], entry.get("aclr") or [], _invalid,
+            reduced_dbm=entry.get("reduced_power_dbm")
+            if entry.get("reduced_power_used") else None)
     vals = {"voltage": fmt((psu_hi or psu_lo or psu).get("voltage"), 3)}
     _cur_by_pm = {}
     for pm in modes:
@@ -11299,9 +11444,11 @@ def xlsx_highlight_kind(header, val, limits=None, sens_limit=None,
     h = str(header or "").replace("\n", "").replace(" ", "")
     if val is None or (isinstance(val, str) and not val.strip()):
         return "empty"
-    if isinstance(val, str) and val.startswith("无效"):
-        # 测过但 Reliability 判无效（报告里写「无效(Rel3)」）：与未测到同样
-        # 橙色高亮，提醒不能当合格值，又不与超 limit 的红色混淆。
+    if isinstance(val, str) and (val.startswith("无效") or
+                                 val.startswith("降功率复测")):
+        # 测过但 Reliability 判无效（报告里写「无效(Rel3)」），或方案A过驱
+        # 降功率复测（写「降功率复测(-10dBm)」）：都与未测到同样橙色高亮，
+        # 提醒该格不是本档合格值，又不与超 limit 的红色混淆。
         return "empty"
     try:
         v = float(val)
@@ -12747,8 +12894,10 @@ def export_results(result, path_xlsx, path_txt, detail=True, charts=None):
         lines.append("结束时间: %s" % _et)
         if _el:
             lines.append("总耗时: %s（%.1f 秒）" % (_el, result.get("elapsed_sec", 0)))
-        lines.append("模组版本: %s" % (
-            result.get("ue_version") or ue_version_value() or "未读取到"))
+        _uv_report = version_multiline(
+            result.get("ue_version") or ue_version_value() or "未读取到")
+        lines.append("模组版本:")
+        lines.extend("  " + x for x in _uv_report.splitlines())
         lines.append("CMW500: %s  %s" %
                      (link_desc(link_addr(cfg, "cmw"), cfg.get("cmw_port")),
                       rx_path_desc(cfg.get("rx_path"), cfg)))
@@ -13111,8 +13260,10 @@ def export_results(result, path_xlsx, path_txt, detail=True, charts=None):
         ws3.append(["结束时间", _et])
         if _el:
             ws3.append(["总耗时", "%s (%.1f 秒)" % (_el, result.get("elapsed_sec", 0))])
-        ws3.append(["模组版本", result.get("ue_version") or
-                    ue_version_value() or "未读取到"])
+        _uv_cell = version_multiline(
+            result.get("ue_version") or ue_version_value() or "未读取到")
+        ws3.append(["模组版本", _uv_cell])
+        _uv_row = ws3.max_row
         for k in ("cmw_ip", "cmw_port", "rf", "rx", "enp", "eatt", "rsrp",
                   "pmax", "freq", "psu_enable", "psu_channel",
                   "psu_voltage", "sens_start", "sens_stop", "sens_step",
@@ -13173,6 +13324,13 @@ def export_results(result, path_xlsx, path_txt, detail=True, charts=None):
         # 配置页是「项目 / 值」两列：两列都靠左（center=False → 显式左对齐），
         # 只做列宽自适应。不显式设的话数字值会靠右，"3.800" 与文字混排很乱。
         xlsx_polish(ws3, center=False, max_width=72)
+        # 模组版本按行显示：自动换行 + 行高按条目数撑开，否则 Excel 里仍挤一行
+        if "\n" in str(_uv_cell):
+            from openpyxl.styles import Alignment as _Al
+            ws3.cell(row=_uv_row, column=2).alignment = _Al(
+                horizontal="left", vertical="top", wrap_text=True)
+            ws3.row_dimensions[_uv_row].height = 15 * (
+                len(str(_uv_cell).splitlines()) + 1)
         if charts:
             # 图表页：正式导出与「带图的同步快照」都生成；纯 txt 快照不进来
             try:
@@ -14002,6 +14160,10 @@ def run_selftest():
     # 同样回退 2.5s，保持与 CONFIG_DEFAULTS 一致，避免两处口径不同
     assert CONFIG_DEFAULTS["tpc_settle"] == "2.5"
     assert build_force_maxpower_cmd({})["settle"] == 2.5
+    # 方案A/C 默认开关：过驱降功率复测 + 失败组合跳过续测
+    assert CONFIG_DEFAULTS["ovd_reuse_reduced"] == "1"
+    assert CONFIG_DEFAULTS["skip_invalid_combo"] == "1"
+    assert CONFIG_DEFAULTS["ovd_clt_power"] == "-10"
     # 已删除的死配置：按 TotalBlocks 百分比判统计是否足够的旧门限
     assert "sens_min_total" not in CONFIG_DEFAULTS
     assert "sens_min_total_low" not in CONFIG_DEFAULTS
@@ -14036,8 +14198,9 @@ def run_selftest():
     assert CONFIG_DEFAULTS["wcdma_reg_settle_s"] == "8"  # WCDMA 注册稳定窗口默认 8s
     assert CONFIG_DEFAULTS["at_port"] == ""   # AT 口默认空，下拉手动选择
     assert CONFIG_DEFAULTS["at_cmd"] == ""    # AT 指令输入框默认空，关闭/发送时持久化
-    # 模组版本读取（at*readver，2026-12-14）
+    # 模组版本读取（at*readver + at*cgmr，2026-12-14/15）
     assert CONFIG_DEFAULTS["at_version_cmd"] == "at*readver"
+    assert CONFIG_DEFAULTS["at_version_cmd2"] == "at*cgmr"
     assert CONFIG_DEFAULTS["at_version_enable"] == "1"
     assert _parse_at_version("at*readver",
                              ["at*readver", "ASR1802 V1.2.3", "OK"]) == \
@@ -14048,10 +14211,32 @@ def run_selftest():
         "at*readver", ["at*readver", "*readver:",
                        "(AP: lark_evb-userdebug 17)", "(WCN: AIC8800)", "OK"]) == \
         "(AP: lark_evb-userdebug 17) / (WCN: AIC8800)"
-    _uv_save = ue_version_value()
-    _UE_VERSION.update({"value": "SELFTEST-VER", "ts": 0.0})
+    # 两条版本：一致只留一个；不一致两条都留（带命令名）；空值不覆盖另一条
+    _uv_save = dict(version_entries())
+    _UE_VERSION.update({"entries": {}, "value": ""})
+    _version_cache_set("at*readver", "V1.2.3")
+    assert ue_version_value() == "V1.2.3"
+    _version_cache_set("at*cgmr", "V1.2.3")
+    assert ue_version_value() == "V1.2.3", ue_version_value()
+    _version_cache_set("at*cgmr", "V9.9.9")
+    assert ue_version_value() == "AT*READVER: V1.2.3 | AT*CGMR: V9.9.9", \
+        ue_version_value()
+    _version_cache_set("at*cgmr", "")
+    assert ue_version_value() == "V1.2.3"
+    # 分行展示：条目间 " / "、命令间 " | " 都换行；版本内容里的裸 "/" 不动
+    assert version_multiline("A / B / C") == "A\nB\nC"
+    assert version_multiline("AT*READVER: A / B | AT*CGMR: C") == \
+        "AT*READVER: A\nB\nAT*CGMR: C"
+    assert version_multiline("Nov 11/28") == "Nov 11/28"
+    # at*cgmr 现场格式：引号包裹的两组字段按 "," / "::" 分行，首行带命令名
+    assert version_multiline(
+        'AT*CGMR: *CGMR: "V1::DSP ::RF","TIME::Nov 11 2026 11:28:48::"') == \
+        "AT*CGMR: V1\nDSP\nRF\nTIME\nNov 11 2026 11:28:48"
+    # 兼容旧调用点直接写 value 的写法
+    _UE_VERSION.update({"entries": {}, "value": "SELFTEST-VER", "ts": 0.0})
     assert ue_version_value() == "SELFTEST-VER"
-    _UE_VERSION.update({"value": _uv_save, "ts": 0.0})
+    _UE_VERSION.update({"entries": _uv_save,
+                        "value": _format_version_entries(_uv_save), "ts": 0.0})
     assert CONFIG_DEFAULTS["at_auto_recover"] == "1"   # 掉线 AT CFUN 自动恢复默认启用
     assert CONFIG_DEFAULTS["at_recover_wait"] == "60"  # CFUN=1 后回网等待（SIGN 抖动 3 轮提前判负）
     # _at_recovery_port 解析优先级：显式 at_port > 探测口 at_port_detected > None
@@ -15507,6 +15692,44 @@ def run_selftest():
     ov = measure_tx(ov_scpi, cfg_fast, {"maxpower", "evm", "aclr"})
     assert ov["valid"] is True and ov["reliability"] == 3, ov
     assert ov["overdriven_but_usable"] is True and ov["attempts"] == 1, ov
+    # 方案A：首测全 INV Rel=3 → 降到 CLTPower=-10 复测有效 → 采用降功率数据
+    # 并标注，且不再推回 MAXPower（否则再次过驱→中止整轮，105137.log 实证）。
+    class _OvdScpi(_FakeScpi):
+        def __init__(self):
+            super().__init__(("3," + ",".join(["INV"] * 29),
+                              "3," + ",".join(["INV"] * 8)))
+            self._clt_on = False
+        def write(self, cmd):
+            super().write(cmd)
+            if "PUSCh:TPC:CLTPower" in cmd:
+                self._clt_on = True
+        def query(self, cmd, timeout=None, expect=None):
+            # 降到闭环功率后，FETCh 返回有效数据（首测仍全 INV）
+            if self._clt_on and ("MOD:AVER?" in cmd or "MOD:EXTR?" in cmd):
+                return d["raw"]["mod_avg"]
+            if self._clt_on and "ACLR?" in cmd:
+                return d["raw"]["aclr"]
+            return super().query(cmd, timeout=timeout, expect=expect)
+    _ovd_scpi = _OvdScpi()
+    _rec = measure_tx(_ovd_scpi, cfg_fast, {"maxpower", "evm", "aclr"})
+    assert _rec["valid"] is True, _rec
+    assert _rec.get("reduced_power_used") is True, _rec
+    assert _rec.get("reduced_power_dbm") == -10.0, _rec
+    assert _rec.get("overdriven_recovered") is True, _rec
+    assert "降功率复测" in _rec.get("diagnosis", ""), _rec
+    # 诊断已发闭环功率命令，但重试路径未推回 MAXPower（首测前 1 条除外）
+    assert "CONF:LTE:SIGN:UL:TPC:SET CLOop" in _ovd_scpi.writes
+    assert _ovd_scpi.writes.count("CONF:LTE:SIGN:UL:TPC:SET MAXPower") == 0, \
+        _ovd_scpi.writes
+    # 报告：降功率档功率列标注文本、不冒充合格数值；判定高亮为 empty
+    _wide = make_wide_row("B20 / 15MHz / 低(CH6225)",
+                          {"_tx_by_mode": {"high": {
+                              "mod_avg": d["mod_avg"], "aclr": d["aclr"],
+                              "reduced_power_used": True,
+                              "reduced_power_dbm": -10.0}}, "valid": True},
+                          None, metrics={"maxpower": True, "evm": True})
+    assert any("降功率复测" in str(v) for v in _wide), _wide
+    assert xlsx_highlight_kind("Power@Pmax\n(dBm)", "降功率复测(-10dBm)") == "empty"
     # NCAP 大片无上行：诊断文案按场景区分，别再一律提示"初始化带宽不匹配"
     _ncap_resp = ("0," + ",".join(["NCAP"] * 20 + ["INV"] * 10),
                   "0," + ",".join(["NCAP"] * 8))
@@ -15551,6 +15774,16 @@ def run_selftest():
     _ov_diag = measure_tx(_FakeScpi(_ncap_ov), cfg_fast,
                           {"maxpower", "evm"})["diagnosis"]
     assert "Overdriven" in _ov_diag and _mislead not in _ov_diag, _ov_diag
+    # 方案C：失败组合（valid=False）进报告时宽表各 TX 指标须标「无效(Rel…)」，
+    # 不能被当合格值；高亮识别为 empty（橙）而非 fail（红）。（长表 make_rows
+    # 按数值是否为空显示，失败时数值本就空，不在此表达"无效"字样。）
+    _fail_data = {"valid": False, "reliability": 3, "mod_avg": [], "aclr": [],
+                  "_tx_by_mode": {"high": {"mod_avg": [], "aclr": [],
+                                           "valid": False, "reliability": 3}}}
+    _fail_wide = make_wide_row("B20 / 15MHz / 低(CH6225)", _fail_data, None,
+                               metrics={"maxpower": True}, power_modes=["high"])
+    assert any("无效(Rel3)" in str(v) for v in _fail_wide), _fail_wide
+    assert xlsx_highlight_kind("Power@Pmax\n(dBm)", "无效(Rel3)") == "empty"
     assert "UE 根本没有上行发射" not in _ov_diag, _ov_diag
     assert "衰减" in _ov_diag, _ov_diag
     # 热切+全 INV 才触发重建小区兜底；rmc_restore / 冷启动 / 有效结果不触发
@@ -21296,12 +21529,14 @@ class App(tk.Tk):
             self.msg_queue.put(("at_done", None))
             return
         any_resp = [False]   # 手动发送是否读到任何回显（用于解除 AT 熔断）
-        # 手动发送版本查询时，把回读内容同步进报告用的版本缓存
+        # 手动发送版本查询时，把回读内容同步进报告用的版本缓存（两条指令都认）
         try:
-            _ver_cmd = str(load_config().get("at_version_cmd") or
-                           "at*readver").strip().lower()
+            _cfg_ver = load_config()
+            _ver_cmds = {str(_cfg_ver.get(k) or "").strip().lower()
+                         for k in ("at_version_cmd", "at_version_cmd2")}
+            _ver_cmds.discard("")
         except Exception:
-            _ver_cmd = "at*readver"
+            _ver_cmds = {"at*readver", "at*cgmr"}
         try:
             def run():
                 ser = None
@@ -21352,13 +21587,13 @@ class App(tk.Tk):
                                 if line in ("OK", "ERROR") or line.startswith("+CME ERROR"):
                                     break
                         # 手动发的若是版本查询，同样写进报告缓存
-                        if resp_lines and cmd.strip().lower() == _ver_cmd:
+                        if resp_lines and cmd.strip().lower() in _ver_cmds:
                             _val = _parse_at_version(cmd, resp_lines)
-                            _UE_VERSION.update({"value": _val, "cmd": cmd,
-                                                "port": port, "ts": time.time()})
-                            self._ue_version = _val
-                            self.log("[版本] 已记录模组版本: %s" %
-                                     (_val or "未读取到"))
+                            _version_cache_set(cmd, _val, port)
+                            self._ue_version = ue_version_value()
+                            self.log("[版本] 已记录 %s 版本: %s（汇总: %s）" %
+                                     (cmd, _val or "未读取到",
+                                      self._ue_version or "未读取到"))
                         if len(cmds) > 1:
                             time.sleep(0.3)   # 条与条之间留模组处理间隙
                 finally:
@@ -22093,12 +22328,15 @@ class App(tk.Tk):
             # 绝不放到 AT*BAND 之后的「扫网缓冲期」——那段严禁碰串口，
             # 重新打开串口置 DTR/RTS 会打断模组扫网（见下方步骤 ③ 注释）。
             self._ue_version = ""
+            _UE_VERSION.update({"entries": {}, "value": ""})  # 重初始化清旧值
             if (str(cfg.get("at_version_enable", "1")).strip().lower()
                     not in ("0", "false", "no", "off")):
-                _vcmd = str(cfg.get("at_version_cmd") or "at*readver").strip()
-                if _vcmd and _at_port_any and _probed_ok:
-                    self._ue_version = at_read_version(
-                        _at_port_any, _vcmd, self.log)
+                _vcmds = [str(cfg.get(k) or "").strip()
+                          for k in ("at_version_cmd", "at_version_cmd2")]
+                _vcmds = [c for c in _vcmds if c]
+                if _vcmds and _at_port_any and _probed_ok:
+                    self._ue_version = at_read_versions(
+                        _at_port_any, _vcmds, self.log)
                 self.log("[版本] 模组版本: %s" % (
                     self._ue_version or "未读取到（AT 口无回显或未配置指令）"))
 
@@ -23047,6 +23285,11 @@ class App(tk.Tk):
             # meta.total=seq 长度，phase 固定 tx，这样 read_checkpoint 线性读、
             # checkpoint_pending_done=total-done、rewind 回退末条都能直接复用。
             _seq_len = len(_phase_seq)
+            # 方案C（2026-12-15）：失败组合不中止整轮，跳过继续测剩余组合。
+            # 记录失败组合标签/诊断，收尾时汇总到日志与结果，并在报告里以
+            # 「无效(Rel…)」行显式呈现，不冒充合格值。
+            _failed_combos = []
+            _skip_invalid = str(cfg.get("skip_invalid_combo", "1")) == "1"
             for _si, (_ph, idx, combo) in enumerate(_phase_seq, 1):
                 _en = (enabled if _ph == "both" else
                        ((enabled & _tx_keys_now) if _ph == "tx"
@@ -23592,42 +23835,87 @@ class App(tk.Tk):
                         "reliability": data.get("reliability"),
                         "ncap_ratio": data.get("ncap_ratio", 0.0),
                         "diagnosis": data.get("diagnosis", ""),
+                        # 方案A：过驱降功率复测标注——功率绝对值非本档口径，
+                        # 报告里须显式标注，避免被当 Pmax 合格值。
+                        "reduced_power_used": bool(data.get("reduced_power_used")),
+                        "reduced_power_dbm": data.get("reduced_power_dbm"),
                     }
                     if first_pm == "low":
                         data["mod_avg_low"] = data.get("mod_avg") or []
                         data["aclr_low"] = data.get("aclr") or []
-                    # === 快失败：首个射频组合结果全 INV → UE 未发射，立即中止 ===
-                    # 已注册却仍全 INV，说明 UE 没在上行发射；继续跑剩余组合
-                    # 只会得到一堆无效值并导出误导性空报告，故立即停止、不导出。
+                    # === 快失败：CMW 射频组合结果全 INV → UE 未发射 ===
+                    # 原行为：立即中止整轮（一个失败组合毁掉剩余所有组合数据）。
+                    # 方案C（2026-12-15）：默认 skip_invalid_combo=1 —— 失败组合
+                    # 以「无效(Rel…)」行记入报告，跳过它继续测剩余组合；收尾统一
+                    # 导出完整报告并汇总失败数。设 0 退回旧的立即中止行为。
                     if not data.get("valid", True):
                         diag = data.get("diagnosis") or \
                             diagnose_reliability(data.get("reliability"), cfg)
-                        self.log("[中止] 组合 %d/%d 的 CMW 上行测量结果经 %d 次仍全部"
-                                 "无效（INV/NAV）。Reliability=%s：%s\n%s" %
+                        self.log("[上行无效] 组合 %d/%d 的 CMW 上行测量结果经 %d 次仍"
+                                 "全部无效（INV/NAV）。Reliability=%s：%s\n%s" %
                                  (idx, total, data.get("attempts", 1),
                                   data.get("reliability"), data.get("reliability_text", ""), diag))
-                        # 已测好的组合必须先落盘再走：旧实现直接 return，整轮白测
-                        # （2026-12-04 133751.log 12 个组合测完 6 个就中止，一个报告
-                        # 都没出）。partial 报告带"测量中止"标注，不会冒充完整数据。
-                        _kept = merge_phase_items(items, total, _gran)
-                        if _kept:
-                            self.log("[中止] 已完成的 %d/%d 个组合先导出 partial 报告，"
-                                     "避免整轮白测" % (len(_kept), total))
-                            try:
-                                self._export_partial(_kept, _start_dt, cfg,
-                                                     RunStopped("stop", "上行测量中止"))
-                            except Exception as _e:
-                                self.log("[导出] 中止前 partial 导出失败：%s"
-                                         % type(_e).__name__)
-                        self.msg_queue.put(("measure_failed",
-                            "组合 %d/%d：UE 已处于注册态(ATT)，但 CMW 上行测量经 %d 次"
-                            "仍全部返回无效值。\n\n"
-                            "Reliability 指示 = %s：%s\n\n%s\n\n"
-                            "已中止；已完成 %d/%d 个组合已导出为 partial 报告。" %
-                            (idx, total, data.get("attempts", 1),
-                             data.get("reliability"), data.get("reliability_text", ""),
-                             diag, len(_kept), total)))
-                        return
+                        if not _skip_invalid:
+                            # 旧行为：导出 partial 后中止整轮
+                            _kept = merge_phase_items(items, total, _gran)
+                            if _kept:
+                                self.log("[中止] 已完成的 %d/%d 个组合先导出 partial 报告，"
+                                         "避免整轮白测" % (len(_kept), total))
+                                try:
+                                    self._export_partial(_kept, _start_dt, cfg,
+                                                         RunStopped("stop", "上行测量中止"))
+                                except Exception as _e:
+                                    self.log("[导出] 中止前 partial 导出失败：%s"
+                                             % type(_e).__name__)
+                            self.msg_queue.put(("measure_failed",
+                                "组合 %d/%d：UE 已处于注册态(ATT)，但 CMW 上行测量经 %d 次"
+                                "仍全部返回无效值。\n\n"
+                                "Reliability 指示 = %s：%s\n\n%s\n\n"
+                                "已中止；已完成 %d/%d 个组合已导出为 partial 报告。" %
+                                (idx, total, data.get("attempts", 1),
+                                 data.get("reliability"), data.get("reliability_text", ""),
+                                 diag, len(_kept), total)))
+                            return
+                        # 方案C：把失败组合做成一行「无效」item 落盘，继续后续组合。
+                        _failed_combos.append((idx, label, diag))
+                        data["combo"] = label
+                        _lim = {
+                            "evm_lim": cfg["evm_lim"], "aclr_lim": cfg["aclr_lim"],
+                            "freq_lim": cfg["freq_lim"], "sens_lim": cfg["sens_lim"],
+                        }
+                        try:
+                            _bad_rows = make_rows(data, _lim)
+                            _bad_wide = make_wide_row(
+                                label, data, _lim, metrics=cfg["metrics"],
+                                sens_power_mode=cfg.get("sens_power_mode", "high"),
+                                power_modes=run_modes,
+                                psu_enable=bool(cfg.get("psu_enable", True)),
+                                gsm_pcls=(_gsm_pcls_run if is_gsm_rat() else None))
+                            items.append({"combo": label, "data": data,
+                                          "rows": _bad_rows, "wide": _bad_wide})
+                        except Exception as _e:
+                            self.log("[上行无效] 失败组合行构造失败（不影响续测）：%s"
+                                     % type(_e).__name__)
+                        # 断点按 seq 位置落盘，续测不重复本组合
+                        try:
+                            if _gran == "band_bw":
+                                self._save_run_checkpoint(
+                                    cfg, _si, _seq_len, items, sens_hotspots,
+                                    phase="tx", phase_done=0, granularity=_gran,
+                                    combo_total=total, resume_combo_idx=max(0, idx - 1))
+                            elif _ph == "rx":
+                                self._save_run_checkpoint(
+                                    cfg, total, total, items, sens_hotspots,
+                                    phase="rx", phase_done=_rx_done)
+                            else:
+                                self._save_run_checkpoint(
+                                    cfg, idx, total, items, sens_hotspots)
+                        except Exception as _e:
+                            self.log("[上行无效] 失败组合断点保存失败：%s"
+                                     % type(_e).__name__)
+                        self.log("[跳过] 组合 %d/%d 记为无效并跳过，继续剩余组合"
+                                 "（失败累计 %d）" % (idx, total, len(_failed_combos)))
+                        continue
                 # RX 段（只测灵敏度）不采 Pmax 功耗：此刻 UE 并不在满功率发射态，
                 # 采到的值会把 TX 段已存好的 psu_high 覆盖成误导性读数。
                 if (_ph != "rx") and want_current and self.psu:
@@ -24104,6 +24392,18 @@ class App(tk.Tk):
             if all_invalid:
                 self.log("[失败] 全部 %d 个组合的 CMW 测量结果无效（INV/NAV）。"
                          "UE 未注册或未在上行发射，本次数据不可用。" % len(_merged_items))
+            # 方案C：汇总被跳过的失败组合，写进日志与结果（报告里对应行已标无效）
+            if _failed_combos:
+                self.log("[跳过汇总] 本轮 %d/%d 个组合上行无效已跳过，其余组合数据完整："
+                         % (len(_failed_combos), total))
+                for _fi, _fl, _fd in _failed_combos:
+                    self.log("[跳过] 组合 %d/%d %s：%s" %
+                             (_fi, total, _fl, str(_fd).split("\n")[0]))
+                self.msg_queue.put(("auto_notice", (
+                    "测量完成（部分组合无效）",
+                    "测量完成：%d/%d 个组合上行无效已跳过（见日志/报告中标红的"
+                    "「无效」行），其余组合已正常导出。" %
+                    (len(_failed_combos), total))))
             _end_dt = datetime.datetime.now()
             _secs = (_end_dt - _start_dt).total_seconds()
             result = {
@@ -24114,6 +24414,9 @@ class App(tk.Tk):
                 "elapsed_str": _fmt_elapsed(_secs),
                 "cfg": cfg, "items": _merged_items, "all_invalid": all_invalid,
                 "ue_version": getattr(self, "_ue_version", "") or ue_version_value(),
+                "skipped_combos": [
+                    {"idx": _fi, "combo": _fl, "diagnosis": _fd}
+                    for _fi, _fl, _fd in _failed_combos],
             }
             if resume:
                 # 报告里留痕：这一份是「上次测到 X 后继续」合并出来的
@@ -25143,6 +25446,13 @@ class App(tk.Tk):
                         self.after(400, self.start_measurement)
                 elif kind == "result":
                     self._show_result(payload)
+                elif kind == "auto_notice":
+                    # 非模态自动消失提示（方案C失败组合汇总等）
+                    try:
+                        _t, _txt = payload
+                        self._show_auto_notice(_t, _txt)
+                    except Exception:
+                        pass
                 elif kind == "measure_failed":
                     # CMW 上行测量无效导致的中止：明确报错，绝不提示"测试完成"
                     self._set_status("测量中止：CMW 上行测量无有效结果")
@@ -25698,10 +26008,11 @@ class App(tk.Tk):
                 _el, result.get("elapsed_sec", 0),
                 (result.get("elapsed_sec", 0) / n) if n else 0)
         # 模组版本一并显示在结果区（与报告「测试配置」页同源）
-        _uv_text = result.get("ue_version") or ue_version_value()
+        _uv_text = version_multiline(
+            result.get("ue_version") or ue_version_value())
         _label_text = _elapsed_text.strip()
         if _uv_text:
-            _label_text = (_label_text + "  模组版本 " + _uv_text).strip()
+            _label_text = (_label_text + "\n模组版本:\n" + _uv_text).strip()
         try:
             self.elapsed_label.config(text=_label_text)
         except Exception:
