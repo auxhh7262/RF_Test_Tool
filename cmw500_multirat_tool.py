@@ -2150,11 +2150,122 @@ def range_channels(band, bw, start, end):
             if lo <= earfcn <= hi]
 
 
-def normalize_channel_ranges(raw):
-    """规范化自定义信道范围：{band: {bw: [首,末]}}，只保留合法整数对。
+def parse_channel_spec(text):
+    """解析「信道/范围」文本框：逗号分隔，支持 100 / 100-200 / CH100。
 
-    读盘/热重载可能有字符串数字或首末颠倒，这里统一成 int 且升序；
-    坏条目直接丢弃，不让配置污染组合枚举。
+    返回 (groups, bad)：groups 为 [[lo,hi], ...]（首末自动交换、去重、按首
+    排序）；bad 为无法识别的片段，供弹窗提示。中文逗号/顿号/空白均可分隔，
+    单个数字表示单个离散信道（[ch,ch]），a-b 表示闭区间范围。
+    """
+    groups, bad = [], []
+    for token in re.split(r"[,，、\s]+", str(text or "")):
+        t = token.strip()
+        if not t:
+            continue
+        t = t.upper()
+        if t.startswith("CH"):
+            t = t[2:].strip()
+        m = re.fullmatch(r"(\d+)\s*-\s*(\d+)", t)
+        if m:
+            lo, hi = int(m.group(1)), int(m.group(2))
+        elif re.fullmatch(r"\d+", t):
+            lo = hi = int(t)
+        else:
+            bad.append(token.strip())
+            continue
+        if lo > hi:
+            lo, hi = hi, lo
+        groups.append([lo, hi])
+    uniq = {(lo, hi): [lo, hi] for lo, hi in groups}
+    return sorted(uniq.values(), key=lambda g: g[0]), bad
+
+
+def parse_num_spec(text, low=None, high=None):
+    """解析数字/范围文本框（支持负数，供功率 dBm / PCL 复用）。
+
+    逗号（含中文逗号、顿号、空白）分隔，单项为整数或 a-b / a~b 闭区间；
+    负数范围写成 -10--5 或 -10~-5 均可。返回 (groups, bad)：groups 为
+    [[lo,hi], ...]（单点 [v,v]、首末自动交换、去重按首排序）；bad 为无法
+    识别或超出 [low, high] 的片段，供弹窗提示。
+    """
+    groups, bad = [], []
+    for token in re.split(r"[,，、\s]+", str(text or "")):
+        t = token.strip()
+        if not t:
+            continue
+        m = re.fullmatch(r"(-?\d+)\s*[-~]\s*(-?\d+)", t)
+        if m:
+            lo, hi = int(m.group(1)), int(m.group(2))
+        elif re.fullmatch(r"-?\d+", t):
+            lo = hi = int(t)
+        else:
+            bad.append(t)
+            continue
+        if lo > hi:
+            lo, hi = hi, lo
+        if ((low is not None and hi < low) or
+                (high is not None and lo > high)):
+            bad.append(t)
+            continue
+        groups.append([lo, hi])
+    uniq = {(lo, hi): [lo, hi] for lo, hi in groups}
+    return sorted(uniq.values(), key=lambda g: g[0]), bad
+
+
+def channel_groups_for(raw):
+    """把自定义信道范围统一成 [[lo,hi], ...]，兼容旧单对格式。
+
+    旧配置 / 旧调用传 [首,末]（含数字字符串）自动升级为一组；新格式多组
+    原样规范化；扁平长度≠2 或元素非法一律丢弃。单点离散信道记作 [ch,ch]。
+    """
+    if not isinstance(raw, (list, tuple)) or not raw:
+        return []
+    if all(isinstance(x, (int, float, str)) and not isinstance(x, (list, tuple))
+           for x in raw):
+        if len(raw) != 2:
+            return []
+        try:
+            lo, hi = int(raw[0]), int(raw[1])
+        except (TypeError, ValueError):
+            return []
+        if lo > hi:
+            lo, hi = hi, lo
+        return [[lo, hi]]
+    groups = []
+    for item in raw:
+        if not isinstance(item, (list, tuple)) or len(item) != 2:
+            continue
+        try:
+            lo, hi = int(item[0]), int(item[1])
+        except (TypeError, ValueError):
+            continue
+        if lo > hi:
+            lo, hi = hi, lo
+        groups.append([lo, hi])
+    uniq = {(lo, hi): [lo, hi] for lo, hi in groups}
+    return sorted(uniq.values(), key=lambda g: g[0])
+
+
+def range_channels_groups(band, bw, groups):
+    """多组自定义范围：合并各组合法 EARFCN，去重后按信道号升序。
+
+    groups 可为旧单对 [lo,hi] 或新多组 [[lo,hi], ...]；重叠区间只测一次。
+    """
+    seen, out = set(), []
+    for lo, hi in channel_groups_for(groups):
+        for _pos, ch in range_channels(band, bw, lo, hi):
+            if ch not in seen:
+                seen.add(ch)
+                out.append(("范围", ch))
+    out.sort(key=lambda x: x[1])
+    return out
+
+
+def normalize_channel_ranges(raw):
+    """规范化自定义信道范围：{band: {bw: [[首,末], ...]}}。
+
+    旧格式 [首,末] 自动升级为 [[首,末]]，新格式多组原样保留；每组内首末
+    统一成 int 且升序，坏条目直接丢弃，不让配置污染组合枚举。
     """
     out = {}
     for b, ws in (raw or {}).items():
@@ -2162,15 +2273,9 @@ def normalize_channel_ranges(raw):
             continue
         inner = {}
         for w, v in ws.items():
-            try:
-                if len(v) != 2:
-                    continue
-                lo, hi = int(v[0]), int(v[1])
-                if lo > hi:
-                    lo, hi = hi, lo
-                inner[str(w)] = [lo, hi]
-            except (TypeError, ValueError):
-                continue
+            groups = channel_groups_for(v)
+            if groups:
+                inner[str(w)] = groups
         if inner:
             out[str(b)] = inner
     return out
@@ -2198,7 +2303,7 @@ def default_mid_channel_ranges(pairs):
             ordered = sorted(int(ch) for _, ch in pts)
             mid = ordered[len(ordered) // 2]
         if mid is not None:
-            out.setdefault(str(b), {})[str(w)] = [int(mid), int(mid)]
+            out.setdefault(str(b), {})[str(w)] = [[int(mid), int(mid)]]
     return out
 
 
@@ -2752,7 +2857,7 @@ def band_points_count(band, bw, full_scan=False, channel_ranges=None, cfg=None):
     try:
         rng = ((channel_ranges or {}).get(band) or {}).get(bw)
         if rng:
-            n = len(range_channels(band, bw, rng[0], rng[1]))
+            n = len(range_channels_groups(band, bw, rng))
         elif full_scan:
             n = len(all_band_channels(band, bw))
         else:
@@ -2778,7 +2883,7 @@ def build_combos(bands, band_bws, full_scan=False, channel_ranges=None, cfg=None
         for w in (band_bws.get(b) or []):
             rng = ((channel_ranges or {}).get(b) or {}).get(w)
             if rng:
-                chans = range_channels(b, w, rng[0], rng[1])
+                chans = range_channels_groups(b, w, rng)
             elif full_scan:
                 chans = all_band_channels(b, w)
             else:
@@ -3600,6 +3705,13 @@ CONFIG_DEFAULTS = {
     # 切信道重同步/测量重试（手册 p.1681：切信道使连接进入 Signaling in Progress，
     # UE 需重新同步才可能被调度上行发射）。仅走配置默认值，不在界面显示。
     "chan_settle": "1.5", "mev_retry": "2", "mev_retry_gap": "1.0",
+    # LTE 统一热切（2026-12-16）：连「同频段同带宽换信道」也走 try_fast_retune
+    # （PSW 确认+上行稳定等待），不走裸写参数+chan_settle 的重同步路径。避免
+    # 10M 段反复重同步致 UE 进入 15/20M 时上行未稳、Pmax ACLR 邻道全 INV。
+    "lte_unify_fast_retune": "1",
+    # ACLR 邻道全 INV 时的独立重测段：仅 Pmax 档保留兜底；低功率档邻道落入
+    # 仪表测量下限属物理现象，重测 100% 失败且白等 ~2s，跳过。
+    "aclr_remeasure": "1",
     # 切频段/带宽重附着后加 2s 上行稳定等待：真机 134654.log 组合 7
     # 切到 5MHz 后 UE 刚 ATT 就被 MAXPower + MEV，上行未启动导致全 INV、
     # Reliability=3 Overdriven 中止。等待后复查注册再交 TX 测量。
@@ -4824,6 +4936,40 @@ def build_mev_config_commands(cfg, band=""):
         "CONF:%s:MEV:RES:SEMask OFF" % m,
         "CONF:%s:MEV:RES:IEMissions OFF" % m,
     ]
+
+
+def build_aclr_only_mev_commands():
+    """参考工具 ASRrun 的「ACLR 独立测量段」结果选择配置（结果复位后只开 ACLR）。
+
+    与 build_mev_config_commands（TXM ON + ACLR ON 同时开）不同：本工具在
+    15/20MHz 带宽热切后，一次 MEV 同时评估调制+邻道会让 6 个邻道全 INV，
+    但载波功率正常（LTE_20261215_184727.log 组合 7/9/15/18/21/24）。
+    ASRrun 2026-12-16-10-04-54_8252.log 在同台 CMW(SN153009)/FW3.8.10 上把
+    ACLR 单独成段：RES:ALL OFF → ACLR ON + TXM OFF，之后每个频点双 INIT、
+    STAT:ALL? 判 ACLR 组就绪再 FETCh，15/20MHz 邻道全部出值。此处复刻其
+    结果选择三步（行 4597-4599），供邻道失效时独立重测。
+    """
+    m = "LTE:MEAS"
+    return [
+        "CONF:%s:MEV:RES:ALL OFF,OFF,OFF,OFF,OFF,OFF,OFF,OFF,OFF,OFF,OFF,OFF,OFF,OFF" % m,
+        "CONF:%s:MEV:RES:ACLR ON" % m,
+        "CONF:%s:MEV:RES:TXM OFF" % m,
+    ]
+
+
+def aclr_neighbors_all_invalid(aclr_values):
+    """ACLR「载波有效、6 邻道全 INV/None」——15/20MHz 邻道评估失败的特征。
+
+    ACLR FETCh 共 8 段：索引 0=Reliability，1/2/3=UTRA2_L/UTRA1_L/EUTRA_L，
+    4=载波功率，5/6/7=EUTRA_R/UTRA1_R/UTRA2_R。邻道全 INV 但载波有值说明
+    UE 上行正常、仅邻道未评估（载波随 TXM 一起测出），正是独立重测的适用
+    场景。载波也 INV（UE 没发射）时不返回 True，交给原有重试/诊断逻辑。
+    """
+    vals = aclr_values or []
+    carrier = at(vals, 4)
+    neighbors = [at(vals, i) for i in (1, 2, 3, 5, 6, 7)]
+    return (carrier is not None and len(neighbors) == 6
+            and all(v is None for v in neighbors))
 
 
 def apply_mev_config(scpi, cfg, log=None, band=""):
@@ -9089,6 +9235,27 @@ def need_hotswitch_rebuild(context, result):
             and not result.get("valid", True))
 
 
+def lte_tx_hotswitch_context(cfg, rat, retuning, duplex_change, band, bw, earfcn):
+    """LTE 本组合 TX 是否处于「连接态热切后」上下文（决定失败是否走重建兜底）。
+
+    2026-12-16：统一热切后「同频段同带宽换信道」也并入 try_fast_retune，
+    判定口径须与热切分支（23613 行 lte_unify_fast_retune）一致。此前这里
+    只认 retuning（band/bw 变化），同带宽换信道失败时 context="" →
+    need_hotswitch_rebuild 返回 False → 直接跳过、不走重建兜底。
+    实证：143622.log 组合41(B3/10M CH1575)、组合102(B38/20M CH38000)
+    切信道后 UE 当次未发射上行（Rel=4 Underdriven），相邻信道自愈说明
+    UE 支持该频段，仅这一次上行没建起来 → 重建兜底可救回。
+
+    仅 LTE（rat is None）、非跨双工、band/bw/earfcn 齐全时；retuning
+    或统一热切开关开启即算热切上下文（与热切分支入口同条件）。
+    """
+    if rat is not None or duplex_change or not band or not bw or earfcn is None:
+        return ""
+    if retuning or str(cfg.get("lte_unify_fast_retune", "1")) == "1":
+        return "hotswitch"
+    return ""
+
+
 def measure_tx(scpi, cfg, enabled, log=None, band="", power_mode="high",
                context="", bw="", earfcn=None):
     """连接态下测 UE 上行：功率 / ACLR / EVM / 频率误差（按 power_mode 档位）。
@@ -9206,8 +9373,65 @@ def measure_tx(scpi, cfg, enabled, log=None, band="", power_mode="high",
         d["valid"] = any(v is not None for v in checks) if checks else True
         return d
 
+    def remeasure_aclr_only():
+        """参考工具方式独立重测 ACLR：结果复位后只开 ACLR，双 INIT + STAT:ALL? 就绪判定。
+
+        2026-12-16 参考日志实证：同台 CMW500 上 15/20MHz ACLR 有值时，测量段为
+        RES:ALL OFF → ACLR ON + TXM OFF，每个频点连发两次 INIT（首轮预热丢弃），
+        用 STAT:ALL? 读三分组状态（RUN,PEND,QUE → RDY,ADJ,INV）判就绪后再 FETCh。
+        本工具一次 MEV 同时开 TXM+ACLR 时大带宽邻道全 INV，故邻道失效时切到此
+        纯 ACLR 段重测。返回 (raw_aclr_str, parsed_list)；失败返回 ("", [])。
+        """
+        if log:
+            log("[ACLR独立重测] 载波有效但邻道全 INV，按参考工具方式切纯 ACLR 段："
+                "RES:ALL OFF → ACLR ON + TXM OFF，双 INIT + STAT:ALL? 就绪判定。")
+        try:
+            for _cmd in build_aclr_only_mev_commands():
+                write(_cmd)
+            # 双 INIT：参考工具每个测量点连发两次，首轮触发后状态从 PEND→RUN，
+            # 次轮确保 ACLR 分组真正进入测量；ABORt 先清残留。
+            write("ABORt:%s:MEV" % "LTE:MEAS")
+            write(q["init"])
+            write(q["init"])
+            # STAT:ALL? 返回分组状态（如 RDY,ADJ,INV），用一个专门的宽松判定：
+            # 只要首段出现 RDY 即可，第三段的 INV 是未开启的 SEMask，属正常。
+            _all = "FETC:%s:MEAS:MEV:STAT:ALL?" % "LTE"
+            ok, state = wait_for(scpi, _all, lambda s: s.upper().startswith("RDY"),
+                                 20.0, 0.3, log, expect=RE_STAT)
+            if not ok and log:
+                log("[ACLR独立重测] STAT:ALL? 20s 未 RDY（当前=%s），仍尝试取数。" % state)
+            raw = query(q["aclr"])
+            return raw, parse_values(raw)
+        except Exception as _e:
+            if log:
+                log("[ACLR独立重测] 失败：%s" % type(_e).__name__)
+            return "", []
+
     d = one_shot()
+    # 15/20MHz 邻道全 INV 但载波有效：显式 MEV 配置里 TXM+ACLR 同开导致邻道
+    # 评估失败（184727.log），参考工具把 ACLR 独立成段后同仪表能出值。此处在
+    # 判定 valid 之前先独立重测 ACLR 并替换，避免把全 INV 邻道当有效结果。
+    # 2026-12-16 现场复核：独立重测在 15/20MHz 的 Pmax 档 100% 仍 INV（根因实为
+    # 前序走「重同步」致 UE 上行未稳，已由主循环统一热切解决），在低功率档更是
+    # 邻道落入测量下限的物理现象（用户确认，非工具问题）。故低功率档不再触发
+    # 这段重测——它 100% 失败且每次白等双 INIT+STAT 约 2s；只在 Pmax 档保留兜底。
+    _aclr_remeasure_ok = str(cfg.get("aclr_remeasure", "1")) == "1" and (
+        power_mode == "high")
     attempt = 1
+    if need_aclr and _aclr_remeasure_ok and aclr_neighbors_all_invalid(d.get("aclr")):
+        _raw_ac, _vals_ac = remeasure_aclr_only()
+        if _vals_ac and not aclr_neighbors_all_invalid(_vals_ac):
+            d["aclr"] = _vals_ac
+            d["raw"]["aclr"] = ",".join("" if v is None else "%.6g" % v
+                                        for v in _vals_ac)
+            d["aclr_remeasured"] = True
+            if log:
+                log("[ACLR独立重测] 邻道已恢复有效值，替换原全 INV 结果。")
+        elif log:
+            log("[ACLR独立重测] 重测后邻道仍无效，保留原结果继续后续判定。")
+        # 恢复常规 MEV 配置（TXM ON + ACLR 按勾选），否则后续补测/其它档位
+        # 的 TXM 会被独立重测的 TXM OFF 污染。
+        apply_mev_config(scpi, cfg, log, band=band)
     # 方案A（2026-12-15）：过驱组合降功率复测。降功率后测得的 EVM/ACLR/频偏
     # 在本板真实有效（105137.log 组合91 连续 4 次降到 -10dBm 均有效），但功率
     # 绝对值不是 Pmax 口径，必须显式标注、不可当满功率结果判定。
@@ -15446,20 +15670,45 @@ def run_selftest():
     assert all(50 <= ch <= 550 for _p, ch in range_channels("OB1", "B100", 0, 999))
     _nr = normalize_channel_ranges(
         {"OB1": {"B100": ["100", "200"]}, "OB2": {"B014": [300, 100]}})
-    assert _nr == {"OB1": {"B100": [100, 200]}, "OB2": {"B014": [100, 300]}}, _nr
+    assert _nr == {"OB1": {"B100": [[100, 200]]},
+                   "OB2": {"B014": [[100, 300]]}}, _nr
     assert normalize_channel_ranges({"OB1": {"B100": [1, 2, 3]}}) == {}
+    # 2026-12-16 多组自定义信道：单文本框解析 + 新旧格式兼容 + 多组合并去重
+    _spec, _bad = parse_channel_spec("100, 200-300, CH400, 500-450")
+    assert _spec == [[100, 100], [200, 300], [400, 400], [450, 500]], _spec
+    assert _bad == [], _bad
+    _spec2, _bad2 = parse_channel_spec("100，abc、200")
+    assert _spec2 == [[100, 100], [200, 200]] and _bad2 == ["abc"], (_spec2, _bad2)
+    assert channel_groups_for([100, 200]) == [[100, 200]]
+    assert channel_groups_for([[200, 300], [100, 100]]) == [[100, 100], [200, 300]]
+    assert channel_groups_for([1, 2, 3]) == []
+    assert normalize_channel_ranges(
+        {"OB1": {"B100": [[100, 120], [200, 220]]}}) == \
+        {"OB1": {"B100": [[100, 120], [200, 220]]}}
+    assert len(range_channels_groups("OB1", "B100",
+                                     [[100, 120], [200, 220]])) == 42
+    assert len(range_channels_groups("OB1", "B100",
+                                     [[100, 120], [110, 130]])) == 31  # 重叠去重
+    # 功率/PCL 单文本框解析（支持负数，三制式自定义功率共用）
+    _ps, _pb = parse_num_spec("-20, -10~-5, 12, 5-7", low=-50, high=23)
+    assert _ps == [[-20, -20], [-10, -5], [5, 7], [12, 12]], _ps
+    assert _pb == [], _pb
+    _ps2, _pb2 = parse_num_spec("-10--5, -60, abc", low=-50, high=23)
+    assert _ps2 == [[-10, -5]] and _pb2 == ["-60", "abc"], (_ps2, _pb2)
+    _ps3, _pb3 = parse_num_spec("5-7, 12, 20", low=5, high=19)
+    assert _ps3 == [[5, 7], [12, 12]] and _pb3 == ["20"], (_ps3, _pb3)
     # 自定义信道默认组合：每个勾选band×带宽取三信道的「中」信道单点范围
     _mid_ch = dict(band_channels("OB1", "B100")).get("中")
     _dmid = default_mid_channel_ranges([("OB1", "B100"), ("OB2", "B014")])
-    assert _dmid == {"OB1": {"B100": [_mid_ch, _mid_ch]},
-                     "OB2": {"B014": [dict(band_channels("OB2", "B014"))["中"]] * 2}}, \
+    assert _dmid == {"OB1": {"B100": [[_mid_ch, _mid_ch]]},
+                     "OB2": {"B014": [[dict(band_channels("OB2", "B014"))["中"]] * 2]}}, \
         _dmid
     # 三制式共用 channel_ranges：别处已有范围时，切到新制式仍要补当前 pairs
     # 的默认中信道，且不得覆盖别处已设范围（GSM/LTE 也要有该功能，用户反馈）。
     _other = {"P_GSM_900": {"B014": [12, 12]}}
     _ens = ensure_default_mid_channel_ranges(
         [("OB1", "B100"), ("OB2", "B014")], _other)
-    assert _ens["OB1"]["B100"] == [_mid_ch, _mid_ch], _ens
+    assert _ens["OB1"]["B100"] == [[_mid_ch, _mid_ch]], _ens
     assert _ens["P_GSM_900"] == {"B014": [12, 12]}, _ens  # 别制式保留
     _ens_keep = ensure_default_mid_channel_ranges(
         [("OB1", "B100")], {"OB1": {"B100": [100, 200]}})
@@ -15469,6 +15718,12 @@ def run_selftest():
                                  full_scan=True, channel_ranges=_rr)
     assert len(_cmb_range) == 21 and _cmb_range[0][2] == "范围", _cmb_range[:3]
     assert band_points_count("OB1", "B100", True, _rr) == 21
+    _rr_multi = {"OB1": {"B100": [[100, 120], [200, 220]]}}
+    _cmb_multi, _ = build_combos(["OB1"], {"OB1": ["B100"]},
+                                 full_scan=True, channel_ranges=_rr_multi)
+    assert len(_cmb_multi) == 42 and _cmb_multi[0][3] == 100 \
+        and _cmb_multi[-1][3] == 220, _cmb_multi[:3]
+    assert band_points_count("OB1", "B100", True, _rr_multi) == 42
     # 界面「N 测试点」必须与 build_combos 同口径：全信道开启后不能仍按 3 点算
     assert band_points_count("OB1", "B100") == 3
     assert band_points_count("OB1", "B100", True) == 501
@@ -15792,6 +16047,96 @@ def run_selftest():
     assert need_hotswitch_rebuild("hotswitch", None) is False
     assert need_hotswitch_rebuild("rmc_restore", _ncap_rmc) is False
     assert need_hotswitch_rebuild("", _ncap_def) is False
+    # 2026-12-16 统一热切口径：同频段同带宽换信道（retuning=False）也算
+    # hotswitch 上下文，失败才可走重建兜底（B3/B38 单信道失联 143622.log）。
+    assert lte_tx_hotswitch_context({}, None, True, False, "B3", "B100", 1575) \
+        == "hotswitch"                                   # band/bw 变化
+    assert lte_tx_hotswitch_context({}, None, False, False, "B3", "B100", 1575) \
+        == "hotswitch"                                   # 同带宽换信道 + 默认开
+    assert lte_tx_hotswitch_context({"lte_unify_fast_retune": "0"}, None,
+                                    False, False, "B3", "B100", 1575) == ""  # 开关关
+    assert lte_tx_hotswitch_context({}, None, False, True, "B34", "B100", 1575) \
+        == ""                                            # 跨双工不触发
+    assert lte_tx_hotswitch_context({}, object(), False, False, "B3", "B100", 1575) \
+        == ""                                            # 非 LTE 不触发
+    assert lte_tx_hotswitch_context({}, None, False, False, "", "", None) == ""  # 缺参
+    # 2026-12-16 ACLR 独立重测：15/20MHz 邻道全 INV 但载波有效（184727.log），
+    # 切到参考工具的纯 ACLR 段（TXM OFF + 双 INIT + STAT:ALL?）后邻道恢复。
+    # 纯函数判定：载波有效+邻道全 INV 才触发；载波也 INV 或邻道有值都不触发。
+    _ac_inv_list = [None, None, None, None, 21.68, None, None, None]
+    _ac_good_list = d["aclr"]
+    assert aclr_neighbors_all_invalid(_ac_inv_list) is True
+    assert aclr_neighbors_all_invalid(_ac_good_list) is False
+    assert aclr_neighbors_all_invalid([None] * 8) is False   # 载波也 INV → 不触发
+    assert aclr_neighbors_all_invalid([]) is False
+    _ac_cmds = build_aclr_only_mev_commands()
+    assert any("RES:ALL OFF" in c for c in _ac_cmds), _ac_cmds
+    assert any("MEV:RES:ACLR ON" in c for c in _ac_cmds), _ac_cmds
+    assert any("MEV:RES:TXM OFF" in c for c in _ac_cmds), _ac_cmds
+    # 假仪表：首测 ACLR 邻道全 INV、功率/EVM 有效；一旦收到纯 ACLR 段的
+    # RES:ALL OFF 写入，后续 ACLR? 返回有效邻道（模拟参考工具重测成功）。
+    _bad_ac_raw = "0,INV,INV,INV,%s,INV,INV,INV" % \
+        ("%.6g" % _ac_good_list[4])
+    class _AclrRecoverScpi(_FakeScpi):
+        def __init__(self):
+            super().__init__((d["raw"]["mod_avg"], _bad_ac_raw))
+            self._aclr_only = False
+            self.stat_all_seen = 0
+        def write(self, cmd):
+            super().write(cmd)
+            if "MEV:RES:ALL OFF" in cmd:
+                self._aclr_only = True
+        def query(self, cmd, timeout=None, expect=None):
+            if "STAT:ALL?" in cmd:
+                self.stat_all_seen += 1
+                return "RDY,ADJ,INV"
+            if "ACLR:AVER?" in cmd:
+                return d["raw"]["aclr"] if self._aclr_only else _bad_ac_raw
+            return super().query(cmd, timeout=timeout, expect=expect)
+    _recover_scpi = _AclrRecoverScpi()
+    _recovered = measure_tx(_recover_scpi, cfg_fast,
+                            {"maxpower", "evm", "aclr"},
+                            context="hotswitch", bw="B150")
+    assert _recovered["valid"] is True, _recovered
+    assert _recovered.get("aclr_remeasured") is True, _recovered
+    assert not aclr_neighbors_all_invalid(_recovered["aclr"]), _recovered["aclr"]
+    assert _recover_scpi.stat_all_seen >= 1, "独立重测须用 STAT:ALL? 判就绪"
+    # 双 INIT：首测 1 次 + 独立重测 2 次 = 至少 3 次 INIT
+    assert _recover_scpi.writes.count("INIT:LTE:MEAS:MEV") >= 3, \
+        _recover_scpi.writes
+    # 独立重测后必须恢复常规 MEV 配置（TXM ON），否则污染后续档位
+    assert _recover_scpi.writes.count("CONF:LTE:MEAS:MEV:RES:TXM ON") >= 2, \
+        _recover_scpi.writes
+    # 重测仍无效时不标 aclr_remeasured，保留失败结果走诊断
+    class _AclrFailScpi(_FakeScpi):
+        def __init__(self):
+            super().__init__((d["raw"]["mod_avg"], _bad_ac_raw))
+        def query(self, cmd, timeout=None, expect=None):
+            if "STAT:ALL?" in cmd:
+                return "RDY,ADJ,INV"
+            if "ACLR:AVER?" in cmd:
+                return _bad_ac_raw   # 重测仍全 INV
+            return super().query(cmd, timeout=timeout, expect=expect)
+    _fail_recover = measure_tx(_AclrFailScpi(), cfg_fast,
+                               {"maxpower", "evm", "aclr"},
+                               context="hotswitch", bw="B200")
+    assert _fail_recover.get("aclr_remeasured") is not True, _fail_recover
+    # 2026-12-16 低功率档不触发独立重测：邻道 INV 是低功率下 ACLR 差的物理
+    # 现象（非工具问题），重测 100% 失败且白等双 INIT+STAT 约 2s。用同样的
+    # 全 INV 假仪表，power_mode="low" 时不得发 RES:ALL OFF（不得进重测段）。
+    assert CONFIG_DEFAULTS["lte_unify_fast_retune"] == "1"
+    assert CONFIG_DEFAULTS["aclr_remeasure"] == "1"
+    _low_scpi = _AclrFailScpi()
+    measure_tx(_low_scpi, dict(cfg_fast, sens_low_power="-20"),
+               {"maxpower", "evm", "aclr"}, power_mode="low",
+               context="rmc_restore", bw="B150")
+    assert not any("RES:ALL OFF" in c for c in _low_scpi.writes), \
+        "低功率档不应触发 ACLR 独立重测: %s" % _low_scpi.writes
+    _high_scpi = _AclrFailScpi()
+    measure_tx(_high_scpi, cfg_fast, {"maxpower", "evm", "aclr"},
+               power_mode="high", context="hotswitch", bw="B150")
+    assert any("RES:ALL OFF" in c for c in _high_scpi.writes), \
+        "Pmax 档应保留 ACLR 独立重测: %s" % _high_scpi.writes
     # 成功路径重配：精确复刻 15:48 实证序列——有 RMC:UL/RBP:UL，
     # 绝不能有 RMC:DL / RBP:DL / STYP RMC（B20 15MHz 在这套 DL 重配下上行建不起来）
     class _UlOnlyScpi(_FakeScpi):
@@ -18246,9 +18591,9 @@ HELP_TEXT = r"""使用要点（依据 CMW500 Operating Manual 2.0.10 / E36300 �
      • 【全信道】按 TS 36.101 口径枚举该带宽下全部合法 DL EARFCN
        （离频段边缘 ≥ B/2）。例如 B1/10MHz = CH50~550 共 501 点，
        耗时约为三信道的 167 倍，仅用于全面摸底；
-     • 【自定义范围】勾选后点【设置范围】，为每个已勾选的
-       频段×带宽填首末 DL EARFCN，范围内的合法信道全部测；未设置的组合
-       回退到默认三信道；
+     • 【自定义范围】勾选后点【设置范围】，为每个已勾选的频段×带宽填
+       DL 信道（单点/范围，逗号分隔可填多组），各组内合法信道全部测；
+       未设置的组合回退到默认三信道；
      信道集对所有已勾选指标生效——TX 的功率/ACLR/EVM/频率误差与 RX 的
      灵敏度都在同一批信道点上测；即使只勾 TX，也能指定全信道/自定义范围。
      与【RX 指标 → 灵敏度】完全独立：后者只决定测不测灵敏度。
@@ -18370,8 +18715,9 @@ def effective_channels_text(band, scan_mode="three", channel_ranges=None,
         rng = ((channel_ranges or {}).get(band) or {}).get(w)
         try:
             if rng:
-                chans = range_channels(band, w, rng[0], rng[1])
-                tag = "范围 %s~%s" % (rng[0], rng[1])
+                chans = range_channels_groups(band, w, rng)
+                tag = "范围 %s" % "/".join("%s~%s" % (g[0], g[1])
+                                          for g in channel_groups_for(rng))
             elif scan_mode == "full":
                 chans = all_band_channels(band, w)
                 tag = "全部合法信道"
@@ -18621,8 +18967,9 @@ def _attach_full_scan_tip(widget, extra=None):
 def _attach_range_scan_tip(widget, extra=None):
     """自定义复选框/按钮悬停提示：只讲模式规则，信道号见频段悬停提示。"""
     _attach_tip(widget, _with_effective_tip(
-                "自定义（TX/RX 通用）：点【自定义信道】按频段×带宽填首/末信道，\n"
-                "范围内全测；未设置的组合保持三信道。与另两项互斥。", extra))
+                "自定义（TX/RX 通用）：点【自定义信道】按频段×带宽填信道，\n"
+                "支持单点/范围、逗号分隔多组；未设置的组合保持三信道。\n"
+                "与另两项互斥。", extra))
 
 
 def _attach_sensitivity_tip(widget):
@@ -19662,9 +20009,9 @@ class App(tk.Tk):
         win.title("自定义功率（PCL范围）")
         win.transient(self)
         win.resizable(False, False)
-        ttk.Label(win, text="选择频段，填首/末 PCL 后点【添加】；"
-                            "同一频段可添加多组（如先加 5-7 再加 15-19）；"
-                            "鼠标停在输入框上可查看该频段合法范围；"
+        ttk.Label(win, text="选择频段，填 PCL 后点【添加】；"
+                            "多个用逗号分隔：5-7, 12, 15-19；"
+                            "同一频段可反复添加，新组追加不覆盖；"
                             "未设置的频段按默认组合（中间 PCL）测。").pack(
                                 anchor="w", padx=10, pady=(10, 6))
         band_names = [band_label(b) for b in bands]
@@ -19677,28 +20024,23 @@ class App(tk.Tk):
         band_cb.pack(side="left", padx=(4, 12))
         row2 = ttk.Frame(win)
         row2.pack(fill="x", padx=10, pady=2)
-        ttk.Label(row2, text="首PCL").pack(side="left")
-        start_e = ttk.Entry(row2, width=7)
-        start_e.pack(side="left", padx=(4, 10))
-        ttk.Label(row2, text="末PCL").pack(side="left")
-        end_e = ttk.Entry(row2, width=7)
-        end_e.pack(side="left", padx=4)
+        ttk.Label(row2, text="PCL").pack(side="left")
+        pcl_e = ttk.Entry(row2, width=30)
+        pcl_e.pack(side="left", padx=(4, 4))
 
         def range_tip_text():
-            """首/末输入框悬停提示：随当前频段动态给出合法 PCL 区间。"""
+            """输入框悬停提示：输入格式 + 当前频段动态合法 PCL 区间。"""
             b = band_by_name.get(band_cb.get())
             if not b:
                 return "请先选择频段。"
             lo, hi = rat_drivers.gsm_pcl_allowed(b)
-            return ("%s 合法 PCL：%d ~ %d（共 %d 级，每级 2dB）\n"
-                    "900 族：PCL5=33dBm … PCL19=5dBm\n"
-                    "DCS1800/PCS1900：PCL0=30dBm … PCL15=0dBm\n"
-                    "首/末 PCL 须落在此范围内，范围内每个 PCL 在结果表占一组指标列。\n"
-                    "同一频段可以添加多组：只测加进去的那几段，中间不测。"
+            return ("格式：12（单点）、5-7（范围）；多组逗号分隔：5-7, 12, 15-19。\n"
+                    "%s 合法 PCL：%d ~ %d（共 %d 级，每级 2dB）。\n"
+                    "900 族：PCL5=33dBm … PCL19=5dBm；"
+                    "DCS1800/PCS1900：PCL0=30dBm … PCL15=0dBm。"
                     % (band_label(b), lo, hi, hi - lo + 1))
 
-        _attach_tip(start_e, range_tip_text)
-        _attach_tip(end_e, range_tip_text)
+        _attach_tip(pcl_e, range_tip_text)
 
         entries = []
 
@@ -19722,27 +20064,25 @@ class App(tk.Tk):
             if not b:
                 messagebox.showwarning("自定义功率（PCL范围）", "请选择频段。", parent=win)
                 return
-            try:
-                lo, hi = int(start_e.get().strip()), int(end_e.get().strip())
-            except ValueError:
-                messagebox.showwarning("自定义功率（PCL范围）", "首末 PCL 必须是整数。",
-                                       parent=win)
-                return
-            if lo > hi:
-                lo, hi = hi, lo
             a_lo, a_hi = rat_drivers.gsm_pcl_allowed(b)
-            if lo < a_lo or hi > a_hi:
+            groups, bad = parse_num_spec(pcl_e.get(), low=a_lo, high=a_hi)
+            if not groups:
                 messagebox.showwarning(
                     "自定义功率（PCL范围）",
-                    "%s 合法 PCL 为 %d~%d。" % (band_label(b), a_lo, a_hi),
+                    "未识别到合法 PCL，请填 5-7, 12 这样的整数或范围。",
                     parent=win)
                 return
-            # 追加一组（不是覆盖）：同频段多组各自生效，重叠/相邻由归一化合并
-            groups = list(self.gsm_pcl_ranges.get(b) or [])
-            groups.append([lo, hi])
-            self.gsm_pcl_ranges[b] = groups
+            # 追加（不是覆盖）：同频段多组各自生效，重叠/相邻由归一化合并
+            cur = list(self.gsm_pcl_ranges.get(b) or [])
+            self.gsm_pcl_ranges[b] = cur + groups
             self.gsm_pcl_ranges = normalize_gsm_pcl_ranges(self.gsm_pcl_ranges)
+            pcl_e.delete(0, tk.END)
             refresh_list()
+            if bad:
+                messagebox.showwarning(
+                    "自定义功率（PCL范围）",
+                    "已添加合法组；无法识别或超出 %d~%d：%s" %
+                    (a_lo, a_hi, "、".join(bad)), parent=win)
 
         def del_range():
             """选中一行只删这一组；该频段最后一组被删掉才整体回到 Pmax。"""
@@ -19809,9 +20149,9 @@ class App(tk.Tk):
     def _open_power_custom_range_dialog(self):
         """LTE/WCDMA 自定义闭环功率范围：按 (频段,带宽) 添加多段 dBm 范围。
 
-        与【自定义信道范围】同样的交互：选中频段/带宽 → 填首末 dBm → 添加；
-        同一 (频段,带宽) 可添加多组，重叠/相邻自动合并；'*' 表示该频段所有
-        带宽共用。取消时整体回滚。
+        与【自定义信道范围】同样的交互：选中频段/带宽 → 在单文本框填多个
+        dBm/范围（逗号分隔）→ 添加；同一 (频段,带宽) 可反复添加，重叠/相邻
+        自动合并；'*' 表示该频段所有带宽共用。取消时整体回滚。
         """
         pairs = [(b, w) for b in ALL_BANDS if self.band_vars[b].get()
                  for w in BW_CHOICES if w in band_supported_bws(b)
@@ -19822,8 +20162,8 @@ class App(tk.Tk):
         win.title("自定义功率范围（闭环功率 dBm）")
         win.transient(self)
         win.resizable(False, False)
-        ttk.Label(win, text="选择频段×带宽，填首末闭环功率(dBm)后点【添加】；"
-                            "同一组合可添加多组（逐整数 dBm 测）。\n"
+        ttk.Label(win, text="选择频段×带宽，填闭环功率(dBm)后点【添加】；"
+                            "多个用逗号分隔：-20, -10~-5, 10-15（逐整数 dBm 测）。\n"
                             "带宽选 '*' = 该频段所有带宽共用；"
                             "频段选 '%s' = 所有频段所有带宽共用（个别频段单独设置时优先）。"
                             "未设置的组合不测自定义档。" % ALL_BANDS_LABEL).pack(
@@ -19860,18 +20200,14 @@ class App(tk.Tk):
 
         row2 = ttk.Frame(win)
         row2.pack(fill="x", padx=10, pady=2)
-        ttk.Label(row2, text="首 dBm").pack(side="left")
-        start_e = ttk.Entry(row2, width=7)
-        start_e.pack(side="left", padx=(4, 10))
-        ttk.Label(row2, text="末 dBm").pack(side="left")
-        end_e = ttk.Entry(row2, width=7)
-        end_e.pack(side="left", padx=4)
-        _attach_tip(start_e, "闭环功率目标，范围 -50~23 dBm（整数）。\n"
-                             "LTE：CONF:LTE:SIGN:UL:TPC:CLTPower + TPC:SET CLOop\n"
-                             "WCDMA：TPC:SET CLOsed + TPC:CLT:SET\n"
-                             "同一 (频段,带宽) 可添加多段，逐整数 dBm 测。")
-        _attach_tip(end_e, "闭环功率目标，范围 -50~23 dBm（整数）。\n"
-                           "首末相同 = 只测一个功率点。")
+        ttk.Label(row2, text="功率 dBm").pack(side="left")
+        dbm_e = ttk.Entry(row2, width=30)
+        dbm_e.pack(side="left", padx=(4, 4))
+        _attach_tip(dbm_e, "格式：-20（单点）、-10~-5 或 -10--5（范围）；\n"
+                           "多组用逗号分隔：-20, -10~-5, 10-15（逐整数 dBm 测）。\n"
+                           "闭环功率目标，范围 -50~23 dBm（整数）。\n"
+                           "LTE：CONF:LTE:SIGN:UL:TPC:CLTPower + TPC:SET CLOop；"
+                           "WCDMA：TPC:SET CLOsed + TPC:CLT:SET。")
 
         entries = []
 
@@ -19893,24 +20229,25 @@ class App(tk.Tk):
             if not b or not bw:
                 messagebox.showwarning("自定义功率范围", "请选择频段和带宽。", parent=win)
                 return
-            try:
-                lo, hi = int(start_e.get().strip()), int(end_e.get().strip())
-            except ValueError:
-                messagebox.showwarning("自定义功率范围", "首末功率必须是整数 dBm。",
-                                       parent=win)
+            groups, bad = parse_num_spec(dbm_e.get(), low=-50, high=23)
+            if not groups:
+                messagebox.showwarning(
+                    "自定义功率范围",
+                    "未识别到合法功率，请填 -20, -10~-5 这样的整数或范围（-50~23 dBm）。",
+                    parent=win)
                 return
-            if not (-50 <= lo <= 23 and -50 <= hi <= 23):
-                messagebox.showwarning("自定义功率范围",
-                                       "闭环功率范围为 -50~23 dBm。", parent=win)
-                return
-            if lo > hi:
-                lo, hi = hi, lo
             bwmap = dict(self.power_custom_ranges.get(b) or {})
-            bwmap.setdefault(bw, []).append([lo, hi])
+            bwmap.setdefault(bw, []).extend(groups)
             self.power_custom_ranges[b] = bwmap
             self.power_custom_ranges = normalize_power_custom_ranges(
                 self.power_custom_ranges)
+            dbm_e.delete(0, tk.END)
             refresh_list()
+            if bad:
+                messagebox.showwarning(
+                    "自定义功率范围",
+                    "已添加合法组；无法识别或超出 -50~23 dBm：%s" %
+                    "、".join(bad), parent=win)
 
         def del_range():
             sel = lb.curselection()
@@ -19972,9 +20309,9 @@ class App(tk.Tk):
                         "可与 PCLmin / 自定义复选。",
                 "low": "PCLmin：MS 最小发射功率档（900族 PCL19 / DCS·PCS PCL15）。\n"
                        "可与 PCLmax / 自定义复选。",
-                "custom": "自定义 PCL：点【自定义功率】按频段设首末 PCL，可多段\n"
-                          "（900族 5~19；DCS/PCS 0~15）。未设置按中间 PCL 测。\n"
-                          "与 PCLmax/PCLmin 复选时合并去重。",
+                "custom": "自定义 PCL：点【自定义功率】按频段填 PCL，逗号分隔\n"
+                          "可多组（如 5-7, 12, 15-19；900族 5~19，DCS/PCS 0~15）。\n"
+                          "未设置按中间 PCL 测，与 PCLmax/PCLmin 复选时合并去重。",
             }.get(key, "")
         if rat.startswith("WCD"):
             return {
@@ -20022,7 +20359,7 @@ class App(tk.Tk):
         原来是按钮下方一行蓝色小字，界面改成只留三个档位按钮后，这部分信息
         全部搬到悬停提示里（含随勾选/范围表实时刷新的「生效：…」）。
         """
-        head = ("自定义功率（PCL范围）：点此弹设置框，按频段设首末 PCL，可多段。\n"
+        head = ("自定义功率（PCL范围）：点此弹设置框，按频段填 PCL，逗号分隔可多组。\n"
                 "  • 900 族 PCL 5~19（5=33dBm，每级 2dB）；DCS/PCS PCL 0~15\n"
                 "未设置的频段按中间 PCL 测；同一频段多组只测加进去的段。")
         var = getattr(self, "gsm_pcl_hint_var", None)
@@ -20537,7 +20874,8 @@ class App(tk.Tk):
                     and self.band_bw_vars[b][w].get()
                     and w in (self.channel_ranges.get(b) or {}))
             self._set_status("自定义已开启：%d 个频段×带宽已设范围%s" %
-                             (n, "" if n else                              "，请点「自定义信道」填写首末信道"))
+                             (n, "" if n else
+                              "，请点「自定义信道」填写信道/范围"))
         else:
             self._set_channel_mode("three")
 
@@ -20559,10 +20897,10 @@ class App(tk.Tk):
         self._open_gsm_pcl_range_dialog()
 
     def _open_channel_range_dialog(self):
-        """弹窗为每个已勾选 (频段,带宽) 设置首末 DL EARFCN。
+        """弹窗为每个已勾选 (频段,带宽) 设置多组 DL EARFCN 范围。
 
-        只列已勾选且该带宽合法的频段×带宽；首末须落在该带宽的合法 EARFCN
-        范围内（与全信道枚举同口径）。取消时恢复进入前的范围表。
+        只列已勾选且该带宽合法的频段×带宽；各组首末须落在该带宽的合法
+        EARFCN 范围内（与全信道枚举同口径）。取消时恢复进入前的范围表。
         """
         pairs = [(b, w) for b in ALL_BANDS if self.band_vars[b].get()
                  for w in BW_CHOICES if w in band_supported_bws(b)
@@ -20581,9 +20919,9 @@ class App(tk.Tk):
         win.title("自定义信道范围")
         win.transient(self)
         win.resizable(False, False)
-        ttk.Label(win, text="选择频段×带宽，填首/末 DL 信道后点【添加】；"
-                            "鼠标停在输入框上可查看该组合的合法范围；"
-                            "默认组合=各频段的中间信道，可随时恢复；"
+        ttk.Label(win, text="选频段×带宽，在「信道/范围」填信道后点【添加】；"
+                            "多个用逗号分隔：100, 200-300, CH400；"
+                            "同一频段×带宽可反复添加，新组追加不覆盖；"
                             "未设置的组合保持默认三信道。").pack(
                                 anchor="w", padx=10, pady=(10, 6))
         band_names = []
@@ -20604,12 +20942,9 @@ class App(tk.Tk):
         bw_cb.pack(side="left", padx=4)
         row2 = ttk.Frame(win)
         row2.pack(fill="x", padx=10, pady=2)
-        ttk.Label(row2, text="首信道").pack(side="left")
-        start_e = ttk.Entry(row2, width=9)
-        start_e.pack(side="left", padx=(4, 10))
-        ttk.Label(row2, text="末信道").pack(side="left")
-        end_e = ttk.Entry(row2, width=9)
-        end_e.pack(side="left", padx=4)
+        ttk.Label(row2, text="信道/范围").pack(side="left")
+        chan_e = ttk.Entry(row2, width=32)
+        chan_e.pack(side="left", padx=(4, 4))
 
         def bw_names_for(band):
             return {bw_label(w): w for bb, w in pairs if bb == band}
@@ -20625,7 +20960,7 @@ class App(tk.Tk):
         refresh_bw()
 
         def range_tip_text():
-            """首/末输入框悬停提示：随当前频段×带宽动态给出合法 EARFCN 范围。"""
+            """输入框悬停提示：输入格式 + 当前频段×带宽的合法 EARFCN 范围。"""
             b = band_by_name.get(band_cb.get())
             w = bw_names_for(b).get(bw_cb.get()) if b else None
             if not b or not w:
@@ -20634,23 +20969,24 @@ class App(tk.Tk):
             if not legal:
                 return "%s / %s：无合法 DL EARFCN。" % (band_label(b), bw_label(w))
             cmin, cmax = legal[0][1], legal[-1][1]
-            return ("%s / %s 合法 DL EARFCN：%d ~ %d（共 %d 个）\n"
-                    "首/末信道须落在此范围内，范围内合法信道全部测试。" %
+            return ("格式：100（单点）、100-200（范围）、CH300；\n"
+                    "多组用逗号分隔：100-200, 300, 400-450。\n"
+                    "%s / %s 合法 DL EARFCN：%d ~ %d（共 %d 个）。" %
                     (band_label(b), bw_label(w), cmin, cmax, len(legal)))
 
         # _attach_tip 支持可调用文本：每次弹出时求值，切换频段/带宽后自动跟着变
-        _attach_tip(start_e, range_tip_text)
-        _attach_tip(end_e, range_tip_text)
+        _attach_tip(chan_e, range_tip_text)
 
         entries = []
 
         def refresh_list():
-            entries[:] = [(b, w, v[0], v[1])
+            entries[:] = [(b, w, i, lo, hi)
                           for b in ALL_BANDS
-                          for w, v in sorted((self.channel_ranges.get(b) or {}).items())
-                          if (b, w) in pairs]
+                          for w, groups in sorted((self.channel_ranges.get(b) or {}).items())
+                          if (b, w) in pairs
+                          for i, (lo, hi) in enumerate(groups)]
             lb.delete(0, tk.END)
-            for b, w, lo, hi in entries:
+            for b, w, _i, lo, hi in entries:
                 lb.insert(tk.END, "%s / %s : CH%d~CH%d（%d 点）" %
                           (band_label(b), bw_label(w), lo, hi,
                            len(range_channels(b, w, lo, hi))))
@@ -20661,13 +20997,13 @@ class App(tk.Tk):
             if not b or not w:
                 messagebox.showwarning("自定义信道范围", "请选择频段和带宽。", parent=win)
                 return
-            try:
-                lo, hi = int(start_e.get().strip()), int(end_e.get().strip())
-            except ValueError:
-                messagebox.showwarning("自定义信道范围", "首末信道必须是整数。", parent=win)
+            groups, bad = parse_channel_spec(chan_e.get())
+            if not groups:
+                messagebox.showwarning(
+                    "自定义信道范围",
+                    "未识别到信道，请填数字单点或范围（如 100, 200-300）。",
+                    parent=win)
                 return
-            if lo > hi:
-                lo, hi = hi, lo
             legal = all_band_channels(b, w)
             if not legal:
                 messagebox.showwarning("自定义信道范围",
@@ -20675,21 +21011,42 @@ class App(tk.Tk):
                                        (band_label(b), bw_label(w)), parent=win)
                 return
             cmin, cmax = legal[0][1], legal[-1][1]
-            if lo < cmin or hi > cmax:
+            ok = [g for g in groups if g[0] >= cmin and g[1] <= cmax]
+            out_of_range = [g for g in groups if g[0] < cmin or g[1] > cmax]
+            if not ok:
                 messagebox.showwarning(
                     "自定义信道范围",
-                    "%s/%s 合法 DL EARFCN 为 %d~%d。" %
+                    "%s/%s 合法 DL EARFCN 为 %d~%d，所填均不在范围内。" %
                     (band_label(b), bw_label(w), cmin, cmax), parent=win)
                 return
-            self.channel_ranges.setdefault(b, {})[w] = [lo, hi]
+            # 追加而非覆盖：同一频段×带宽可累积多组，去重排序在 channel_groups_for
+            cur = list((self.channel_ranges.get(b) or {}).get(w) or [])
+            self.channel_ranges.setdefault(b, {})[w] = channel_groups_for(cur + ok)
+            chan_e.delete(0, tk.END)
             refresh_list()
+            tips = []
+            if bad:
+                tips.append("无法识别：" + "、".join(bad))
+            if out_of_range:
+                tips.append("超出合法范围：" + "、".join(
+                    "%d~%d" % (g[0], g[1]) for g in out_of_range))
+            if tips:
+                messagebox.showwarning("自定义信道范围",
+                                       "已添加合法组；" + "；".join(tips), parent=win)
 
         def del_range():
             sel = lb.curselection()
             if not sel:
                 return
-            b, w = entries[sel[0]][:2]
-            (self.channel_ranges.get(b) or {}).pop(w, None)
+            b, w, idx, _lo, _hi = entries[sel[0]]
+            ws = self.channel_ranges.get(b) or {}
+            groups = channel_groups_for(ws.get(w))
+            if 0 <= idx < len(groups):
+                groups.pop(idx)
+            if groups:
+                ws[w] = groups
+            else:
+                ws.pop(w, None)
             refresh_list()
 
         def clear_all():
@@ -23358,6 +23715,12 @@ class App(tk.Tk):
                 # 这类名字也取不到值。
                 duplex_change = (RAT is None and bool(band) and bool(last_cell[0])
                                  and band_duplex(band) != band_duplex(last_cell[0]))
+                # 统一热切（2026-12-16）：同频段同带宽换信道也走 try_fast_retune，
+                # tx_context 要同口径置 hotswitch，否则这类组合 TX 全 INV 时
+                # need_hotswitch_rebuild 判 False、不走重建兜底直接跳过（B3/B38
+                # 单信道上行失联，143622.log 实证）。放在 duplex_change 之后算。
+                tx_context = lte_tx_hotswitch_context(
+                    cfg, RAT, retuning, duplex_change, band, bw, earfcn)
                 # 切换计数：换频段（band 变）与换带宽（band 同、bw 变）分开记，
                 # 跨双工重建单独记。仅在真正发生 retuning 时才算，静态日志不污染。
                 if retuning:
@@ -23435,7 +23798,19 @@ class App(tk.Tk):
                     _GSM_CALL_OK_AT[0] = time.time()
                     last_cell = (band, bw)
                     self.cell_actual = (band, bw)
-                elif retuning:
+                elif retuning or (
+                        RAT is None and band and bw and earfcn is not None
+                        and not duplex_change
+                        and str(cfg.get("lte_unify_fast_retune", "1")) == "1"):
+                    # 统一热切（2026-12-16）：LTE 连「同频段同带宽换信道」也并入
+                    # try_fast_retune，不再走下面裸写参数+chan_settle 固定等待的
+                    # 「重同步」路径。根因：105833.log 的 10M 段三信道走重同步
+                    # （每次切信道 UE 掉线重注册），紧接切 15/20M 时 UE 上行未稳 →
+                    # Pmax ACLR 6 邻道全 INV；110430.log 同样 10→15 但 10M 段走热切
+                    # （CEST 常稳），15/20M Pmax 首测即出值。热切每步都有 PSW 确认
+                    # + attach_settle 上行稳定等待，避免重同步瞬态污染后续大带宽组合。
+                    # 首组合（last_cell 与目标相同）进这里也只是重写同值参数 + CEST
+                    # 确认，幂等无副作用；FDD↔TDD 跨双工仍必须重建（最上面分支）。
                     _hot_ok = try_fast_retune(scpi, cfg, band, bw, earfcn, self.log,
                                               last_cell=last_cell,
                                               for_tx=(_ph != "rx"))
