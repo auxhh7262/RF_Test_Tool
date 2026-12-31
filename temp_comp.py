@@ -458,3 +458,361 @@ def generate_temp_comp_file(out_path, measurements, checked_bands,
         return True, ""
     except Exception as e:
         return False, "%s: %s" % (type(e).__name__, e)
+
+
+# 温补 txt 里的 TempErr 数组行：Crane 为 B<n>TempErr_H/M/L，
+# ASR8603 为 TempErr_H/M/L_freq1..3（无频段前缀，频段由所在 [LTE_Bx] 节决定）
+_TEMP_ERR_LINE_RE = re.compile(
+    r"^\s*((?:B\d+[A-Z]?)?TempErr_[HML](?:_freq[123])?)"
+    r"\s*=\s*\{([^}]*)\}\s*$", re.I)
+_LTE_SEC_RE = re.compile(r"^\s*\[\s*LTE_(B\d+[A-Z]?)\s*\]\s*$", re.I)
+_CRANE_NUM_RE = re.compile(r"^\s*(B\d+[A-Z]?)TemperatureCompNum\b", re.I)
+_FLAG_LINE_RE = re.compile(r"^\s*TemperatureCompFlag\s*=\s*\{\s*([YN])\s*\}", re.I)
+
+
+def _parse_int_array(body):
+    vals = []
+    for tok in str(body or "").replace(" ", "").split(","):
+        if tok == "":
+            continue
+        vals.append(int(round(float(tok))))
+    return vals
+
+
+def _temp_err_entries(text):
+    """逐行遍历 TempErr 数组行 → [(行号, 频段, 字段名大写, [int...], 原字段名)]。
+
+    Crane：字段自带 B<n> 前缀（B1TempErr_H），频段由字段决定；
+    ASR8603：字段为 TempErr_H_freq1（无频段前缀），频段取所在 [LTE_Bx] 节标题，
+             节外的游离行跳过，避免跨频段同名数组互相覆盖。
+    """
+    out = []
+    band = ""
+    for i, line in enumerate(str(text or "").replace("\r\n", "\n").split("\n")):
+        ms = _LTE_SEC_RE.match(line)
+        if ms:
+            band = ms.group(1).upper()
+            continue
+        m = _TEMP_ERR_LINE_RE.match(line)
+        if not m:
+            continue
+        field = m.group(1)
+        mb = re.match(r"^(B\d+[A-Z]?)TempErr_", field, re.I)
+        b = mb.group(1).upper() if mb else band
+        if not b:
+            continue
+        out.append((i, b, field.upper(), _parse_int_array(m.group(2)), field))
+    return out
+
+
+def _active_temp_comp_bands(text):
+    """本文件里实测过的频段集合（大写）。
+    Crane：存在 B<n>TemperatureCompNum 块（未测块生成时已整块删除）；
+    ASR8603：节内 TemperatureCompFlag = { Y }（未勾选频段生成时会置 N）。
+    """
+    t = str(text or "").replace("\r\n", "\n")
+    crane = set(m.group(1).upper() for m in
+                (_CRANE_NUM_RE.match(l.strip()) for l in t.splitlines()) if m)
+    if crane:
+        return crane
+    active = set()
+    sec, flag = "", ""
+    for l in t.splitlines():
+        ms = _LTE_SEC_RE.match(l)
+        if ms:
+            if sec and flag == "Y":
+                active.add(sec)
+            sec, flag = ms.group(1).upper(), ""
+            continue
+        mf = _FLAG_LINE_RE.match(l)
+        if mf and sec:
+            flag = mf.group(1).upper()
+    if sec and flag == "Y":
+        active.add(sec)
+    return active
+
+
+def _temp_err_map(text):
+    """{(频段, 字段名大写): [int...]}，仅保留实测活跃频段的 TempErr 数组。"""
+    active = _active_temp_comp_bands(text)
+    entries = _temp_err_entries(text)
+    res = {}
+    for _i, band, field, vals, _raw in entries:
+        res[(band, field)] = vals
+    if not active:
+        active = set(b for (b, _f) in res)
+    return {k: v for k, v in res.items() if k[0] in active}
+
+
+def _band_comp_counts(text):
+    """活跃频段 -> TemperatureCompNum 个数（= 该频段 TempErr 数组长度）。"""
+    m = _temp_err_map(text)
+    counts = {}
+    for (band, _field), vals in m.items():
+        if band not in counts:
+            counts[band] = len(vals)
+    return counts
+
+
+# 温补 txt 里的 TemperatureTable 行：Crane 为 B<n>TemperatureTable，
+# ASR8603 为 TemperatureTable（频段由所在 [LTE_Bx] 节决定）
+_TEMP_TABLE_LINE_RE = re.compile(
+    r"^\s*((?:B\d+[A-Z]?)?TemperatureTable)\s*=\s*\{([^}]*)\}\s*$", re.I)
+
+
+def _temp_table_entries(text):
+    """逐行遍历 TemperatureTable 行 → [(行号, 频段, [int...])]。"""
+    out = []
+    band = ""
+    for i, line in enumerate(str(text or "").replace("\r\n", "\n").split("\n")):
+        ms = _LTE_SEC_RE.match(line)
+        if ms:
+            band = ms.group(1).upper()
+            continue
+        m = _TEMP_TABLE_LINE_RE.match(line)
+        if not m:
+            continue
+        mb = re.match(r"^(B\d+[A-Z]?)TemperatureTable\b", m.group(1), re.I)
+        b = mb.group(1).upper() if mb else band
+        if not b:
+            continue
+        vals = _parse_int_array(m.group(2))
+        if vals:
+            out.append((i, b, vals))
+    return out
+
+
+def _temp_table_map(text):
+    """{频段: [int...]}，仅保留活跃频段的 TemperatureTable。"""
+    active = _active_temp_comp_bands(text)
+    res = {}
+    for _i, b, vals in _temp_table_entries(text):
+        res[b] = vals
+    if not active:
+        active = set(res)
+    return {k: v for k, v in res.items() if k in active}
+
+
+def _is_monotonic_seq(vals):
+    """列表是否单调（允许相邻相等）；长度 < 2 视为不单调。"""
+    if len(vals) < 2:
+        return False
+    up = all(vals[i] <= vals[i + 1] for i in range(len(vals) - 1))
+    dn = all(vals[i] >= vals[i + 1] for i in range(len(vals) - 1))
+    return up or dn
+
+
+def _curve_points(xs, ys):
+    """整理折线点：按 x 升序排列；相同 x 处的 y 取平均。返回 (xs_sorted, ys_sorted)。"""
+    pts = sorted(zip([float(x) for x in xs], [float(y) for y in ys]),
+                 key=lambda p: p[0])
+    ox, oy = [], []
+    i, n = 0, len(pts)
+    while i < n:
+        x = pts[i][0]
+        acc, cnt = 0.0, 0
+        while i < n and pts[i][0] == x:
+            acc += pts[i][1]
+            cnt += 1
+            i += 1
+        ox.append(x)
+        oy.append(acc / cnt)
+    return ox, oy
+
+
+def _interp_curve(xs, ys, x):
+    """折线 (xs, ys) 在 x 处线性插值；超出两端按首/末段斜率线性外推。"""
+    n = len(xs)
+    if n == 0:
+        return 0.0
+    if n == 1:
+        return float(ys[0])
+    x = float(x)
+    if x <= xs[0]:
+        x0, x1, y0, y1 = xs[0], xs[1], ys[0], ys[1]
+    elif x >= xs[-1]:
+        x0, x1, y0, y1 = xs[-2], xs[-1], ys[-2], ys[-1]
+    else:
+        lo, hi = 0, n - 1
+        while hi - lo > 1:
+            mid = (lo + hi) // 2
+            if xs[mid] <= x:
+                lo = mid
+            else:
+                hi = mid
+        x0, x1, y0, y1 = xs[lo], xs[hi], ys[lo], ys[hi]
+    if x1 == x0:
+        return float(y1)
+    return float(y0) + (float(y1) - float(y0)) * (x - float(x0)) / float(x1 - x0)
+
+
+def extract_temp_err_arrays(text):
+    """提取温补文本中活跃频段的 TempErr 数组：{字段名大写: [int,...]}。
+
+    Crane 字段自带频段（B1TempErr_H）；ASR8603 按节区分频段，键为
+    "B1:TempErr_H_freq1"（多个 [LTE_Bx] 节不再互相覆盖）。
+    """
+    res = {}
+    for _i, band, field, vals, _raw in _temp_err_entries(text):
+        key = field if field.startswith("B") else "%s:%s" % (band, field)
+        res[key] = vals
+    return res
+
+
+def merge_temp_comp_texts(text1, text2):
+    """合并两次温补结果文本：TempErr 曲线对齐相加，TemperatureTable 取第二份。
+
+    典型用途：第一次温补得到基线补偿、烧录后再测一次得到残余偏差，
+    最终补偿 = 第一次 TempErr（按传感器读数对齐）+ 第二次 TempErr。
+
+    合并口径（2026-12-31 调整）：
+    · TemperatureTable 以第二份为准：第二份对应「第一份补偿已生效」后的工况，
+      其传感器读数覆盖实际工作点（高温段常比第一份高若干 counts）；
+    · TempErr 不再按数组下标直接相加：把第一份 (T1, E1) 视为折线，在第二份
+      温度表每个读数 T2[i] 处线性插值（超出 T1 范围按首/末段斜率外推），
+      再加第二份 E2[i]：merged[i] = interp(E1, T2[i]) + E2[i]；合并结果即以
+      第二份 TemperatureTable 为横坐标的曲线；
+    · 两份温度表一致时退化为逐项相加；某频段缺少 TemperatureTable、表长与
+      TempErr 点数不符或 T1 非单调时，该频段退回按下标直接相加，TemperatureTable
+      也保持第一份，并记入 info["table_fallback"]；
+    · 只改 TempErr_H / TempErr_M / TempErr_L（ASR8603 为 *_freq1..3）以及被
+      合并频段的 TemperatureTable；TemperatureCompNum / FrequencyTable /
+      TempFreShift / Flag / BCommon / 全局参数等其他内容全部沿用第一份文本。
+    · 按「频段 + 字段」对齐：第二份只测了部分频段时，只合并这些频段，
+      其余频段保持第一份原值（记入 only_first），不会报错也不翻倍。
+    · 合并前校验「对应频段」的 TemperatureCompNum 个数（TempErr 数组长度）必须一致：
+      两份文件里同一频段点数不同就抛 ValueError，不合并；不同频段之间点数
+      可以不同，仅在一种文件中出现的频段不参与校验。
+    · 同一频段同一字段长度不一致、或没有可合并的频段时抛 ValueError。
+    返回 (merged_text, info)；info={"fields": 合并数组数,
+    "only_first": 仅第一份有的字段, "only_second": 仅第二份有的字段,
+    "table_from_second": 采用第二份温度表的频段,
+    "table_interp": 按温度表插值对齐的频段,
+    "table_fallback": 退回按下标相加的频段(原因),
+    "table_max_diff": {频段: 两份温度表最大差}}。
+    """
+    map1 = _temp_err_map(text1)
+    map2 = _temp_err_map(text2)
+    if not map1:
+        raise ValueError("第一份文件里没有找到实测温补频段的 TempErr 数组")
+    if not map2:
+        raise ValueError("第二份文件里没有找到实测温补频段的 TempErr 数组")
+    # 合并前校验：同一频段在两份文件中的 TemperatureCompNum 个数必须一致
+    # （频段之间点数可以不同；只在一份中出现的频段不校验）
+    cnt1 = _band_comp_counts(text1)
+    cnt2 = _band_comp_counts(text2)
+    _mismatch = []
+    for _b in sorted(set(cnt1) & set(cnt2)):
+        if cnt1[_b] != cnt2[_b]:
+            _mismatch.append("%s 第一份=%d，第二份=%d" % (_b, cnt1[_b], cnt2[_b]))
+    if _mismatch:
+        raise ValueError(
+            "对应频段 TemperatureCompNum 个数不一致，不能合并：%s"
+            % "；".join(_mismatch))
+    raw_name = {}
+    for _i, band, field, _vals, raw in _temp_err_entries(text1) + _temp_err_entries(text2):
+        key = (band, field)
+        if key not in raw_name:
+            raw_name[key] = raw if field.startswith("B") else "%s:%s" % (band, raw)
+
+    def _disp(key):
+        return raw_name.get(key) or ("%s:%s" % (key[0], key[1]))
+
+    tt1 = _temp_table_map(text1)
+    tt2 = _temp_table_map(text2)
+    _n1, _n2 = {}, {}
+    for (b, _f), v in map1.items():
+        _n1.setdefault(b, len(v))
+    for (b, _f), v in map2.items():
+        _n2.setdefault(b, len(v))
+
+    # 每个待合并频段先决定是否按温度表插值对齐（T2 = 第二份 TemperatureTable）
+    table_from_second = []
+    table_interp = []
+    table_fallback = []
+    table_max_diff = {}
+    band_t2 = {}                 # 频段 -> 第二份 TemperatureTable（可按表插值时）
+    for _b in sorted(set(k[0] for k in map1) & set(k[0] for k in map2)):
+        t1 = tt1.get(_b)
+        t2 = tt2.get(_b)
+        reason = ""
+        if not t1 or not t2:
+            reason = "缺少 TemperatureTable"
+        elif len(t1) != _n1.get(_b) or len(t2) != _n2.get(_b):
+            reason = "TemperatureTable 长度与 TempErr 点数不符"
+        elif not _is_monotonic_seq(t1):
+            reason = "第一份 TemperatureTable 非单调，无法插值"
+        else:
+            _e1 = next((v for k, v in map1.items() if k[0] == _b), [])
+            _xs, _ys = _curve_points(t1, _e1)
+            if len(_xs) < 2:
+                reason = "第一份 TemperatureTable 无有效区间"
+        if reason:
+            table_fallback.append("%s（%s）" % (_b, reason))
+            continue
+        table_from_second.append(_b)
+        table_interp.append(_b)
+        band_t2[_b] = t2
+        table_max_diff[_b] = max(
+            abs(t2[i] - t1[i]) for i in range(min(len(t1), len(t2))))
+
+    merged_vals = {}
+    only_first = []
+    for key, va in map1.items():
+        if key not in map2:
+            only_first.append(key)
+            continue
+        vb = map2[key]
+        if len(va) != len(vb):
+            raise ValueError("%s 数组长度不一致（第一次 %d 项，第二次 %d 项）"
+                             % (_disp(key), len(va), len(vb)))
+        _t2 = band_t2.get(key[0])
+        if _t2 is None or len(_t2) != len(vb):
+            # 退回按下标直接相加（温度表保持第一份）
+            merged_vals[key] = [x + y for x, y in zip(va, vb)]
+            continue
+        # 第一份 (T1, E1) 折线在第二份温度表读数处插值/外推，再加第二份 E2
+        _xs, _ys = _curve_points(tt1[key[0]], va)
+        merged_vals[key] = [
+            int(round(_interp_curve(_xs, _ys, _t2[i]) + vb[i]))
+            for i in range(len(vb))]
+    if not merged_vals:
+        raise ValueError("两份文件没有同名频段的 TempErr 数组，无法合并")
+    only_second = [k for k in map2 if k not in map1]
+    nl = "\r\n" if "\r\n" in str(text1) else "\n"
+    lines = str(text1).replace("\r\n", "\n").split("\n")
+    done = set()
+    for i, band, field, _vals, _raw in _temp_err_entries(text1):
+        key = (band, field)
+        if key not in merged_vals:
+            continue
+        m = _TEMP_ERR_LINE_RE.match(lines[i])
+        if not m:
+            continue
+        lines[i] = "%s%s = %s" % (
+            lines[i][:m.start(1)], m.group(1), _fmt_int_list(merged_vals[key]))
+        done.add(key)
+    if len(done) != len(merged_vals):
+        raise ValueError("部分合并字段在第一份文本中无法写回")
+    # 被合并频段的 TemperatureTable 改为第二份的值（与插值后的 TempErr 同一横坐标）
+    tdone = set()
+    for i, band, _vals in _temp_table_entries(text1):
+        _t2 = band_t2.get(band)
+        if _t2 is None or band in tdone:
+            continue
+        m = _TEMP_TABLE_LINE_RE.match(lines[i])
+        if not m:
+            continue
+        lines[i] = "%s%s = %s" % (
+            lines[i][:m.start(1)], m.group(1), _fmt_int_list(_t2))
+        tdone.add(band)
+    if len(tdone) != len(band_t2):
+        raise ValueError("部分频段的 TemperatureTable 在第一份文本中无法写回")
+    info = {"fields": len(merged_vals),
+            "only_first": [_disp(k) for k in only_first],
+            "only_second": [_disp(k) for k in only_second],
+            "table_from_second": table_from_second,
+            "table_interp": table_interp,
+            "table_fallback": table_fallback,
+            "table_max_diff": table_max_diff}
+    return nl.join(lines), info

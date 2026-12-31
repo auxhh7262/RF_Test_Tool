@@ -3634,8 +3634,8 @@ CONFIG_DEFAULTS = {
     "temp_comp_high": "85",      # 终止高温 ℃（低→高升温，高温为末点）
     "temp_comp_low": "-40",      # 起始低温 ℃
     "temp_comp_step": "10",      # 温度步进 ℃（从低温每步 +step，末步不足则补到高温）
-    "temp_comp_settle": "300",   # 温度到位后保温等待秒数
-    "temp_comp_band_settle": "30",  # 切换频段后等待秒数
+    "temp_comp_settle": "180",   # 温度到位后保温等待秒数
+    "temp_comp_band_settle": "5",  # 切换频段后等待秒数
     "temp_comp_tol": "1.0",      # 判定温度到位的容差 ℃
     "temp_comp_reach_timeout": "3600",  # 单温度点到位最长等待秒数
     "temp_comp_target_dbm": "22",  # full RB 目标功率（PPT page7：23dBm part RB → 22dBm full RB）
@@ -12119,15 +12119,66 @@ def _fmt_elapsed(secs):
 
 
 def _elapsed_summary(secs, n_recs, pt_times=None):
-    """耗时统计文本：总耗时 / 平均每组合 / 各温度点耗时。"""
+    """耗时统计文本：总耗时 / 升降温到位与测试分阶段 / 平均每组合 / 各温度点。
+
+    pt_times 元素：新版 (温度点, 到位秒, 测试秒)；旧版 (温度点, 总秒) 仍兼容。
+    """
     secs = max(0.0, float(secs or 0))
     n = max(0, int(n_recs or 0))
-    s = "总耗时 %s（%.1f 秒），%d 条记录，平均 %.1f 秒/组合" % (
-        _fmt_elapsed(secs), secs, n, secs / max(n, 1))
-    if pt_times:
-        s += "；各温度点：" + "、".join(
-            "%g℃ %s" % (t, _fmt_elapsed(d)) for t, d in pt_times)
+    _pt = list(pt_times or [])
+    _wait = sum(p[1] for p in _pt if len(p) >= 3)
+    _test = sum(p[2] for p in _pt if len(p) >= 3)
+    s = "总耗时 %s（%.1f 秒）" % (_fmt_elapsed(secs), secs)
+    if _wait or _test:
+        s += "，其中升/降温到位 %s（%.1f 秒）、测试 %s（%.1f 秒）" % (
+            _fmt_elapsed(_wait), _wait, _fmt_elapsed(_test), _test)
+    s += "，%d 条记录，平均 %.1f 秒/组合" % (n, secs / max(n, 1))
+    if _pt:
+        _parts = []
+        for p in _pt:
+            if len(p) >= 3:
+                _parts.append("%g℃ 到位%s+测试%s" % (
+                    p[0], _fmt_elapsed(p[1]), _fmt_elapsed(p[2])))
+            else:
+                _parts.append("%g℃ %s" % (p[0], _fmt_elapsed(p[1])))
+        s += "；各温度点：" + "、".join(_parts)
     return s
+
+
+def _elapsed_csv_rows(secs, n_recs, pt_times=None):
+    """温补 CSV 尾部汇总块：纵向分行（A 列标签/B 列值），方便 Excel 打开看全。
+    分阶段给出「升/降温到位」与「测试」耗时，反向兼容旧二元组 pt_times。"""
+    secs = max(0.0, float(secs or 0))
+    n = max(0, int(n_recs or 0))
+    _pt = list(pt_times or [])
+    _wait = sum(p[1] for p in _pt if len(p) >= 3)
+    _test = sum(p[2] for p in _pt if len(p) >= 3)
+    rows = [
+        ["汇总"],
+        ["总耗时", "%s（%.1f 秒）" % (_fmt_elapsed(secs), secs)],
+    ]
+    if _wait or _test:
+        rows.append(["升/降温到位耗时", "%s（%.1f 秒）" % (
+            _fmt_elapsed(_wait), _wait)])
+        rows.append(["测试耗时", "%s（%.1f 秒）" % (
+            _fmt_elapsed(_test), _test)])
+    rows.append(["记录数", "%d 条" % n])
+    rows.append(["平均耗时", "%.1f 秒/组合" % (secs / max(n, 1))])
+    if _pt:
+        rows.append(["各温度点耗时"])
+        if any(len(p) >= 3 for p in _pt):
+            rows.append(["温度点", "升/降温到位", "测试"])
+            for p in _pt:
+                if len(p) >= 3:
+                    rows.append(["%g℃" % p[0], _fmt_elapsed(p[1]),
+                                 _fmt_elapsed(p[2])])
+                else:
+                    rows.append(["%g℃" % p[0], "", _fmt_elapsed(p[1])])
+        else:
+            rows.append(["温度点", "耗时"])
+            for p in _pt:
+                rows.append(["%g℃" % p[0], _fmt_elapsed(p[1])])
+    return rows
 
 
 _NUM_RE = re.compile(r"[+-]?\d+(?:\.\d+)?")
@@ -14201,6 +14252,14 @@ def demo_measurement(cfg):
             ],
         }
     return data
+
+
+def _selftest_src(obj):
+    """取源码用于 selftest 结构断言；冻结 exe 无 .py 源码时返回空串（跳过源码断言）。"""
+    try:
+        return inspect.getsource(obj)
+    except (OSError, TypeError):
+        return ""
 
 
 def run_selftest():
@@ -19275,11 +19334,199 @@ def run_selftest():
     assert len(_asr_starts) == 2 and \
         _asr_lines[_asr_starts[1] - 3:_asr_starts[1]] == ["", "", ""], \
         "ASR8603 频段节间须间隔 3 空行"
+    # 数据合并：TemperatureTable 取第二份，TempErr 按第一份温度表折线在第二份
+    # 温度表读数处插值（超出范围末段外推）后加第二份 TempErr
+    _mg1 = temp_comp.generate_temp_comp_text(
+        temp_comp.default_template_text(),
+        {"B1": {"temp_table": _tbl, "temp_err": _errs},
+         "B3": {"temp_table": [835, 875] + [900] * 11,
+                "temp_err": [40, 68] + [10] * 11}},
+        ["B1", "B3"])
+    _mg2 = temp_comp.generate_temp_comp_text(
+        temp_comp.default_template_text(),
+        {"B1": {"temp_table": [900, 880] + [800] * 11,
+                "temp_err": [1, -2] + [3] * 11},
+         "B3": {"temp_table": [999, 888] + [800] * 11,
+                "temp_err": [5, -5] + [3] * 11}},
+        ["B1", "B3"])
+    _mg_out, _mg_info = temp_comp.merge_temp_comp_texts(_mg1, _mg2)
+    assert _mg_info["fields"] == 6, _mg_info
+    assert _mg_info["table_from_second"] == ["B1", "B3"], _mg_info
+    assert _mg_info["table_interp"] == ["B1", "B3"], _mg_info
+    assert _mg_info["table_fallback"] == [], _mg_info
+    assert _mg_info["table_max_diff"] == {"B1": 133, "B3": 164}, _mg_info
+    assert "B1TemperatureTable = {900,880,800,800,800,800,800,800,800,800,800,800,800}" in _mg_out
+    assert "B3TemperatureTable = {999,888,800,800,800,800,800,800,800,800,800,800,800}" in _mg_out
+    assert "B1TempErr_H = {166,130,23,23,23,23,23,23,23,23,23,23,23}" in _mg_out
+    assert "B1TempErr_M = {166,130,23,23,23,23,23,23,23,23,23,23,23}" in _mg_out
+    assert "B3TempErr_H = {-215,33,18,18,18,18,18,18,18,18,18,18,18}" in _mg_out
+    assert "B3TemperatureCompNum={13}" in _mg_out
+    assert "BCommonTemperatureCompNum={7}" in _mg_out
+    assert "B1TemperatureCompFlag={Y}" in _mg_out and "B3TemperatureCompFlag={Y}" in _mg_out
+    assert "B1TemperatureTable = {983," not in _mg_out
+    # 曲线对齐的数值校验：T1=100/200/300,E1=0/100/200；T2=150/250/350,E2=10/10/10
+    # → 150 处 50+10、250 处 150+10、350 处外推 250+10
+    _cv1 = temp_comp.generate_temp_comp_text(
+        temp_comp.default_template_text(),
+        {"B1": {"temp_table": [100, 200, 300], "temp_err": [0, 100, 200]}},
+        ["B1"])
+    _cv2 = temp_comp.generate_temp_comp_text(
+        temp_comp.default_template_text(),
+        {"B1": {"temp_table": [150, 250, 350], "temp_err": [10, 10, 10]}},
+        ["B1"])
+    _cv_out, _cv_info = temp_comp.merge_temp_comp_texts(_cv1, _cv2)
+    assert "B1TempErr_H = {60,160,260}" in _cv_out, _cv_out
+    assert "B1TemperatureTable = {150,250,350}" in _cv_out
+    assert _cv_info["table_max_diff"] == {"B1": 50}, _cv_info
+    # 第一份温度表非单调 → 退回按下标相加并保持第一份温度表（记入 table_fallback）
+    _nm1 = temp_comp.generate_temp_comp_text(
+        temp_comp.default_template_text(),
+        {"B1": {"temp_table": [900, 950, 880], "temp_err": [10, 20, 30]}},
+        ["B1"])
+    _nm2 = temp_comp.generate_temp_comp_text(
+        temp_comp.default_template_text(),
+        {"B1": {"temp_table": [901, 951, 881], "temp_err": [1, 2, 3]}},
+        ["B1"])
+    _nm_out, _nm_info = temp_comp.merge_temp_comp_texts(_nm1, _nm2)
+    assert _nm_info["table_from_second"] == [], _nm_info
+    assert _nm_info["table_fallback"] and "B1" in _nm_info["table_fallback"][0], _nm_info
+    assert "B1TempErr_H = {11,22,33}" in _nm_out, _nm_out
+    assert "B1TemperatureTable = {900,950,880}" in _nm_out
+    # 第二份只含第一份的部分频段（仅 B1）：B1 合并并按第二份温度表，
+    # B3 保持第一份原值（含温度表）并记入 only_first
+    _mg_part2 = temp_comp.generate_temp_comp_text(
+        temp_comp.default_template_text(),
+        {"B1": {"temp_table": [900, 880] + [800] * 11,
+                "temp_err": [1, -2] + [3] * 11}},
+        ["B1"])
+    _mgp_out, _mgp_info = temp_comp.merge_temp_comp_texts(_mg1, _mg_part2)
+    assert _mgp_info["fields"] == 3, _mgp_info
+    assert _mgp_info["table_from_second"] == ["B1"], _mgp_info
+    assert "B1TempErr_H = {166,130,23,23,23,23,23,23,23,23,23,23,23}" in _mgp_out
+    assert "B1TemperatureTable = {900,880,800,800,800,800,800,800,800,800,800,800,800}" in _mgp_out
+    assert "B3TempErr_H = {40,68,10,10,10,10,10,10,10,10,10,10,10}" in _mgp_out
+    assert "B3TemperatureTable = {835,875,900,900,900,900,900,900,900,900,900,900,900}" in _mgp_out
+    assert _mgp_info["only_first"] == ["B3TempErr_H", "B3TempErr_M", "B3TempErr_L"], _mgp_info
+    assert _mgp_info["only_second"] == [], _mgp_info
+    # 不同频段之间点数可以不同，只要对应频段点数一致即可合并
+    _mg_v1 = temp_comp.generate_temp_comp_text(
+        temp_comp.default_template_text(),
+        {"B1": {"temp_table": [900, 880] + [800] * 11,
+                "temp_err": [1, -2] + [3] * 11},
+         "B3": {"temp_table": [900, 880], "temp_err": [40, 68]}},
+        ["B1", "B3"])
+    _mg_v2 = temp_comp.generate_temp_comp_text(
+        temp_comp.default_template_text(),
+        {"B1": {"temp_table": [900, 880] + [800] * 11,
+                "temp_err": [5, 5] + [1] * 11},
+         "B3": {"temp_table": [900, 880], "temp_err": [-1, 2]}},
+        ["B1", "B3"])
+    _mgv_out, _mgv_info = temp_comp.merge_temp_comp_texts(_mg_v1, _mg_v2)
+    assert _mgv_info["fields"] == 6, _mgv_info
+    assert "B1TempErr_H = {6,3,4,4,4,4,4,4,4,4,4,4,4}" in _mgv_out
+    assert "B3TempErr_H = {39,70}" in _mgv_out
+    assert "B3TemperatureCompNum={2}" in _mgv_out
+    # 对应频段 TemperatureCompNum 个数不一致必须拒绝合并（不同频段间不一致不拒绝）
+    _mg_bad2 = temp_comp.generate_temp_comp_text(
+        temp_comp.default_template_text(),
+        {"B1": {"temp_table": [900, 880], "temp_err": [1, 2]},
+         "B3": {"temp_table": [900, 880], "temp_err": [3, 4]}},
+        ["B1", "B3"])
+    try:
+        temp_comp.merge_temp_comp_texts(_mg1, _mg_bad2)
+        assert False
+    except ValueError as _e:
+        assert "TemperatureCompNum" in str(_e) and "B1" in str(_e) and \
+            "第一份=13" in str(_e) and "第二份=2" in str(_e), str(_e)
+    # 仅某一对应频段点数不一致（B1 一致、B3 不一致）：只报 B3，不报 B1
+    _mg_bad3 = temp_comp.generate_temp_comp_text(
+        temp_comp.default_template_text(),
+        {"B1": {"temp_table": [900, 880] + [800] * 11,
+                "temp_err": [1] * 13},
+         "B3": {"temp_table": [900, 880], "temp_err": [3, 4]}},
+        ["B1", "B3"])
+    try:
+        temp_comp.merge_temp_comp_texts(_mg1, _mg_bad3)
+        assert False
+    except ValueError as _e:
+        assert "B3 第一份=13，第二份=2" in str(_e), str(_e)
+        assert "B1" not in str(_e), str(_e)
+    # 同名数组长度不一致须报错（不静默截断）
+    _mg_bad = _mg2.replace("TempErr_H = {1,-2,3,3,3,3,3,3,3,3,3,3,3}",
+                           "TempErr_H = {1,-2}")
+    try:
+        temp_comp.merge_temp_comp_texts(_mg1, _mg_bad)
+        assert False
+    except ValueError:
+        pass
+    # ASR8603 格式合并：TemperatureTable 取第二份，TempErr 按温度表曲线插值对齐相加
+    _asr_m1 = temp_comp.generate_temp_comp_text(
+        _asr_tpl,
+        {"B1": {"temp_table": [990, 980, 970],
+                "channels": {"低": [120, 60, 10], "中": [100, 50, 0],
+                             "高": [80, 40, -10]}}},
+        ["B1", "B3"])
+    _asr_m2 = temp_comp.generate_temp_comp_text(
+        _asr_tpl,
+        {"B1": {"temp_table": [991, 981, 971],
+                "channels": {"低": [1, 2, 3], "中": [4, 5, 6],
+                             "高": [7, 8, 9]}}},
+        ["B1", "B3"])
+    _amg, _ainfo = temp_comp.merge_temp_comp_texts(_asr_m1, _asr_m2)
+    assert _ainfo["fields"] == 9, _ainfo
+    assert _ainfo["table_from_second"] == ["B1"], _ainfo
+    assert _ainfo["table_max_diff"] == {"B1": 1}, _ainfo
+    assert "TempErr_H_freq1 = {127,68,18}" in _amg
+    assert "TempErr_M_freq2 = {109,60,11}" in _amg
+    assert "TempErr_L_freq3 = {91,52,4}" in _amg
+    assert "TemperatureTable = {991,981,971}" in _amg
+    assert "TemperatureTable = {990,980,970}" not in _amg
+    # ASR8603 第二份仅含部分频段（仅 B1）：按「[LTE_Bx] 节 + 字段」对齐，B1 相加、
+    # B3 保持第一份原值；同名 TempErr_H_freq1 在不同节之间不得互相覆盖串扰
+    def _asr_sec(band):
+        body = "".join("TempErr_%s_freq%d = {0,0,0}\n" % (p, f)
+                       for f in (1, 2, 3) for p in ("H", "M", "L"))
+        return ("[LTE_%s]\nTemperatureCompFlag = { N }\nTemperatureCompNum = { 3 }\n"
+                "TemperatureTable = {990,980,970}\nFrequencyCompNum = { 3 }\n"
+                "FrequencyTable = {18050, 18300, 18550}\n" % band) + body + "\n"
+
+    _asr_tpl2 = ("[TemperatureCompStart]\nTempUpdatedPeriod=100\n\n"
+                 + _asr_sec("B1") + _asr_sec("B3"))
+    _asr_p1 = temp_comp.generate_temp_comp_text(
+        _asr_tpl2,
+        {"B1": {"temp_table": [990, 980, 970],
+                "channels": {"低": [120, 60, 10], "中": [100, 50, 0],
+                             "高": [80, 40, -10]}},
+         "B3": {"temp_table": [991, 981, 971],
+                "channels": {"低": [220, 160, 110], "中": [200, 150, 100],
+                             "高": [180, 140, 90]}}},
+        ["B1", "B3"])
+    _asr_p2 = temp_comp.generate_temp_comp_text(
+        _asr_tpl2,
+        {"B1": {"temp_table": [991, 981, 971],
+                "channels": {"低": [1, 2, 3], "中": [4, 5, 6], "高": [7, 8, 9]}}},
+        ["B1"])
+    _pmg, _pinfo = temp_comp.merge_temp_comp_texts(_asr_p1, _asr_p2)
+    assert _pinfo["fields"] == 9, _pinfo
+    assert len(_pinfo["only_first"]) == 9 and \
+        all(x.startswith("B3:") for x in _pinfo["only_first"]), _pinfo
+    assert _pinfo["only_second"] == [], _pinfo
+    _pb1 = _pmg[_pmg.find("[LTE_B1]"):_pmg.find("[LTE_B3]")]
+    _pb3 = _pmg[_pmg.find("[LTE_B3]"):]
+    assert "TempErr_H_freq1 = {127,68,18}" in _pb1 and \
+        "TempErr_L_freq3 = {91,52,4}" in _pb1, _pb1
+    assert "TempErr_H_freq1 = {220,160,110}" in _pb3 and \
+        "TempErr_H_freq1 = {127,68,18}" not in _pb3, _pb3
+    assert hasattr(App, "_temp_comp_merge_files")
+    _mg_ui_src = _selftest_src(App._build_ui)
+    assert not _mg_ui_src or "数据合并" in _mg_ui_src
     # 耗时统计：log + 温补 CSV 有，温补 txt 不写
     import tempfile, csv as _csv, queue as _queue, types as _types
-    _el = _elapsed_summary(4813.0, 91, [(-30.0, 166.0), (85.0, 136.0)])
-    assert "总耗时 1h20m13s" in _el and "平均 52.9 秒/组合" in _el and \
-        "-30℃ 2m46s" in _el, _el
+    _el = _elapsed_summary(4813.0, 91, [(-30.0, 1000.0, 200.0),
+                                         (85.0, 3500.0, 113.0)])
+    assert "总耗时 1h20m13s" in _el and "平均 52.9 秒/组合" in _el \
+        and "升/降温到位 1h15m" in _el and "测试 5m13s" in _el \
+        and "-30℃ 到位16m40s+测试3m20s" in _el, _el
     _td = tempfile.mkdtemp(prefix="tc_elapsed_")
     _tc_job = {"out_txt": os.path.join(_td, "a.txt"),
                "out_csv": os.path.join(_td, "a.csv"),
@@ -19293,12 +19540,22 @@ def run_selftest():
         [{"target_t": -30, "pv_t": -30.0, "band": "B1", "bw": "B100",
           "earfcn": 300, "slot_label": "中", "power": 20.68,
           "temp_table": 669, "temp_err": 132, "ts": "2026-12-30T14:02:34"}],
-        partial=True, elapsed_sec=4813.0, pt_times=[(-30.0, 166.0)])
+        partial=True, elapsed_sec=4813.0, pt_times=[(-30.0, 100.0, 66.0)])
     assert "耗时统计" not in open(_tc_job["out_txt"], encoding="utf-8").read()
     _tc_csv_rows = list(_csv.reader(
         open(_tc_job["out_csv"], encoding="utf-8-sig", newline="")))
-    assert _tc_csv_rows[-1][0] == "汇总" and \
-        "总耗时 1h20m13s" in _tc_csv_rows[-1][-1]
+    # 汇总改为表尾纵向分行（A 列标签/B 列值），且分「升/降温到位」「测试」两阶段
+    _tc_sum_i = [i for i, r in enumerate(_tc_csv_rows) if r and r[0] == "汇总"]
+    assert _tc_sum_i, _tc_csv_rows[-6:]
+    _tc_sum = _tc_csv_rows[_tc_sum_i[0]:]
+    assert _tc_sum[1][0] == "总耗时" and "1h20m13s" in _tc_sum[1][1], _tc_sum
+    assert _tc_sum[2][0] == "升/降温到位耗时" and "1m40s" in _tc_sum[2][1], _tc_sum
+    assert _tc_sum[3][0] == "测试耗时" and "1m06s" in _tc_sum[3][1], _tc_sum
+    assert _tc_sum[4] == ["记录数", "1 条"], _tc_sum
+    assert _tc_sum[5] == ["平均耗时", "4813.0 秒/组合"], _tc_sum
+    assert _tc_sum[6] == ["各温度点耗时"], _tc_sum
+    assert _tc_sum[7] == ["温度点", "升/降温到位", "测试"], _tc_sum
+    assert _tc_sum[8] == ["-30℃", "1m40s", "1m06s"], _tc_sum
     assert any("耗时统计" in x for x in _tc_logs)
     _b3s = _asr_out[_asr_out.find("[LTE_B3]"):]
     assert "TemperatureCompFlag = { Y }" in _b3s
@@ -19334,9 +19591,10 @@ def run_selftest():
         assert hasattr(App, _m), _m
     assert not hasattr(App, "_refresh_tc_live_settings")
     assert not hasattr(App, "_tc_live_show") and not hasattr(App, "_tc_live_hide")
-    _ui_src_tc = inspect.getsource(App._build_ui)
-    assert "tc_live_settings_var" not in _ui_src_tc
-    assert "tc_live_frame" not in _ui_src_tc and "温补设置与进度" not in _ui_src_tc
+    _ui_src_tc = _selftest_src(App._build_ui)
+    if _ui_src_tc:
+        assert "tc_live_settings_var" not in _ui_src_tc
+        assert "tc_live_frame" not in _ui_src_tc and "温补设置与进度" not in _ui_src_tc
     # 温补行沿用原 LTE 固定前 4 列(Band/BW/Channel/Frequency)，其后追加温补参数
     _tc_grid = tc_row_to_grid(
         {"target_t": 32, "pv_t": 32.1, "band": "B1", "bw": "10MHz",
@@ -19345,35 +19603,50 @@ def run_selftest():
          "note": ""}, 22.0)
     assert len(_tc_grid) == 4 + len(TC_APPEND_COLS) == 10
     assert _tc_grid[:4] == ["B1", "10MHz", 300, "2140.0"], _tc_grid[:4]
-    assert _tc_grid[6] == "21.66" and _tc_grid[4] == 32 \
-        and _tc_grid[8] == 0 and _tc_grid[9] == 22.0, _tc_grid
+    # 末尾 4 列顺序：目标功率(dBm)、Power(dBm)、TempErr、TemperatureTable
+    assert _tc_grid[4] == 32 and _tc_grid[5] == 32.1 \
+        and _tc_grid[6] == 22.0 and _tc_grid[7] == "21.66" \
+        and _tc_grid[8] == 0 and _tc_grid[9] == 838, _tc_grid
     # 功率读数统一 2 位小数（含浮点噪声与 CSV 字符串导入）
     _tc_grid2 = tc_row_to_grid({"band": "B5", "bw": "10MHz", "earfcn": 2525,
                                 "Power(dBm)": "21.664"})
-    assert _tc_grid2[6] == "21.66", _tc_grid2
+    assert _tc_grid2[7] == "21.66", _tc_grid2
     for _hidden in ("信道位置(低/中/高)", "时间", "备注"):
         assert _hidden not in TC_APPEND_COLS, _hidden
-    _tc_src = inspect.getsource(App._temp_comp_worker)
-    assert "tc_status" in _tc_src and "tc_row" in _tc_src
-    assert "set_temperature(target_t, verify=True)" in _tc_src \
-        and "read_setpoint()" in _tc_src
-    assert "tc_result_show" in _tc_src and "tc_result_row" in _tc_src
-    assert "切回首个频段" in _tc_src
-    assert "_PORT_PROBE_LOCK.acquire" in inspect.getsource(App._connect_chamber)
-    assert "direction=_direction" in _tc_src
-    assert "ch.stop()" not in _tc_src and "ch.close()" not in _tc_src
-    assert "温箱保持运行" in _tc_src
-    # 频段/信道切换复用原 LTE 规则：统一热切 try_fast_retune，不直调 retune_cell
-    assert "retune_cell(" not in _tc_src and "_temp_comp_switch_cell(" in _tc_src
-    _sw_src = inspect.getsource(App._temp_comp_switch_cell)
-    assert "try_fast_retune(" in _sw_src and "duplex_change" in _sw_src \
-        and "ensure_registered(" in _sw_src and "self.cell_actual = last_cell" in _sw_src
-    _start_src = inspect.getsource(App._start_tc_job)
-    assert "self.tc_dialog.withdraw()" in _start_src
-    _ui_src = inspect.getsource(App._build_ui)
-    assert "self.res_frame" in _ui_src and "tc_result_status_label" in _ui_src
-    assert "try_fast_retune(" in inspect.getsource(App._temp_comp_switch_cell) \
-        and "self._wait_ue_ready(cfg)" in _tc_src
+    _tc_src = _selftest_src(App._temp_comp_worker)
+    _ch_src = _selftest_src(App._connect_chamber)
+    if _tc_src:
+        assert "tc_status" in _tc_src and "tc_row" in _tc_src
+        # 每个组合测试时实时回读温箱实测温度写入 pv_t（不沿用温度点到位值）
+        assert "每个组合测试时" in _tc_src and '"pv_t": _pv_meas' in _tc_src
+        assert "set_temperature(target_t, verify=True)" in _tc_src \
+            and "read_setpoint()" in _tc_src
+        assert "tc_result_show" in _tc_src and "tc_result_row" in _tc_src
+        assert "切回首个频段" in _tc_src
+        assert "direction=_direction" in _tc_src
+        assert "ch.stop()" not in _tc_src and "ch.close()" not in _tc_src
+        assert "温箱保持运行" in _tc_src
+        # 频段/信道切换复用原 LTE 规则：统一热切 try_fast_retune，不直调 retune_cell
+        assert "retune_cell(" not in _tc_src and "_temp_comp_switch_cell(" in _tc_src
+        # 关闭窗口时保存已完成部分：worker 暴露实时数据、关闭入口落盘 partial
+        assert "self._tc_live = {" in _tc_src and "_tc_closed_partial" in _tc_src
+    _cls_src = _selftest_src(App._on_close)
+    if _cls_src:
+        assert "_save_tc_partial_on_close" in _cls_src
+    if _ch_src:
+        assert "_PORT_PROBE_LOCK.acquire" in _ch_src
+    _sw_src = _selftest_src(App._temp_comp_switch_cell)
+    if _sw_src:
+        assert "try_fast_retune(" in _sw_src and "duplex_change" in _sw_src \
+            and "ensure_registered(" in _sw_src and "self.cell_actual = last_cell" in _sw_src
+        assert "try_fast_retune(" in _sw_src \
+            and (not _tc_src or "self._wait_ue_ready(cfg)" in _tc_src)
+    _start_src = _selftest_src(App._start_tc_job)
+    if _start_src:
+        assert "self.tc_dialog.withdraw()" in _start_src
+    _ui_src = _selftest_src(App._build_ui)
+    if _ui_src:
+        assert "self.res_frame" in _ui_src and "tc_result_status_label" in _ui_src
     # 温补断点续测：复用 state/checkpoint.json（kind=temp_comp）、回退中断温度点、重算 measured
     for _m in ("_start_tc_job", "_save_tc_checkpoint", "_confirm_tc_resume",
                "_auto_resume_tc_check", "_offer_tc_resume",
@@ -20143,8 +20416,8 @@ TC_RESULT_COLS = ("温度点(℃)", "温箱实测(℃)", "频段", "带宽", "�
                   "TempErr", "目标功率(dBm)", "时间", "备注")
 # 温补显示时：原 LTE 结果表固定前 4 列(Band/BW/Channel/Frequency)完全不动，
 # 仅在其后追加这些温补参数列，界面所见即 result 所存。
-TC_APPEND_COLS = ("温度点(℃)", "温箱实测(℃)", "Power(dBm)",
-                  "TemperatureTable", "TempErr", "目标功率(dBm)")
+TC_APPEND_COLS = ("温度点(℃)", "温箱实测(℃)", "目标功率(dBm)",
+                  "Power(dBm)", "TempErr", "TemperatureTable")
 
 
 def tc_row_to_grid(rec, target_dbm=None):
@@ -20175,11 +20448,11 @@ def tc_row_to_grid(rec, target_dbm=None):
     return [_band, _bw, _earfcn, _freq,
             _pick("target_t", "温度点(℃)"),
             _pick("pv_t", "温箱实测(℃)"),
-            _pw,
-            _pick("temp_table", "TemperatureTable"),
-            _pick("temp_err", "TempErr"),
             (target_dbm if target_dbm is not None
-             else _pick("target_dbm", "目标功率(dBm)"))]
+             else _pick("target_dbm", "目标功率(dBm)")),
+            _pw,
+            _pick("temp_err", "TempErr"),
+            _pick("temp_table", "TemperatureTable")]
 # 消息队列单轮最多处理多少条：日志爆量（一个组合几百行）时若无上限，
 # 主线程会被 _poll_queue 长时间占住 → 窗口假死、按钮点不动。
 # 剩余消息在 10ms 后的下一轮继续（队列空时回到 80ms 常规节奏）。
@@ -20208,6 +20481,100 @@ def _close_tk_window(win):
     try:
         if win.winfo_exists():
             win.destroy()
+    except Exception:
+        pass
+
+
+# ===== Windows 文件拖入（原生 WM_DROPFILES，不依赖第三方库） =====
+_FILE_DROP_HOOKS = []
+
+
+def _enable_file_drop(widget, callback):
+    """让 Tk 控件接受从资源管理器拖入的文件，callback(paths) 在主线程回调。
+
+    只支持 Windows：给控件 HWND 调用 DragAcceptFiles + 子类化 WndProc 拦截
+    WM_DROPFILES。返回 hook（用于 _disable_file_drop）；其它平台返回 None。
+    """
+    if os.name != "nt":
+        return None
+    try:
+        import ctypes
+        from ctypes import wintypes
+        user32 = ctypes.windll.user32
+        shell32 = ctypes.windll.shell32
+        hwnd = int(widget.winfo_id())
+        WM_DROPFILES = 0x0233
+        GWLP_WNDPROC = -4
+        WNDPROC = ctypes.WINFUNCTYPE(
+            ctypes.c_ssize_t, wintypes.HWND, wintypes.UINT,
+            wintypes.WPARAM, wintypes.LPARAM)
+        try:
+            set_wnd = user32.SetWindowLongPtrW
+        except AttributeError:
+            set_wnd = user32.SetWindowLongW
+        set_wnd.argtypes = [wintypes.HWND, ctypes.c_int, ctypes.c_void_p]
+        set_wnd.restype = ctypes.c_void_p
+        call_wnd = user32.CallWindowProcW
+        call_wnd.argtypes = [ctypes.c_void_p, wintypes.HWND, wintypes.UINT,
+                             wintypes.WPARAM, wintypes.LPARAM]
+        call_wnd.restype = ctypes.c_ssize_t
+        shell32.DragAcceptFiles.argtypes = [wintypes.HWND, wintypes.BOOL]
+        shell32.DragAcceptFiles.restype = None
+        shell32.DragQueryFileW.argtypes = [
+            wintypes.HANDLE, wintypes.UINT, wintypes.LPWSTR, wintypes.UINT]
+        shell32.DragQueryFileW.restype = wintypes.UINT
+        shell32.DragFinish.argtypes = [wintypes.HANDLE]
+        shell32.DragFinish.restype = None
+
+        def _proc(h, msg, wp, lp):
+            if msg == WM_DROPFILES:
+                paths = []
+                try:
+                    hdrop = ctypes.c_void_p(int(wp))
+                    num = shell32.DragQueryFileW(hdrop, 0xFFFFFFFF, None, 0)
+                    for i in range(int(num or 0)):
+                        buf = ctypes.create_unicode_buffer(32768)
+                        if shell32.DragQueryFileW(hdrop, i, buf, 32768):
+                            paths.append(buf.value)
+                    shell32.DragFinish(hdrop)
+                except Exception:
+                    pass
+                if paths:
+                    try:
+                        widget.after(0, lambda ps=tuple(paths): callback(list(ps)))
+                    except Exception:
+                        pass
+                return 0
+            return call_wnd(_old_proc[0], h, msg, wp, lp)
+
+        _proc_cb = WNDPROC(_proc)
+        _old_proc = [None]
+        old = set_wnd(hwnd, GWLP_WNDPROC,
+                      ctypes.cast(_proc_cb, ctypes.c_void_p).value)
+        _old_proc[0] = old
+        shell32.DragAcceptFiles(hwnd, True)
+        hook = {"hwnd": hwnd, "proc": _proc_cb, "old": old,
+                "set_wnd": set_wnd, "widget": widget}
+        _FILE_DROP_HOOKS.append(hook)
+        return hook
+    except Exception:
+        return None
+
+
+def _disable_file_drop(hook):
+    """卸载 _enable_file_drop 安装的 WndProc 钩子（控件销毁前调用）。"""
+    if not hook:
+        return
+    try:
+        import ctypes
+        hwnd = hook.get("hwnd")
+        if hwnd and ctypes.windll.user32.IsWindow(hwnd):
+            hook["set_wnd"](hwnd, -4, ctypes.c_void_p(hook.get("old") or 0))
+    except Exception:
+        pass
+    try:
+        if hook in _FILE_DROP_HOOKS:
+            _FILE_DROP_HOOKS.remove(hook)
     except Exception:
         pass
 
@@ -20414,6 +20781,8 @@ class App(tk.Tk):
         self.tc_dialog = None                # 温补设置弹框（独立 Toplevel）
         self._tc_resume_st = None            # 温补断点续测的断点快照
         self._tc_active = None               # 正在进行的温补任务（AT 口换口时同步）
+        self._tc_live = None                 # 温补进行中的实时数据（关闭时落盘 partial 用）
+        self._tc_closed_partial = False      # 关闭窗口时已保存 partial，避免工作线程重复写
         # LTE 温补面板参数
         self.tc_high_var = V("temp_comp_high")
         self.tc_low_var = V("temp_comp_low")
@@ -21260,6 +21629,57 @@ class App(tk.Tk):
                    self.tc_channel_mode_var):
             _v.trace_add("write", lambda *_a: self._update_tc_preview())
         self._update_tc_preview()
+        # 数据合并区（直接内嵌在温补设置弹框里，不再单独弹框）：
+        # 两个输入框支持直接拖入单个 txt（一次只能拖一个）或点【选择文件】选取，
+        # 点【合并】生成新文件
+        merge_panel = ttk.LabelFrame(
+            tc_dlg, text="数据合并（TemperatureTable 取第二份，TempErr 按温度表曲线插值对齐后相加）",
+            padding=(8, 4))
+        merge_panel.pack(fill="x", padx=6, pady=(2, 2))
+        merge_panel.columnconfigure(1, weight=1)
+        self._tc_merge_vars = {
+            "first": tk.StringVar(value=getattr(self, "_tc_merge_last_first", "")),
+            "second": tk.StringVar(value=getattr(self, "_tc_merge_last_second", "")),
+        }
+        self._tc_merge_result_var = tk.StringVar(value="")
+        self._tc_merge_entries = {}
+        self._tc_merge_drop_hooks = []
+        for _mi, (_mk, _ml) in enumerate((("first", "第一份(基线):"),
+                                          ("second", "第二份(叠加):"))):
+            ttk.Label(merge_panel, text=_ml).grid(
+                row=_mi, column=0, sticky="w", pady=2)
+            _ment = ttk.Entry(merge_panel,
+                              textvariable=self._tc_merge_vars[_mk],
+                              width=56, state="readonly")
+            _ment.grid(row=_mi, column=1, sticky="ew", padx=(4, 6), pady=2)
+            ttk.Button(merge_panel, text="选择文件", width=10,
+                       style="Bar.TButton",
+                       command=lambda k=_mk: self._choose_tc_merge_file(k)).grid(
+                row=_mi, column=2, sticky="w", pady=2)
+            self._tc_merge_entries[_mk] = _ment
+            # 支持把 txt 拖到该输入框（只接受单个文件，多文件拖入会提示拒绝）
+            _hk = _enable_file_drop(
+                _ment, lambda paths, k=_mk: self._tc_merge_on_drop(k, paths))
+            if _hk:
+                self._tc_merge_drop_hooks.append(_hk)
+        _merge_row = ttk.Frame(merge_panel)
+        _merge_row.grid(row=2, column=0, columnspan=3, sticky="ew", pady=(2, 0))
+        self._tc_merge_result_label = ttk.Label(
+            _merge_row, textvariable=self._tc_merge_result_var,
+            foreground="#1565c0", wraplength=560, justify="left")
+        self._tc_merge_result_label.pack(side="left", fill="x", expand=True)
+        self._tc_merge_btn = ttk.Button(
+            _merge_row, text="合并", width=10, style="Bar.TButton",
+            command=self._temp_comp_merge_files)
+        self._tc_merge_btn.pack(side="right")
+        _attach_tip(self._tc_merge_btn,
+                    "合并两份温补结果 txt（第一份为基线补偿，第二份为残余偏差）：\n"
+                    "TemperatureTable 取第二份（补偿已生效后的实际读数区间）；\n"
+                    "仅 TempErr_H/M/L（ASR8603 为 *_freq1~3）相加：先把第一份\n"
+                    "TempErr 按温度表做成曲线，在第二份表读数处插值（超出末端外推）\n"
+                    "再加第二份 TempErr，其余参数保持第一份不变；\n"
+                    "第二份可只含部分频段，未包含的频段保持第一份原值；\n"
+                    "合并前校验对应频段 TemperatureCompNum 个数，不一致则拒绝合并")
         # 弹框底部操作行：开始温补 / 关闭（关闭仅隐藏弹框，参数保留）
         tc_btn_row = ttk.Frame(tc_dlg)
         tc_btn_row.pack(fill="x", padx=6, pady=(2, 6))
@@ -21282,20 +21702,26 @@ class App(tk.Tk):
 
         # ===== 结果区（Frame+Label 网格：每个单元格独立 Label，FAIL 单元格单独标红） =====
         # 用 Frame+Label 代替 Treeview：Treeview 只支持行级 tag 无法实现单元格级标红。
-        self.res_frame = ttk.LabelFrame(root, text="测试结果",
-                             padding=(6, 2))
+        self.res_frame = ttk.LabelFrame(root, padding=(6, 2))
+        # 标题行用 labelwidget（「测试结果」+ 过程状态）：各制式/温补的状态提示
+        # 统一显示在标题右侧（红框位置），不再占用结果表底部一行，也不挤压数据行。
+        self._res_title_bar = ttk.Frame(self.res_frame)
+        try:
+            ttk.Label(self._res_title_bar, text="测试结果",
+                      style="TLabelframe.Label").pack(side="left")
+        except Exception:
+            ttk.Label(self._res_title_bar, text="测试结果").pack(side="left")
+        self.tc_live_progress_var = tk.StringVar(value="")
+        self.tc_result_status_label = ttk.Label(
+            self._res_title_bar, textvariable=self.tc_live_progress_var,
+            foreground="#1565c0", justify="left", anchor="w")
+        self.res_frame.configure(labelwidget=self._res_title_bar)
         # 不再 expand：结果表高度固定为 6 行，窗口高度随之收紧
         self.res_frame.pack(fill="x")
         # 耗时统计原本单独占一行（空文本时留下红框所示空白），现改为写入状态栏，
         # 结果区不再预留该行。保留对象以兼容 _show_result 的 config 调用。
         self.elapsed_label = ttk.Label(self.res_frame, text="",
                                        foreground="#4a9eda")
-        # 温补过程状态（如「[温箱] 温度到位，保温等待 60.0s 后开始测试」）
-        # 直接显示在「测试结果」区顶部，与逐点实测数据同处一屏；非温补时空闲不占位。
-        self.tc_live_progress_var = tk.StringVar(value="")
-        self.tc_result_status_label = ttk.Label(
-            self.res_frame, textvariable=self.tc_live_progress_var,
-            foreground="#1565c0", justify="left", anchor="w")
         self._build_result_grid(self.cfg_loaded)
         # 温补入口在顶部制式栏【温补设置】，逐点实测/进度直接显示在上方「测试结果」区，
         # log 仍在测试结果最下方；主界面不再额外占用温补按钮栏高度。
@@ -23685,6 +24111,140 @@ class App(tk.Tk):
         if path:
             self.tc_template_var.set(path)
 
+    def _tc_merge_on_drop(self, which, paths):
+        """输入框收到拖入文件：只接受单个文件，填入对应栏（不接收同时拖多个）。"""
+        _ps = []
+        for _p in paths or []:
+            _s = str(_p or "").strip().strip('"')
+            if _s:
+                _ps.append(_s)
+        if not _ps:
+            return
+        vs = getattr(self, "_tc_merge_vars", None) or {}
+        var = vs.get(which)
+        if var is None:
+            return
+        _rv = getattr(self, "_tc_merge_result_var", None)
+        if len(_ps) > 1:
+            if _rv is not None:
+                _rv.set("⚠️ 一次只能拖入一个文件，请分别拖入第一份/第二份输入框")
+            return
+        var.set(_ps[0])
+        if _rv is not None:
+            _rv.set("")
+
+    def _choose_tc_merge_file(self, which):
+        """点【选择文件】为第一/第二份选择温补 txt。"""
+        vs = getattr(self, "_tc_merge_vars", None) or {}
+        var = vs.get(which)
+        if var is None:
+            return
+        cur = str(var.get() or "").strip().strip('"')
+        base = (os.path.dirname(cur)
+                if cur and os.path.isdir(os.path.dirname(cur))
+                else (RESULT_DIR if os.path.isdir(RESULT_DIR) else APP_DIR))
+        parent = getattr(self, "tc_dialog", None) or self
+        f = filedialog.askopenfilename(
+            parent=parent,
+            title=("选择第一份温补 txt（基线：提供 TempErr 曲线）"
+                   if which == "first" else
+                   "选择第二份温补 txt（TemperatureTable 取它，TempErr 叠加到第一份）"),
+            initialdir=base,
+            initialfile=os.path.basename(cur) if cur else "",
+            filetypes=[("温补文件", "*.txt"), ("所有文件", "*.*")])
+        if f:
+            var.set(f)
+            _rv = getattr(self, "_tc_merge_result_var", None)
+            if _rv is not None:
+                _rv.set("")
+
+    def _temp_comp_merge_files(self, f1=None, f2=None):
+        """合并两份温补结果 txt：TemperatureTable 取第二份，TempErr 按温度表
+        曲线插值对齐相加（第一份 TempErr 折线在第二份温度表读数处插值后加
+        第二份 TempErr）；输出文件保存到所选文件（第一份）所在目录下。
+
+        无参数调用（温补设置弹框内【合并】按钮）：从两个输入框读取路径；
+        也可传入 f1/f2 供程序调用。合并失败时把原因写入弹框结果行、日志和提示。
+        """
+        if getattr(self, "busy", False):
+            messagebox.showwarning("测量中", "测量进行中不能合并温补数据，请先暂停或停止。")
+            return
+        vs = getattr(self, "_tc_merge_vars", None)
+        if f1 is None or f2 is None:
+            if vs is None:
+                self.log("[温补] ⚠️ 数据合并失败：未找到合并输入框")
+                return
+            if f1 is None:
+                f1 = str(vs["first"].get() or "").strip().strip('"')
+            if f2 is None:
+                f2 = str(vs["second"].get() or "").strip().strip('"')
+        _rv = getattr(self, "_tc_merge_result_var", None)
+
+        def _fail(msg):
+            self.log("[温补] ⚠️ 数据合并失败：%s" % msg)
+            if _rv is not None:
+                _rv.set("⚠️ " + msg)
+            self.msg_queue.put(("auto_notice", (
+                "数据合并失败", "%s\n\n第一份：%s\n第二份：%s" % (msg, f1, f2))))
+
+        if not f1 or not f2:
+            _fail("请先通过拖入或【选择文件】填好两份温补 txt")
+            return
+        for _lbl, _f in (("第一份", f1), ("第二份", f2)):
+            if not os.path.isfile(_f):
+                _fail("%s文件不存在：%s" % (_lbl, _f))
+                return
+        try:
+            t1, _ = temp_comp._load_text(f1)
+            t2, _ = temp_comp._load_text(f2)
+            merged, info = temp_comp.merge_temp_comp_texts(t1, t2)
+            # 输出与所选文件同目录（以第一份所在目录为准）
+            out_dir = os.path.dirname(os.path.abspath(f1)) or RESULT_DIR
+            os.makedirs(out_dir, exist_ok=True)
+            stamp = datetime.datetime.now().strftime("%Y%m%d_%H%M%S")
+            out = os.path.join(out_dir, "TempComp_merge_%s.txt" % stamp)
+            _n = 1
+            while os.path.exists(out):
+                _n += 1
+                out = os.path.join(
+                    out_dir, "TempComp_merge_%s_%d.txt" % (stamp, _n))
+            with open(out, "w", encoding="utf-8", newline="") as f:
+                f.write(merged)
+        except Exception as e:
+            _fail(str(e))
+            return
+        self._tc_merge_last_first = f1
+        self._tc_merge_last_second = f2
+        _tsec = info.get("table_from_second") or []
+        _tdiff = info.get("table_max_diff") or {}
+        _tfb = info.get("table_fallback") or []
+        _difftxt = "、".join("%s=%d" % (b, _tdiff[b])
+                            for b in _tsec if b in _tdiff) or "0"
+        self.log("[温补] 数据合并完成：%s + %s -> %s（合并 %d 个 TempErr 数组；"
+                 "TemperatureTable 取第二份 %d 个频段，TempErr 按温度表曲线插值对齐相加，"
+                 "两份温度表最大差：%s counts）"
+                 % (f1, f2, out, info["fields"], len(_tsec), _difftxt))
+        if _tfb:
+            self.log("[温补] 以下频段退回按下标直接相加（温度表保持第一份）：%s"
+                     % ", ".join(_tfb))
+        if info.get("only_first"):
+            self.log("[温补] 仅第一份有、未合并的字段（保持原值）：%s"
+                     % ", ".join(info["only_first"]))
+        if info.get("only_second"):
+            self.log("[温补] 仅第二份有、已忽略的字段：%s"
+                     % ", ".join(info["only_second"]))
+        _of = info.get("only_first") or []
+        _note = ("\n未涉及、保持第一份的字段 %d 项（明细见日志）" % len(_of)) if _of else ""
+        if _tfb:
+            _note += "\n退回下标相加的频段：%s" % "、".join(_tfb)
+        if _rv is not None:
+            _rv.set("✅ 已生成：%s" % out)
+        self.msg_queue.put(("auto_notice", (
+            "数据合并完成",
+            "已合并 %d 个 TempErr 数组（TemperatureTable 取第二份，"
+            "TempErr 按温度表曲线插值对齐相加）\n输出：%s%s"
+            % (info["fields"], out, _note))))
+
     def _apply_tc_dialog_rat(self):
         """按当前制式设置温补弹框标题与【开始温补】可用状态。
 
@@ -23766,7 +24326,7 @@ class App(tk.Tk):
         self._tc_live_progress("")
 
     def _tc_live_progress(self, text):
-        """主线程安全更新「测试结果」区顶部的温补状态行（工作线程走 msg_queue）。"""
+        """主线程安全更新「测试结果」标题行右侧的状态（各制式/温补共用）。"""
         text = str(text or "")
         var = getattr(self, "tc_live_progress_var", None)
         if var is not None:
@@ -23774,14 +24334,12 @@ class App(tk.Tk):
         lbl = getattr(self, "tc_result_status_label", None)
         if lbl is not None:
             show = bool(text.strip())
-            mapped = lbl.winfo_ismapped()
-            if show and not mapped:
-                # res_frame 内四象限表用 grid 布局（row0~2），状态行放 row3 同用 grid，
-                # 不能混用 pack（Tk 会报 cannot use geometry manager pack inside ...）
-                lbl.grid(row=3, column=0, columnspan=3, sticky="ew", pady=(2, 0))
+            packed = bool(lbl.winfo_manager())
+            if show and not packed:
+                lbl.pack(side="left", padx=(14, 0), anchor="w")
                 self._fit_window_height()
-            elif not show and mapped:
-                lbl.grid_remove()
+            elif not show and packed:
+                lbl.pack_forget()
                 self._fit_window_height()
 
     def _tc_live_append(self, text):
@@ -23833,10 +24391,11 @@ class App(tk.Tk):
             self._tc_result_enter_mode(path, clear=True)
             _imported = 0
             for row in rows[1:]:
-                # 跳过尾部空行与「汇总」耗时统计行
-                if not row or not str(row[0]).strip() or \
-                        str(row[0]).strip() == "汇总":
+                # 跳过空行；表尾「汇总」耗时统计块从「汇总」行起全部忽略
+                if not row or not str(row[0]).strip():
                     continue
+                if str(row[0]).strip() == "汇总":
+                    break
                 vals = tc_row_to_grid(dict(zip(TC_RESULT_COLS, row)))
                 self._append_result_row(vals, [False] * len(vals))
                 _imported += 1
@@ -24866,6 +25425,8 @@ class App(tk.Tk):
         self._temp_comp_autostart = True
         self._temp_comp_job = (cfg, tc)
         self._tc_active = tc
+        self._tc_live = None
+        self._tc_closed_partial = False
         self._tc_resume_st = resume_st
         self._tc_ckpt_written = 0
         _tag = "温补续测" if resume_st else "温补"
@@ -25013,7 +25574,9 @@ class App(tk.Tk):
                                 tc["target_dbm"], r.get("ts"), r.get("note", "")])
                 if _summary:
                     w.writerow([])
-                    w.writerow(["汇总"] + [""] * 10 + [_summary])
+                    for _row in _elapsed_csv_rows(
+                            elapsed_sec, len(records), pt_times):
+                        w.writerow(_row)
             self.log("[温补] 已生成功率-温度对应记录：%s" % tc["out_csv"])
         except Exception as e:
             self.log("[温补] ⚠️ CSV 记录生成失败：%s" % e)
@@ -25132,7 +25695,7 @@ class App(tk.Tk):
                 _tc_push("tc_status", text)
         ch = None
         tc_start = time.time()          # 温补全流程起点（含温箱到位/保温/测量）
-        pt_times = []                   # [(温度点, 该点耗时秒), ...]
+        pt_times = []                   # [(温度点, 升/降温到位秒, 测试秒), ...]
         # band_key -> {"temp_table":[...], "channels": {"低":[...],"中":[...],"高":[...]}}
         measured = {}
         records = []
@@ -25161,6 +25724,11 @@ class App(tk.Tk):
                                       start_ti + 1, n_pts)))
             for _r in _prior:
                 _tc_push("tc_result_row", (_r, tc["target_dbm"]))
+        # 关闭窗口时主线程据此把已完成部分落盘（partial TXT/CSV），不必等跑完
+        self._tc_live = {
+            "tc": tc, "measured": measured, "records": records,
+            "pt_times": pt_times, "tc_start": tc_start,
+        }
         try:
             set_rat("LTE")
             ch = self._connect_chamber(log)
@@ -25225,6 +25793,9 @@ class App(tk.Tk):
                     log=_tc_log, direction=_direction)
                 if not ok:
                     raise RuntimeError(reason)
+                # 耗时分两阶段：设温→到位为「升/降温到位」，到位→测完为「测试」
+                _pt_wait = time.time() - pt_t0
+                _pt_meas_t0 = time.time()
                 _st = "温补 %d/%d 温度 %.1f℃ 已到位（实测 %.1f℃），开始测频段" % (
                     ti + 1, n_pts, target_t, pv if pv is not None else target_t)
                 self._set_status(_st)
@@ -25271,6 +25842,12 @@ class App(tk.Tk):
                                        band=band, bw=bw, earfcn=earfcn,
                                        context="hotswitch" if retuned else "")
                         power = at(d.get("mod_avg") or [], 17)
+                        # 每个组合测试时实时回读温箱实测温度：同一温度点内温箱可能
+                        # 仍有缓慢漂移或过冲回落，不同 band 测试时刻的实际温度不同，
+                        # 不能沿用温度点到位时的 pv；读取失败回退到位实测值
+                        _pv_meas = ch.read_temperature()
+                        if _pv_meas is None:
+                            _pv_meas = pv
                         # 读模组温度表值：at*rftemp=1 -> *RFTEMP:0,1004
                         # AT 口可能在初始化/探测期间被自动换口（例如配置口 COM46
                         # 被占用而改用 COM45），每次按最新生效口查询，不锁死启动值。
@@ -25281,7 +25858,7 @@ class App(tk.Tk):
                         terr = (temp_comp.temp_err_from_power(power, tc["target_dbm"])
                                 if power is not None else None)
                         rec = {
-                            "target_t": target_t, "pv_t": pv, "band": band_label(band),
+                            "target_t": target_t, "pv_t": _pv_meas, "band": band_label(band),
                             "bw": bw_label(bw), "earfcn": earfcn,
                             "key": key, "slot_label": pos,
                             "power": ("%.2f" % power) if power is not None else None,
@@ -25307,7 +25884,7 @@ class App(tk.Tk):
                         _line = ("[%d/%d] T=%.1f℃(实测%s) %s/%s/CH%s/%s信道 "
                                  "Power=%s dBm TemperatureTable=%s TempErr=%s"
                                  % (done, n_pts * n_combos, target_t,
-                                    "%.1f℃" % pv if pv is not None else "?",
+                                    "%.1f℃" % _pv_meas if _pv_meas is not None else "?",
                                     band_label(band), bw_label(bw), earfcn, pos,
                                     ("%.2f" % power) if power is not None else "INV",
                                     temp_table if temp_table is not None else "INV",
@@ -25327,11 +25904,6 @@ class App(tk.Tk):
                     for _pos in {it[3] for it in items}:
                         if len(_entry["channels"].get(_pos, [])) < len(_entry["temp_table"]):
                             _entry["channels"].setdefault(_pos, []).append(0)
-                _pt_secs = time.time() - pt_t0
-                pt_times.append((target_t, _pt_secs))
-                log("[温补] 温度点 %d/%d（%.1f℃）耗时 %s（%.1f 秒，%d 组合，平均 %.1f 秒/组合）"
-                    % (ti + 1, n_pts, target_t, _fmt_elapsed(_pt_secs),
-                       _pt_secs, n_combos, _pt_secs / max(n_combos, 1)))
                 # 本温度点所有频段测完、且还有后续温度点：先把小区切回第一个测试频段，
                 # 再让温箱升降温。retune + band_settle 与升降温重叠，到位后可直接测首组；
                 # 且 DUT 在温度过渡期驻留同一频段，各温度点首组热状态更一致。
@@ -25356,6 +25928,15 @@ class App(tk.Tk):
                                 _raise_if_stopped()
                                 time.sleep(min(0.5, tc["band_settle"] -
                                                (time.time() - t0)))
+                _pt_test = time.time() - _pt_meas_t0
+                _pt_secs = _pt_wait + _pt_test
+                pt_times.append((target_t, _pt_wait, _pt_test))
+                log("[温补] 温度点 %d/%d（%.1f℃）耗时 %s：升/降温到位 %s"
+                    "（%.1f 秒）+ 测试 %s（%.1f 秒，%d 组合，平均 %.1f 秒/组合）"
+                    % (ti + 1, n_pts, target_t, _fmt_elapsed(_pt_secs),
+                       _fmt_elapsed(_pt_wait), _pt_wait,
+                       _fmt_elapsed(_pt_test), _pt_test,
+                       n_combos, _pt_test / max(n_combos, 1)))
             self._temp_comp_write_files(tc, measured, records, partial=False,
                                         elapsed_sec=time.time() - tc_start,
                                         pt_times=pt_times)
@@ -25368,9 +25949,10 @@ class App(tk.Tk):
             _tc_push("tc_row", "=== " + _st + " ===")
         except RunStopped:
             log("[温补] 用户中止，保存已完成 %d 条功率-温度记录" % len(records))
-            self._temp_comp_write_files(tc, measured, records, partial=True,
-                                        elapsed_sec=time.time() - tc_start,
-                                        pt_times=pt_times)
+            if not getattr(self, "_tc_closed_partial", False):
+                self._temp_comp_write_files(tc, measured, records, partial=True,
+                                            elapsed_sec=time.time() - tc_start,
+                                            pt_times=pt_times)
             self._set_status("温补已中止（部分数据 + 断点已保存）")
             _tc_push("tc_status", "温补已中止（部分数据与断点已保存，温箱保持当前温度运行；"
                                   "重启工具或再点【开始温补】可续测）")
@@ -25381,7 +25963,7 @@ class App(tk.Tk):
             self._set_status("温补失败：%s" % e)
             _tc_push("tc_status", "温补失败：%s" % e)
             _tc_push("tc_row", "=== 温补失败：%s ===" % e)
-            if records:
+            if records and not getattr(self, "_tc_closed_partial", False):
                 self._temp_comp_write_files(tc, measured, records, partial=True,
                                             elapsed_sec=time.time() - tc_start,
                                             pt_times=pt_times)
@@ -25392,6 +25974,8 @@ class App(tk.Tk):
                 log("[温补] 温箱保持运行，停留设定温度 %.1f℃（未停止/未断开）"
                     % tc["points"][-1])
             self._tc_active = None
+            if getattr(self, "_tc_live", None) is not None:
+                self._tc_live = None
             self.busy = False
             self._set_busy(False)
 
@@ -29796,8 +30380,53 @@ class App(tk.Tk):
         except Exception:
             pass
 
+    def _save_tc_partial_on_close(self):
+        """温补进行中关闭窗口：把已完成记录落盘为 partial TXT/CSV（断点保留）。
+
+        工作线程在测量循环里持续追加 records/measured，这里做快照后调用
+        `_temp_comp_write_files(partial=True)`；无已完成记录时不生成文件。
+        """
+        live = getattr(self, "_tc_live", None)
+        if not isinstance(live, dict) or getattr(self, "_tc_closed_partial", False):
+            return False
+        tc = live.get("tc") or {}
+        if not tc.get("out_txt") or not tc.get("out_csv"):
+            return False
+        try:
+            import copy
+            records = list(live.get("records") or [])
+            if not records:
+                return False
+            measured = copy.deepcopy(live.get("measured") or {})
+            pt_times = list(live.get("pt_times") or [])
+            _t0 = live.get("tc_start") or time.time()
+            elapsed = max(0.0, time.time() - float(_t0))
+        except Exception as exc:
+            self.log("[温补断点] 关闭时读取实时数据失败：%s" % exc)
+            return False
+        self._tc_closed_partial = True
+        try:
+            self._temp_comp_write_files(tc, measured, records, partial=True,
+                                        elapsed_sec=elapsed, pt_times=pt_times)
+        except Exception as exc:
+            self.log("[温补断点] 关闭时保存部分结果失败：%s" % exc)
+            self._tc_closed_partial = False
+            return False
+        self.log("[温补断点] 关闭时已保存部分结果：%d 条记录 → %s"
+                 % (len(records), tc.get("out_txt")))
+        return True
+
     def _on_close(self):
         if self.busy:
+            # 温补中关闭：先把已完成记录写成 partial TXT/CSV（断点已在每组合落盘），
+            # 这样不必等全部温度点跑完也能看到已完成部分的结果。
+            try:
+                self._save_tc_partial_on_close()
+            except Exception as exc:
+                try:
+                    self.log("[温补断点] 关闭时保存部分结果异常：%s" % exc)
+                except Exception:
+                    pass
             # 直接关窗口是唯一的中止方式：断点已在每个组合结束时落盘。
             # 这里再补一份带「灵敏度Chart」的 *_recovered.xlsx，保证关掉后马上能看
             # 完成部分的曲线（不必等下次启动、也不必手工读断点）。
