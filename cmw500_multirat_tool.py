@@ -46,6 +46,7 @@ import atexit
 import ctypes
 import datetime
 import hashlib
+import inspect
 import json
 import math
 import os
@@ -65,6 +66,16 @@ try:
     import rat_drivers
 except ImportError:                      # 打包场景：驱动与主脚本同目录
     rat_drivers = None
+
+try:
+    import chamber_driver
+except ImportError:
+    chamber_driver = None
+
+try:
+    import temp_comp
+except ImportError:
+    temp_comp = None
 
 # 制式驱动：None = LTE 原路径（行为与归档的 legacy_lte 版 LTE 工具一致），
 # 其余由 rat_drivers.profile_for() 返回 WcdmaProfile / GsmProfile。
@@ -1681,16 +1692,44 @@ _CHANNEL_TABLE_SOURCE = ""
 _LTE_TABLE_SOURCE = ""
 
 
-def _hml_from_range(dl, bw_mhz):
+def _paired_dl_n_max(dl, ul):
+    """非对称 FDD 的 DL 有效上限：只取有配对 UL 的那部分 DL 信道。
+
+    TS 36.101 表 5.7.3-1：上下行基准点分别为 n_offs，配对关系
+    UL = ul.n_offs + (DL - dl.n_offs)。正常 FDD 上下行带宽相同，DL 全段都有
+    配对 UL；B66/B70 是例外（2026-12-16 193825.log 踩坑）：
+      B66 DL 66436~67335（2110~2200，90MHz），UL 131972~132671（1710~1780，
+          70MHz），双工间隔 400MHz → 仅 DL≤67135（2180MHz）有配对 UL，
+          2180~2200 是 CA 专用下行，单独建 FDD 小区时 UE 无上行可发。
+      B70 DL 68336~68585（25MHz），UL 132972~133121（15MHz），上限 68485。
+    返回 min(DL 全段上限, dl.n_offs + UL 跨度-1)；无 ul 或对称频段不改变范围。
+    """
+    try:
+        hi = int(dl["n_max"])
+        if not ul:
+            return hi
+        _ul_span = int(ul["n_max"]) - int(ul["n_offs"])
+        if _ul_span < 0:
+            return hi
+        return min(hi, int(dl["n_offs"]) + _ul_span)
+    except (KeyError, TypeError, ValueError):
+        try:
+            return int(dl["n_max"])
+        except (KeyError, TypeError, ValueError):
+            return 0
+
+
+def _hml_from_range(dl, bw_mhz, ul=None):
     """按 TS 36.101 5.7.3 计算 DL 低/中/高 EARFCN（信道须整条落在频段内）。
 
     B*5 = (B/2)/0.1MHz，即信道中心须离频段边界至少半个带宽，
-    保证整条信道落在工作频段内。
+    保证整条信道落在工作频段内；右边界同时按配对 UL 上限裁剪（B66/B70）。
     """
     try:
         offs = int(round(float(bw_mhz) * 5))
+        hi_lim = _paired_dl_n_max(dl, ul)
         lo = max(int(dl["n_offs"]) + offs, int(dl["n_min"]))
-        hi = min(int(dl["n_max"]) - offs + 1, int(dl["n_max"]))
+        hi = min(hi_lim - offs + 1, hi_lim)
     except (KeyError, TypeError, ValueError):
         return None
     if lo > hi:
@@ -1704,12 +1743,13 @@ def _table_from_bands_json(path):
         data = json.load(f)
     table = {}
     for num, rec in data.items():
-        dl = (rec.get("earfcn") or {}).get("dl")
+        _ef = rec.get("earfcn") or {}
+        dl = _ef.get("dl")
         if not dl:
             continue
         chans = {}
         for mhz in (rec.get("bandwidths_mhz") or []):
-            h = _hml_from_range(dl, mhz)
+            h = _hml_from_range(dl, mhz, _ef.get("ul"))
             if h:
                 chans[bw_code(mhz)] = h
         if chans:
@@ -1724,8 +1764,31 @@ def _table_from_snapshot(path):
     table = {}
     for band, rec in (data.get("bands") or {}).items():
         chans = rec.get("channels") or {}
-        table[band] = {bw: (int(h["low"]), int(h["mid"]), int(h["high"]))
-                       for bw, h in chans.items()}
+        # 非对称 FDD（B66/B70）快照也按配对 UL 上限裁剪：快照没有 ul 节点，
+        # 用 f_ul_high-f_ul_low+0.1MHz 还原 UL 信道跨度。bands.json 缺失时
+        # 不能回退到 2180~2200 这类只有 CA 下行、UE 无上行可发的信道。
+        hi_lim = None
+        try:
+            _ful_lo, _ful_hi = float(rec["f_ul_low"]), float(rec["f_ul_high"])
+            hi_lim = (int(rec["n_offs"])
+                      + int(round((_ful_hi + 0.1 - _ful_lo) * 10)) - 1)
+        except (KeyError, TypeError, ValueError):
+            pass
+        out = {}
+        for bw, h in chans.items():
+            try:
+                lo, mid, hi = int(h["low"]), int(h["mid"]), int(h["high"])
+                if hi_lim is not None:
+                    _offs = int(round(float(BW_TO_MHZ.get(bw, 0)) * 5))
+                    _hi = min(hi, hi_lim - _offs + 1)
+                    if _hi < hi:
+                        hi = _hi
+                        mid = (lo + hi) // 2
+                if lo <= hi:
+                    out[bw] = (lo, mid, hi)
+            except (KeyError, TypeError, ValueError):
+                continue
+        table[band] = out
     return table
 
 
@@ -2116,12 +2179,14 @@ def all_band_channels(band, bw=None):
     if mhz is None:
         return []
     rec = _bands_json().get(str(_band_num(band))) or {}
-    dl = (rec.get("earfcn") or {}).get("dl") or {}
+    _ef = rec.get("earfcn") or {}
+    dl = _ef.get("dl") or {}
     lo = hi = None
     try:
         offs = int(round(float(mhz) * 5))   # B/2 对应的 EARFCN 数（每信道 100kHz）
+        hi_lim = _paired_dl_n_max(dl, _ef.get("ul"))
         lo = max(int(dl["n_offs"]) + offs, int(dl["n_min"]))
-        hi = min(int(dl["n_max"]) - offs + 1, int(dl["n_max"]))
+        hi = min(hi_lim - offs + 1, hi_lim)
     except (KeyError, TypeError, ValueError):
         pass
     if lo is None or hi is None or lo > hi:
@@ -2313,17 +2378,18 @@ def ensure_default_mid_channel_ranges(pairs, ranges):
     channel_ranges 是 LTE/WCDMA/GSM 共用的字典。旧的 `if not ranges` 判断
     会导致：先在任一制式（如 WCDMA）用过自定义后，切到 GSM/LTE 时字典非空，
     默认组合就不再预置——用户反馈「GSM/LTE 自定义信道也要默认中信道」即此。
-    改为只看当前勾选的 (频段,带宽) 是否已设范围：当前组合一个都没设时才补，
-    且只补到当前 pairs，其它制式已设范围原样保留。
+    2026-12-17 再修全局短路：旧的 `has_any`（当前 pairs 有任意一对已设就整体
+    return）会让残留的 OB1/B050、B100 屏蔽掉其它 LTE 频段（OB3/OB5/.../OB41）
+    的默认中信道补齐 → 这些频段回退三信道（用户反馈「LTE 勾自定义仍测三信道」）。
+    改为逐对判断：只给缺失范围的 pair 补中信道，已设的 pair 原样保留。
     """
-    out = dict(ranges or {})
-    has_any = any(w in (out.get(b) or {}) for b, w in (pairs or []))
-    if has_any:
-        return out
-    for b, ws in default_mid_channel_ranges(pairs).items():
-        cur = dict(out.get(b) or {})
+    out = {b: dict(ws) for b, ws in (ranges or {}).items()
+           if isinstance(ws, dict)}
+    missing = [(b, w) for b, w in (pairs or [])
+               if not (out.get(b) or {}).get(w)]
+    for b, ws in default_mid_channel_ranges(missing).items():
+        cur = out.setdefault(b, {})
         cur.update(ws)
-        out[b] = cur
     return out
 
 
@@ -3555,6 +3621,27 @@ CONFIG_DEFAULTS = {
     #   always  = 保持旧行为（每个组合都采 Pmax/Pmin 两档电流）
     #   off     = 运行期完全不采（仍保留开跑前那一次待机快照）
     "psu_read_mode": "tx_only",
+    # ---- 温箱（高低温试验箱）控制：类似电源控制，独立程控开关 ----
+    "chamber_model": "ESPEC SH/SU",   # ESPEC SH/SU(SH-242 串口ASCII) / TH1200 / Vostch VT4002 / TestEquity 115 / hengbang
+    "chamber_enable": False,     # 勾选才连接/控制温箱（普通测量不受影响）
+    "chamber_link": "串口",       # 串口 / LAN（RS-485/232 转网口透传）
+    "chamber_port": "COM3",      # 串口号（link=串口）或 IP[:端口]（link=LAN）
+    "chamber_baud": "9600",       # SH-242 面板 RS-232C 生效值 9600 8N1
+    "chamber_addr": "1",         # Modbus 站号 / ESPEC 地址（1~16）
+    "chamber_tcp_port": "4001",
+    "chamber_setpoint": "25",    # 独立控温目标温度（℃，不跑温补时手动设温用）
+    # ---- LTE 温补（LTE Temperature compensation on Crane platform page5-9）----
+    "temp_comp_high": "85",      # 终止高温 ℃（低→高升温，高温为末点）
+    "temp_comp_low": "-40",      # 起始低温 ℃
+    "temp_comp_step": "10",      # 温度步进 ℃（从低温每步 +step，末步不足则补到高温）
+    "temp_comp_settle": "300",   # 温度到位后保温等待秒数
+    "temp_comp_band_settle": "30",  # 切换频段后等待秒数
+    "temp_comp_tol": "1.0",      # 判定温度到位的容差 ℃
+    "temp_comp_reach_timeout": "3600",  # 单温度点到位最长等待秒数
+    "temp_comp_target_dbm": "22",  # full RB 目标功率（PPT page7：23dBm part RB → 22dBm full RB）
+    "temp_comp_template": "",    # 温补模板 txt 路径（空=内置默认模板）
+    "temp_comp_at_cmd": "at*rftemp=1",  # 读取 TemperatureTable 的 AT 指令
+    "temp_comp_channel_mode": "mid",  # 温补信道：mid=仅中信道(H=M=L同值) / hlm=低/中/高三信道(ASR8603 freq1/2/3)
     # 断点续测（state\checkpoint.json）：每测完一个组合就落一次断点，
     # 工具启动时若发现未完成断点且配置一致 → 弹窗让用户选
     # 「继续续测 / 从头重新测 / 稍后再说」，**不再倒计时自动开跑**。
@@ -3699,8 +3786,8 @@ CONFIG_DEFAULTS = {
     #   band_bw = 默认。按 (频段,带宽) 分组，每组内 TX 全跑完再 RX（中断时已完成
     #             组有完整 TX+RX）。组间切换自带 retune 重配 RMC，不会 Overdriven。
     #   global  = 兼容旧行为：全部组合 TX 跑完 → 全部组合 RX（中断时已测 band
-    #             无 RX 数据）。需要时可在配置里显式写 global 切回。
-    # 仅 phase_split=1 且 LTE 时生效；不在界面显示，改 config.json 即可。
+    #             无 RX 数据）。某些仪表在 band_bw 下 15/20MHz 邻道 INV 时切此模式规避。
+    # 仅 phase_split=1 且 LTE 时生效；2026-12-17 起由界面「按频段带宽分段」复选框驱动。
     "phase_granularity": "band_bw",
     # 切信道重同步/测量重试（手册 p.1681：切信道使连接进入 Signaling in Progress，
     # UE 需重新同步才可能被调度上行发射）。仅走配置默认值，不在界面显示。
@@ -3752,6 +3839,10 @@ CONFIG_DEFAULTS = {
     "at_auto_recover": "1",
     # CFUN=1 后等待 UE 回网的最长秒数（超时回退重建小区；ASR cat.1 实测 5~20s）
     "at_recover_wait": "60",
+    # 恒定 ON（从未出现 SIGN 附着迹象）超过此秒数即提前判负回退重建，
+    # 不必等满 at_recover_wait。正常恢复纯 ON 会先持续 14~17s 再转 SIGN，
+    # 故默认 30s（下限 10s、上限 at_recover_wait），出现附着迹象即清零计时。
+    "at_recover_flat_on_s": "30",
     # 切到 TDD 频段前下发的模组 AT 序列（多条用 ; 分隔，留空=不下发）。
     # ASR cat.1：AT*BAND=5 表示让 UE 工作在 LTE 模式；不发时模组可能停留在
     # 上一次制式，TDD 小区 ON,ADJ 后一直 PSW=ON 注册不上（2026-11-30 17:18
@@ -4061,6 +4152,97 @@ def resume_fingerprint(cfg):
     }
     raw = json.dumps(parts, ensure_ascii=False, sort_keys=True)
     return hashlib.sha1(raw.encode("utf-8")).hexdigest()
+
+
+def temp_comp_fingerprint(tc):
+    """温补断点指纹：只覆盖「一变就必须从头测」的温补参数。
+
+    AT 口 / 温箱串口在自动探测时可能换口，不纳入指纹；温箱型号/波特率/地址
+    与温度点、步进、保温、容差、目标功率、信道模式、频段组合、模板任一不同，
+    已测数据就与新口径不可比，必须从头跑。
+    """
+    keys = ("points", "step", "settle", "band_settle", "tol",
+            "reach_timeout", "target_dbm", "template", "at_cmd",
+            "channel_mode", "bands", "checked_keys", "channel_freqs",
+            "chamber_model", "chamber_baud", "chamber_addr")
+    parts = {k: tc.get(k) for k in keys}
+    raw = json.dumps(parts, ensure_ascii=False, sort_keys=True, default=str)
+    return hashlib.sha1(raw.encode("utf-8")).hexdigest()
+
+
+def tc_complete_temp_points(tc, records):
+    """温补断点里「已完整测完的温度点」集合（每温度点应测 len(bands) 条）。"""
+    n = len(tc.get("bands") or [])
+    if n <= 0:
+        return set()
+    counts = {}
+    for r in records or []:
+        t = r.get("target_t")
+        counts[t] = int(counts.get(t) or 0) + 1
+    return {t for t, c in counts.items() if c == n}
+
+
+def tc_rewind_last_temp_point(tc, records):
+    """温补断点回退：丢弃中断温度点的半截记录，整点重测。
+
+    与常规测量「异常关闭回退最后信道」同源：温箱物理温度在进程重启后无法
+    从断点恢复，续测必须重新设温到位；回退最后一个不完整温度点，可保证
+    measured 数组与 records 严格对齐，避免半截指标混进温补文件。
+    返回 (保留记录, 回退条数, 起始温度点索引)。
+    """
+    pts = list(tc.get("points") or [])
+    recs = list(records or [])
+    if not pts or not (tc.get("bands") or []):
+        return [], 0, 0
+    complete = tc_complete_temp_points(tc, recs)
+    last_ok = -1
+    for i, t in enumerate(pts):
+        if t in complete:
+            last_ok = i
+    keep_pts = set(pts[:last_ok + 1])
+    keep = [r for r in recs if r.get("target_t") in keep_pts]
+    return keep, len(recs) - len(keep), last_ok + 1
+
+
+def tc_rebuild_measured(tc, records):
+    """从完整的历史断点记录重建 measured（与正常 worker 累积结构完全一致）。"""
+    measured = {}
+    by_band = {}
+    for band, bw, earfcn, key, pos in (tc.get("bands") or []):
+        by_band.setdefault(key, []).append((band, bw, earfcn, pos))
+    by_t = {}
+    for r in records or []:
+        by_t.setdefault(r.get("target_t"), []).append(r)
+    for t in (tc.get("points") or []):
+        rows = by_t.get(t) or []
+        if not rows:
+            continue
+        idx = {(r.get("earfcn"), r.get("slot_label")): r for r in rows}
+        for key, items in by_band.items():
+            entry = measured.setdefault(
+                key, {"temp_table": [],
+                      "channels": {"低": [], "中": [], "高": []}})
+            band_temp = None
+            pos_seen = set()
+            for band, bw, earfcn, pos in items:
+                r = idx.get((earfcn, pos))
+                if not r:
+                    continue
+                pos_seen.add(pos)
+                tt, terr = r.get("temp_table"), r.get("temp_err")
+                if tt in (None, "") or terr in (None, ""):
+                    continue
+                try:
+                    if band_temp is None:
+                        band_temp = int(tt)
+                    entry["channels"].setdefault(pos, []).append(int(terr))
+                except (TypeError, ValueError):
+                    pass
+            entry["temp_table"].append(band_temp if band_temp is not None else 0)
+            for pos in pos_seen:
+                if len(entry["channels"].get(pos, [])) < len(entry["temp_table"]):
+                    entry["channels"].setdefault(pos, []).append(0)
+    return measured
 
 
 def checkpoint_path():
@@ -6155,6 +6337,10 @@ def _raise_if_stopped():
 
 # AT 自动恢复（掉线重注册加速）：与 GUI 手动 AT 发送共用同一把串口锁
 _AT_SER_LOCK = threading.Lock()
+# AT 口与温箱串口的后台探测共用一把锁：两个探测线程若同时枚举并打开同一批 COM，
+# Windows 串口独占会让彼此报 PermissionError 13「被占用/打不开」，误判成
+# 「已被其它程序占用」（2026-12-28 现场 200ms/350ms 启动两线程并发所致）。
+_PORT_PROBE_LOCK = threading.Lock()
 AT_PORT_BAUD = 115200
 
 # --- AT 口熔断 ---------------------------------------------------------------
@@ -6305,17 +6491,28 @@ def is_download_port(desc):
 
 
 def _at_rank_key(item):
-    """AT 口优先级：modem device > modem/asr 关键词 > 其它 > 下载口。"""
+    """AT 口优先级：明确 AT Port > modem device > modem/asr 关键词 > 次级/其它 > 下载口。
+
+    2026-12-29 现场：Quectel 模组同时枚举 "Quectel USB AT Port (COM46)" 与
+    "Quectel USB Modem #6 (COM45)"，两者都能回 AT OK。旧版把它们都归同一级、
+    按 COM 号排序 → 先探 COM45（拨号口的 #6 次级口）就选中，真正 AT 口 COM46 被漏掉。
+    现在明确带 "at port"/"at interface"/"usb at" 的口最高优先，带 "#N"/"Modem N"
+    编号的次级拨号口降权，保证自动探测一次就落到真 AT 口。
+    """
     dev, desc = item
     d = str(desc or "").lower()
     if is_download_port(d):
-        return (3, dev)          # 下载口排最后，有真 modem 口时优先真口
-    secondary = bool(re.search(r"device\s*[\(\[]?\s*[2-9]", d))
-    if "modem device" in d and not secondary:
+        return (4, dev)          # 下载口排最后，有真 modem 口时优先真口
+    # 明确标注 AT 的口（Quectel USB AT Port / AT Interface / USB AT）最优先
+    if re.search(r"\bat\s*(port|interface)\b|usb\s+at\b|\bat\b.*\bport\b", d):
         return (0, dev)
-    if any(k in d for k in ("modem", "asr", "at ", "at-")):
+    secondary = bool(re.search(r"device\s*[\(\[]?\s*[2-9]|"
+                               r"modem\s*#?\s*[2-9]|#\s*[2-9]", d))
+    if "modem device" in d and not secondary:
         return (1, dev)
-    return (2, dev)
+    if any(k in d for k in ("modem", "asr", "at ", "at-")):
+        return (2, dev) if not secondary else (3, dev)
+    return (3, dev)
 
 
 def rank_at_ports(ports, prefer=""):
@@ -6391,16 +6588,21 @@ def _probe_one_at_port(dev, timeout=AT_PROBE_TIMEOUT, fail_sink=None):
             pass
 
 
-def probe_at_port(ports=None, prefer="", timeout=AT_PROBE_TIMEOUT, log=None):
+def probe_at_port(ports=None, prefer="", timeout=AT_PROBE_TIMEOUT, log=None,
+                  exclude=None):
     """主动探测能应答 AT 的口，返回 (port, hits)。
 
     hits = [(dev, desc, "OK"/"无回显"/"打开失败"), ...]；
     prefer 排最前：它若不响应，就证明配置已过期，后面的口才有资格顶替。
+    exclude：要跳过的口（如温箱串口），避免与温箱连接抢占同一 COM 口。
     只探前 AT_PROBE_MAX_PORTS 个，避免一屏虚拟口把启动拖到几十秒。
     """
     if not serial:
         return "", []
-    ordered = rank_at_ports(ports or [], prefer=prefer)[:AT_PROBE_MAX_PORTS]
+    ex = {str(x or "").strip().upper()
+          for x in (exclude or []) if str(x or "").strip()}
+    ordered = [(d, desc) for d, desc in rank_at_ports(ports or [], prefer=prefer)
+               if str(d).strip().upper() not in ex][:AT_PROBE_MAX_PORTS]
     hits = []
     for dev, desc in ordered:
         failed = []
@@ -6415,6 +6617,105 @@ def probe_at_port(ports=None, prefer="", timeout=AT_PROBE_TIMEOUT, log=None):
         if ok:
             return dev, hits
     return "", hits
+
+
+def _pick_chamber_hit(ch_ok, prefer=""):
+    """温箱命中多个口时择优：配置口优先，其次 USB 转串口芯片口。"""
+    if not ch_ok:
+        return ""
+    prefer = str(prefer or "").strip().upper()
+
+    def rank(item):
+        dev, desc = item
+        d = str(desc or "").lower()
+        is_pref = 0 if (prefer and str(dev).strip().upper() == prefer) else 1
+        chip = 0 if any(k in d for k in ("pl2303", "prolific", "cp210",
+                                         "ftdi", "ch340", "ch341",
+                                         "usb serial", "usb uart")) else 1
+        return (is_pref, chip, str(dev))
+
+    return sorted(ch_ok, key=rank)[0][0]
+
+
+def cross_probe_ports(ports, at_prefer="", chamber_model="", chamber_baud=None,
+                      chamber_addr=None, chamber_prefer="",
+                      at_timeout=AT_PROBE_TIMEOUT, chamber_timeout=0.45,
+                      exclude=None, log=None):
+    """一次枚举、双协议交叉只读探测，把每个 COM 口按「懂哪种协议」分类归位。
+
+    取代旧的「AT 探测 + 温箱探测两个后台线程互排除」模式：
+    • 先做 AT 探测（配置口优先，发 AT 等 OK）——温箱绝不会回 AT OK；
+    • 再对未命中 AT 的口做温箱只读探测（仅用配置固定波特率，绝不自动切换）
+      ——AT 模组绝不会回合法温度。
+    AT 先于温箱的原因（2026-12-29 回归）：ASR/Quectel 等模组对 DTR 上升沿敏感，
+    _probe_one_at_port 用「DTR/RTS 置位 + 等 1s 唤醒 + 连发 3 条 AT」专门适配；
+    而 ChamberTransport.connect() 也会置 DTR/RTS 并发 MON? 等非 AT 帧，若温箱
+    探测抢先打开 AT 口，会提前触发模组复位、破坏唤醒时序，导致 AT 探测不到。
+    两类按协议天然互斥，不再依赖 config 旧值互相排除，也与板子厂商/描述无关。
+    描述只作同类内择优，config 口优先尊重。全程只读，绝不 start()/设温/改状态。
+
+    返回 dict：names / at_hits [(dev,desc,状态)] / at_port /
+              ch_hits [(dev,desc,ok,temp)] / ch_port
+    """
+    all_ports = list(ports or [])
+    names = [str(d or "").strip() for d, _ in all_ports]
+    # exclude：本工具当前已连接并独占的串口（如温箱连接持有的 COM14）。
+    # 不跳过它就会「自己抢自己」，报 PermissionError 13 / 温箱无响应。
+    ex = {str(x or "").strip().upper()
+          for x in (exclude or []) if str(x or "").strip()}
+    ports = [(d, desc) for d, desc in all_ports
+             if str(d or "").strip().upper() not in ex]
+    # ① AT 探测优先：配置口排最前，保持原 AT 探测的 DTR 唤醒时序不被温箱探测打断
+    at_pool = rank_at_ports(ports, prefer=at_prefer)[:AT_PROBE_MAX_PORTS]
+    at_ok, at_hits = [], []
+    if log:
+        log("[端口] AT 探测开始：%d 口（%s）"
+            % (len(at_pool), "、".join(d for d, _ in at_pool) or "无"))
+    for dev, desc in at_pool:
+        if log:
+            log("[端口] AT 探测 %s ..." % dev)
+        failed = []
+        ok = _probe_one_at_port(dev, timeout=at_timeout, fail_sink=failed)
+        reason = "OK" if ok else ("被占用/打不开" if failed else "无回显")
+        at_hits.append((dev, desc, reason))
+        if ok:
+            at_ok.append((dev, desc))
+        if log:
+            log("[AT] 探测 %s%s → %s%s" % (
+                dev, ("  " + desc) if desc else "",
+                "有回显" if ok else reason,
+                ("（%s）" % failed[0][1][:80]) if failed else ""))
+    at_port = rank_at_ports(at_ok, prefer=at_prefer)[0][0] if at_ok else ""
+    # 上次配置/界面残留的是次级拨号口（如 Quectel USB Modem #6 COM45），
+    # 而真 AT Port（COM46）这次也能回显时，回到真 AT 口；COM46 仍被占用时
+    # 无 rank0 命中，照旧回退到 COM45，不丢回退能力。
+    _rank0 = [it for it in at_ok if _at_rank_key(it)[0] == 0]
+    _prefer_up = str(at_prefer or "").strip().upper()
+    if _rank0 and _prefer_up not in {d.upper() for d, _ in _rank0}:
+        at_port = rank_at_ports(_rank0)[0][0]
+    # ② 温箱探测：只探未命中 AT 的口（协议互斥，天然跳过真 AT 口，不抢口）
+    at_matched = {str(d).strip().upper() for d, _desc in at_ok}
+    ch_pool = [(d, desc) for d, desc in ports
+               if str(d or "").strip().upper() not in at_matched]
+    ch_hits, ch_ok = [], []
+    if chamber_driver is not None and chamber_model:
+        if log:
+            log("[端口] 温箱探测开始：%d 口（%s @%s，超时 %.2fs）"
+                % (len(ch_pool), chamber_model, chamber_baud, chamber_timeout))
+        ch_hits = chamber_driver.probe_chamber_ports(
+            chamber_model, ch_pool, baud=chamber_baud, addr=chamber_addr,
+            timeout=chamber_timeout, log=log)
+        ch_ok = [(d, desc) for d, desc, ok, _t in ch_hits if ok]
+    else:
+        ch_hits = [(d, desc, False, None) for d, desc in ch_pool]
+    ch_port = _pick_chamber_hit(ch_ok, prefer=chamber_prefer)
+    if log:
+        log("[端口分类] 枚举 %d 口%s | AT 口 → %s | 温箱口 → %s（按协议实测各归其位）"
+            % (len(names),
+               ("，跳过已连接 %s" % "/".join(sorted(ex))) if ex else "",
+               at_port or "（未识别）", ch_port or "（未识别）"))
+    return {"names": names, "at_hits": at_hits, "at_port": at_port,
+            "ch_hits": ch_hits, "ch_port": ch_port}
 
 
 def resolved_at_port(cfg, probed_port="", probed_ok=False):
@@ -7428,8 +7729,13 @@ def gsm_connect_flow(cfg, scpi=None, log=None, cold_start=True, tag="[呼叫]",
     return ok, st
 
 
-def at_cfun_recover(port, log=None, settle=2.0):
+def at_cfun_recover(port, log=None, settle=2.0, lock_cmd=""):
     """下发 AT+CFUN=0 → settle → AT+CFUN=1，强制模组重启协议栈重搜网。
+
+    lock_cmd：CFUN=1 收到 OK 后补发的锁网指令（如 AT*BAND=5）。CFUN=0→1
+    会重置协议栈、丢掉初始化时下发的锁网状态，模组退回全制式扫网 → 一直
+    PSW=ON 注册不上（2026-12-17 223631.log 组合13 B2）。在同一次串口会话
+    里补发，与建小区前 at_rat_lock 同口径；失败只记日志不影响 CFUN 结果。
 
     强信号小区已在网侧就绪，CFUN=1 后 UE 全网扫频会立即注册到仪表小区，
     比被动等自主重选快且确定。单条失败不中断（CFUN=0 失败时 CFUN=1 仍可能
@@ -7490,7 +7796,17 @@ def at_cfun_recover(port, log=None, settle=2.0):
         _raise_if_stopped()
         if log:
             log("[AT恢复] %s > AT+CFUN=1（重启协议栈，重搜网注册仪表小区）" % port)
-        return one("AT+CFUN=1", wait=10.0)
+        ok = one("AT+CFUN=1", wait=10.0)
+        # CFUN=0→1 后补发当前制式锁网（LTE=AT*BAND=5）：协议栈重启会丢掉
+        # 建小区前 at_rat_lock 下发的锁网，模组退回全制式盲扫可能停在 PSW=ON。
+        # 复用同一串口会话，逐条发、失败不中断（one 内部只记日志）。
+        if ok and lock_cmd:
+            for _lc in _split_at_cmds(lock_cmd):
+                _raise_if_stopped()
+                if log:
+                    log("[AT恢复] %s > %s（CFUN 后补锁网）" % (port, _lc))
+                one(_lc, wait=8.0)
+        return ok
     except RunStopped:
         # 用户主动暂停/停止 ≠ AT 恢复失败：不能被下面的通用 except 吞成
         # False（否则调用方会当成"AT 没救回来"继续重建小区，白跑 20s）。
@@ -7529,9 +7845,12 @@ def at_recover_ue(scpi, cfg, log=None):
     if log:
         log("[AT恢复] 用 AT 口 %s 强制 UE 重注册（CFUN=0→1，替代被动等待）" % port)
     ok = False
+    # CFUN 后补锁网：用当前制式的锁网串（LTE=AT*BAND=5），与建小区前
+    # at_rat_lock 同口径；at_lock_enable=0 时 rat_at_lock_cmd 返回空串，不补发。
+    _lock = rat_at_lock_cmd(cfg)
     if _AT_SER_LOCK.acquire(timeout=5):
         try:
-            ok = at_cfun_recover(port, log)
+            ok = at_cfun_recover(port, log, lock_cmd=_lock)
         finally:
             _AT_SER_LOCK.release()
     if not ok:
@@ -7543,6 +7862,16 @@ def at_recover_ue(scpi, cfg, log=None):
     except (TypeError, ValueError):
         _w = 60.0
     _w = max(5.0, min(120.0, _w))
+    # 恒定 ON 提前判负：CFUN=1 后 UE 若从头到尾停在纯 ON、从未出现 SIGN
+    # （连扫网附着迹象都没有），说明协议栈没真正重启，死等满窗口无意义
+    # （2026-12-17 223631.log 组合13：恒定 ON 60s + 后续 180s 都没回来）。
+    # 正常恢复纯 ON 会先持续 14~17s 再转 SIGN/ATT/CEST（193825.log），故
+    # 阈值默认 30s（>17s），一旦出现任何附着迹象即清零计时，不误伤正常扫网。
+    try:
+        _flat_on_s = float((cfg or {}).get("at_recover_flat_on_s", 30) or 30)
+    except (TypeError, ValueError):
+        _flat_on_s = 30.0
+    _flat_on_s = max(10.0, min(_flat_on_s, _w))
     # 自定义轮询（替代 wait_for）：除超时外，检测 UE 反复附着失败（SIGN→ON
     # 抖动 ≥3 轮）提前判负回退重建——真机 180539.log 组合 3：CFUN=1 后 UE 在
     # ON/SIGN 间抖动 30s 始终没到 ATT，重建小区反而 9s 恢复，死等只是浪费。
@@ -7550,6 +7879,7 @@ def at_recover_ue(scpi, cfg, log=None):
     st = ""
     _flaps = 0
     _seen_sign = False
+    _flat_since = None   # 当前这段连续纯 ON 的起点；出现附着迹象即 None
     while time.time() < deadline:
         # 等回网最长 60~120s（at_recover_wait）：点【暂停】/【停止】必须能立刻
         # 退出，不必等满整个窗口——否则用户以为按钮失灵又会去强关工具。
@@ -7568,6 +7898,19 @@ def at_recover_ue(scpi, cfg, log=None):
         if conn_ready(st):
             break
         _su = (st or "").strip().upper()
+        # 纯 ON 且从未见过 SIGN：累计连续 ON 时长；一旦出现 SIGN/ATT/CEST
+        # 等附着迹象就把起点清掉，避免把正常 14~17s 的纯 ON 误判为卡死。
+        if _su.startswith("ON") and not _seen_sign:
+            if _flat_since is None:
+                _flat_since = time.time()
+            elif time.time() - _flat_since >= _flat_on_s:
+                if log:
+                    log("[AT恢复] CFUN=1 后恒定 ON %.0fs 无附着迹象（≥%.0fs 阈值），"
+                        "判定协议栈未重启 → 提前放弃等待 → 回退重建小区"
+                        % (time.time() - _flat_since, _flat_on_s))
+                break
+        else:
+            _flat_since = None
         if _su == "SIGN":
             _seen_sign = True
         elif _su == "ON" and _seen_sign:
@@ -9381,6 +9724,12 @@ def measure_tx(scpi, cfg, enabled, log=None, band="", power_mode="high",
         用 STAT:ALL? 读三分组状态（RUN,PEND,QUE → RDY,ADJ,INV）判就绪后再 FETCh。
         本工具一次 MEV 同时开 TXM+ACLR 时大带宽邻道全 INV，故邻道失效时切到此
         纯 ACLR 段重测。返回 (raw_aclr_str, parsed_list)；失败返回 ("", [])。
+
+        2026-12-17 回退：当天曾叠加「全套重配 UET/RMC/MSUB/PSW + 重发带宽/
+        信道 + 多轮 FETCH」试图救 15/20MHz 邻道 INV，两台故障仪表实测全部无效，
+        且每个邻道 INV 组合白等最多 3 轮 INIT/FETCH。用户决定 15/20MHz 无值问题
+        改用界面 global/band_bw 复选框规避（global 模式实测能出值），故回退到本
+        提交版最简实现：RES 复位 + 双 INIT + STAT:ALL? + 单次 FETCh。
         """
         if log:
             log("[ACLR独立重测] 载波有效但邻道全 INV，按参考工具方式切纯 ACLR 段："
@@ -10366,6 +10715,28 @@ def measure_sensitivity(scpi, cfg, enabled=None, log=None, band="", bw="", hotsp
             raise ScpiError(
                 "灵敏度测完后 UE 在强信号下仍无法恢复注册（含快速重建小区）：%s。"
                 "已中止以避免后续无效数据。" % exc)
+    # 【RX→TX 交棒：ATT 提升到 CEST】2026-12-17 定位（185158 vs 093749.log）：
+    # 灵敏度扫描把 UE 打到 ATT（弱信号下 RRC 释放），reconnect_after_styp 用
+    # conn_ready 把 ATT 当「已在业务连接态」放行（185158.log L1543 实证
+    # 「[STYP重连] ATT：UE 已在业务连接态，无需重附着」），UE 停在 ATT 没有
+    # 上行调度；下一组热切仍按 conn_ready 放行（L1568「热切成功（UE ATT，
+    # 上行稳定）」）→ 15/20MHz 载波有效但 6 邻道全 INV、MOD:AVER 大片 NCAP。
+    # 手动测完灵敏度会等 UE 回 CEST，同组合 ACLR 就有值，证明 RF/命令无误，
+    # 差的就是这次 ACT CONN 升级。WCDMA 分支已在 reconnect_after_styp 里做过
+    # 同样的 ATT→CEST 提升，LTE 缺这段 —— 此处补齐，与 conn_cest() 注释的
+    # 「热切停 ATT 时 TX 全 INV、参考工具每次等 CEST 才 INIT」口径一致。
+    # 只在本轮还勾选 TX 指标时做：纯灵敏度场景不需要 CEST，避免拖慢扫描。
+    if need_rf and RAT is None:
+        try:
+            _st_tail = scpi.query(conn_query(), timeout=2.0, expect=RE_PSW) or ""
+        except Exception:
+            _st_tail = ""
+        if conn_ready(_st_tail) and not conn_cest(_st_tail):
+            if log:
+                log("[灵敏度交棒] UE 停在 %s（EPS 已附着但 RRC 未连接、无上行调度），"
+                    "补 ACT CONN 升 CEST 供后续 TX 测量（否则大带宽邻道全 INV）"
+                    % _st_tail.strip())
+            ensure_connected(scpi, log, timeout=8.0)
     result_bw = epre_to_fullbw(result, bw) if RAT is None else result
     if RAT is None:
         _rb_desc = "%s/%s UL %d@%d DL满RB%d [%s]" % (
@@ -11745,6 +12116,18 @@ def _fmt_elapsed(secs):
     if h > 0:
         return "%dh%02dm%02ds" % (h, m, rem2) if rem2 else "%dh%02dm" % (h, m)
     return "%dm%02ds" % (m, rem2) if rem2 else "%dm" % m
+
+
+def _elapsed_summary(secs, n_recs, pt_times=None):
+    """耗时统计文本：总耗时 / 平均每组合 / 各温度点耗时。"""
+    secs = max(0.0, float(secs or 0))
+    n = max(0, int(n_recs or 0))
+    s = "总耗时 %s（%.1f 秒），%d 条记录，平均 %.1f 秒/组合" % (
+        _fmt_elapsed(secs), secs, n, secs / max(n, 1))
+    if pt_times:
+        s += "；各温度点：" + "、".join(
+            "%g℃ %s" % (t, _fmt_elapsed(d)) for t, d in pt_times)
+    return s
 
 
 _NUM_RE = re.compile(r"[+-]?\d+(?:\.\d+)?")
@@ -13737,6 +14120,8 @@ def export_checkpoint_report(reason="异常退出恢复", log=None, out_dir=None
     st = read_checkpoint()
     if not st or not st.get("items"):
         return None
+    if str(st.get("kind") or "") == "temp_comp":
+        return None   # 温补断点不是常规射频结果，不重建常规 xlsx
     cfg = st.get("cfg_slim")
     if not isinstance(cfg, dict) or not cfg:
         if log:
@@ -14475,6 +14860,11 @@ def run_selftest():
     assert _split_at_cmds("AT*BAND=5; AT+CFUN=1；AT+CEREG?") == \
         ["AT*BAND=5", "AT+CFUN=1", "AT+CEREG?"]
     assert _split_at_cmds("  ") == [] and _split_at_cmds(None) == []
+    # 2026-12-17：CFUN=1 后补锁网 —— rat_at_lock_cmd 给出当前制式串，
+    # LTE 默认 AT*BAND=5；at_lock_enable=0 时返回空串不补发。
+    assert rat_at_lock_cmd({"at_lock_lte": "AT*BAND=5"}) == "AT*BAND=5"
+    assert rat_at_lock_cmd({"at_lock_enable": "0"}) == ""
+    assert str(CONFIG_DEFAULTS["at_recover_flat_on_s"]) == "30"
     # 无 AT 口时只记日志、返回 False，绝不抛异常打断重建
     _tdd_logs = []
     assert at_tdd_prep({"at_port": ""}, _tdd_logs.append) is False
@@ -14561,6 +14951,101 @@ def run_selftest():
     assert is_download_port("ASR Modem Device (COM13)") is False
     assert rank_at_ports(_dl_ports)[0][0] == "COM13", rank_at_ports(_dl_ports)
     assert rank_at_ports(_dl_ports)[-1][0] == "COM4", rank_at_ports(_dl_ports)
+    # 2026-12-29 现场：Quectel 同时枚举 AT Port 与 Modem #6 拨号口（都能回 AT OK），
+    # 明确标注 AT Port 的口必须排在拨号口前面，否则自动探测先落到 COM45
+    _q_ports = [("COM45", "Quectel USB Modem #6"),
+                ("COM46", "Quectel USB AT Port (COM46)"),
+                ("COM30", "Prolific PL2303GT USB Serial COM Port (COM30)"),
+                ("COM1", "通信端口 (COM1)")]
+    assert rank_at_ports(_q_ports)[0][0] == "COM46", rank_at_ports(_q_ports)
+    assert rank_at_ports(_q_ports)[-1][0] == "COM45", rank_at_ports(_q_ports)
+    # 双协议交叉探测：一次枚举，温箱口与 AT 口按「谁回什么协议」各归其位，
+    # 不依赖 config 旧值互排除（避免 COM45=AT 却被当成温箱口锁死的死锁）
+    _orig_probe_at_fn = globals().get("_probe_one_at_port")
+    _orig_probe_ch_fn = chamber_driver.probe_chamber_ports
+    _at_probed = []
+    _ch_probed = []
+    _ch_probe_kw = []
+    try:
+        def _fake_probe_ch(model, ports, **kw):
+            _ch_probe_kw.append(kw)
+            _ch_probed.extend(str(d) for d, _ in ports)
+            # 模拟 COM30 读到 23.0℃（真温箱），其余口无响应
+            return [(d, desc, str(d).upper() == "COM30",
+                     23.0 if str(d).upper() == "COM30" else None)
+                    for d, desc in ports]
+        def _fake_probe_at(dev, **kw):
+            _at_probed.append(dev)
+            # 模拟 COM45(Modem #6) 与 COM46(AT Port) 都能回 AT OK
+            return str(dev).upper() in ("COM45", "COM46")
+        chamber_driver.probe_chamber_ports = _fake_probe_ch
+        globals()["_probe_one_at_port"] = _fake_probe_at
+        _xports = [("COM30", "Prolific PL2303GT USB Serial COM Port (COM30)"),
+                   ("COM45", "Quectel USB Modem #6"),
+                   ("COM46", "Quectel USB AT Port (COM46)")]
+        _xres = cross_probe_ports(
+            _xports, at_prefer="COM120", chamber_model="ESPEC SH/SU",
+            chamber_prefer="COM120")
+        assert _xres["ch_port"] == "COM30", _xres
+        assert _xres["at_port"] == "COM46", _xres
+        # AT 先于温箱，保证模组 DTR 唤醒时序；AT 命中口不再被温箱探测触碰
+        assert set(_at_probed) == {"COM30", "COM45", "COM46"}, _at_probed
+        assert "COM30" in _ch_probed and "COM46" not in _ch_probed, _ch_probed
+        assert "COM45" not in _ch_probed, "AT 命中口不得再做温箱探测: %s" % _ch_probed
+        assert all("bauds" not in kw for kw in _ch_probe_kw), \
+            "温箱探测不得传多波特率候选: %s" % _ch_probe_kw
+        # 次级拨号口 COM45 残留为 prefer 时，真 AT Port COM46 已可用 → 回到 COM46
+        _xres2 = cross_probe_ports(
+            _xports, at_prefer="COM45", chamber_model="ESPEC SH/SU",
+            chamber_prefer="COM30")
+        assert _xres2["at_port"] == "COM46", _xres2
+        assert _xres2["ch_port"] == "COM30", _xres2
+        # COM46 仍被占用（无回显）时才回退到次级拨号口 COM45
+        _keep_probe_at = globals()["_probe_one_at_port"]
+        globals()["_probe_one_at_port"] = lambda dev, *_a, **_kw: (
+            dev != "COM46" and _keep_probe_at(dev, *_a, **_kw))
+        try:
+            _xres2b = cross_probe_ports(
+                _xports, at_prefer="COM45", chamber_model="ESPEC SH/SU",
+                chamber_prefer="COM30")
+            assert _xres2b["at_port"] == "COM45", _xres2b
+        finally:
+            globals()["_probe_one_at_port"] = _keep_probe_at
+        # exclude：本工具已连接并独占的温箱口不得再探测（避免自己抢自己报占用）
+        _at_probed[:] = []
+        _xres3 = cross_probe_ports(
+            [("COM14", "Prolific PL2303GT USB Serial COM Port (COM14)"),
+             ("COM46", "Quectel USB AT Port (COM46)")],
+            at_prefer="COM14", chamber_model="ESPEC SH/SU",
+            chamber_prefer="COM14", exclude=["COM14"])
+        assert _xres3["names"] == ["COM14", "COM46"], _xres3
+        assert "COM14" not in _at_probed, "已连接温箱口不得做 AT 探测: %s" % _at_probed
+        assert _xres3["at_port"] == "COM46", _xres3
+    finally:
+        chamber_driver.probe_chamber_ports = _orig_probe_ch_fn
+        globals()["_probe_one_at_port"] = _orig_probe_at_fn
+    # exclude：AT 探测必须跳过温箱串口，避免与温箱连接抢占同一 COM 口（12-28 COM30）
+    if serial is not None:
+        _orig_ser_cls = getattr(serial, "Serial", None)
+        _opened = []
+
+        class _ProbeFakeSerial(object):
+            def __init__(self, dev, *a, **kw):
+                _opened.append(str(dev))
+                raise IOError("无 AT 回显")
+
+        try:
+            serial.Serial = _ProbeFakeSerial
+            _pp = [("COM10", "通信端口 (COM10)"),
+                   ("COM30", "Prolific PL2303GT USB Serial COM Port (COM30)")]
+            probe_at_port(_pp, prefer="", exclude=["COM30"])
+            assert _opened == ["COM10"], "温箱口 COM30 必须被 AT 探测排除: %s" % _opened
+            _opened[:] = []
+            probe_at_port(_pp, prefer="", exclude=["com30"])
+            assert _opened == ["COM10"], "exclude 应大小写不敏感: %s" % _opened
+        finally:
+            if _orig_ser_cls is not None:
+                serial.Serial = _orig_ser_cls
     # 探测结果 → 实际用哪个口
     assert resolved_at_port({"at_port": "COM1"}, "COM18", True) == "COM18"
     assert resolved_at_port({"at_port": "COM1"}, "COM1", True) == "COM1"
@@ -15359,6 +15844,20 @@ def run_selftest():
     _idx_tailtx = max(i for i, c in enumerate(_tltx.cmds) if "RSEPre:LEVel -85.0" in c)
     assert any("STYP RMC" in c for c in _tltx.cmds[_idx_tailtx + 1:]), \
         "含 TX 指标时收尾应切回 RMC"
+    # 2026-12-17 RX→TX 交棒：灵敏度把 UE 打到 ATT，收尾必须补 ACT CONN 升 CEST，
+    # 否则下一组热切仍以 ATT 开测 → 15/20MHz 邻道全 INV（185158 vs 093749.log）。
+    # _TailCmd 的默认 PSW=ATT，正好复现；纯灵敏度场景（_tl）不得发 ACT CONN。
+    assert not any("PSW:ACT CONN" in c for c in _tl.cmds), \
+        "纯灵敏度场景不应补 ACT CONN（避免拖慢扫描）"
+    _tltx_cest = _TailCmd(knee=-124.0, allow_act_conn=True)
+    _cest_logs = []
+    measure_sensitivity(_tltx_cest, dict(cfg, bler_timeout="3"),
+                        {"sensitivity", "aclr"},
+                        band="OB1", bw="B150", theory_seed=seed12,
+                        log=_cest_logs.append)
+    assert _tltx_cest.act_conn_cmds >= 1, \
+        ("含 TX 指标 + UE 停 ATT 时收尾应补 ACT CONN 升 CEST", _cest_logs[-6:])
+    assert any("灵敏度交棒" in x and "CEST" in x for x in _cest_logs), _cest_logs[-8:]
     # 二分精扫精度 + 极端偏差兜底：理论种子 -124，实测 knee 偏离 ±8dB 仍要探准
     for _knee in (-116.0, -132.0, -134.5):
         _s2 = _SensScpi(knee=_knee)
@@ -15593,6 +16092,14 @@ def run_selftest():
     assert band_channels("OB12", "B100")[0][1] == 5060
     assert band_channels("OB22", "B200")[-1][1] == 7300
     assert band_channels("OB6", "B100") == [("低", 2700)]  # 窄频段三点重合 → 去重
+    # 非对称 FDD：B66/B70 的 DL 高端无配对 UL，按 TS 36.101 5.7.3 裁剪
+    assert band_channels("OB66", "B200") == [("低", 66536), ("中", 66786), ("高", 67036)]
+    assert ul_earfcn_from_dl("OB66", 67036) == 132572   # ≤ UL 上限 132671
+    assert _paired_dl_n_max({"n_max": 67335, "n_offs": 66436},
+                            {"n_offs": 131972, "n_max": 132671}) == 67135
+    assert band_channels("OB70", "B200") == []          # UL 仅 15MHz → 20MHz 无配对信道
+    assert band_channels("OB70", "B050")[-1][1] == 68461
+    assert all(_ch <= 67036 for _p, _ch in all_band_channels("OB66", "B200"))
     assert "CONF:LTE:SIGN:RFS:CHAN:DL 300" == build_channel_cmd(cfg, 300)
     # 每个频段独立带宽：旧全局 bws 只迁移给旧 bands，不扩散到其它频段
     nb = normalize_band_bws({"bands": ["OB1", "OB2"], "bws": ["B100"],
@@ -15713,6 +16220,47 @@ def run_selftest():
     _ens_keep = ensure_default_mid_channel_ranges(
         [("OB1", "B100")], {"OB1": {"B100": [100, 200]}})
     assert _ens_keep == {"OB1": {"B100": [100, 200]}}, _ens_keep  # 已设不覆盖
+    # 2026-12-17：部分已设、部分缺失时不能再全局短路——残留 OB1 范围不得
+    # 屏蔽 OB3/OB5 等缺失频段的默认中信道（用户反馈 LTE 勾自定义仍测三信道）。
+    _ens_partial = ensure_default_mid_channel_ranges(
+        [("OB1", "B100"), ("OB3", "B100")], {"OB1": {"B100": [50, 100]}})
+    assert _ens_partial["OB1"]["B100"] == [50, 100], _ens_partial  # 已设保留
+    _p3 = _ens_partial.get("OB3", {}).get("B100")
+    assert _p3 and _p3[0][0] == _p3[0][1], _ens_partial  # 缺失频段补中信道单点
+    # 2026-12-17：自定义勾选但当前制式频段缺范围（切制式后）须补中信道单点，
+    # 否则 build_combos 回退三信道。用当前 RAT 的频段验证（GSM 需 set_rat 后同构）。
+    _ens_missing = ensure_default_mid_channel_ranges(
+        [("OB1", "B100")], {"OB2": {"B014": [610, 1000]}})
+    _mid_range = _ens_missing.get("OB1", {}).get("B100")
+    assert _mid_range and _mid_range[0][0] == _mid_range[0][1], _ens_missing
+    assert _ens_missing["OB2"] == {"B014": [610, 1000]}, _ens_missing  # 别制式保留
+    # 2026-12-17 跨三制式回归：自定义默认中信道 + 已设自由保留 + build_combos
+    # 枚举为「范围」而非三信道。每个制式用各自的真实 band key（LTE=OBx、
+    # WCDMA=纯数字、GSM=GSM_xxx），循环结束切回 LTE 避免污染后续断言。
+    _custom_cases = {
+        "LTE": [("OB1", "B100"), ("OB3", "B100"), ("OB41", "B100")],
+        "WCDMA": [("1", "B050"), ("5", "B050"), ("8", "B050")],
+        "GSM": [("GSM_850", "B014"), ("P_GSM_900", "B014"),
+                ("DCS 1800", "B014")],
+    }
+    for _rat, _pairs in _custom_cases.items():
+        set_rat(_rat)
+        _ens_all = ensure_default_mid_channel_ranges(_pairs, {})
+        for _b, _w in _pairs:
+            _rg = (_ens_all.get(_b) or {}).get(_w)
+            assert _rg and all(lo == hi for lo, hi in _rg), \
+                (_rat, _b, _w, _rg)  # 默认中信道单点
+        _fb, _fw = _pairs[0]
+        _ens_usr = ensure_default_mid_channel_ranges(
+            _pairs, {_fb: {_fw: [[100, 100], [200, 200]]}})
+        assert _ens_usr[_fb][_fw] == [[100, 100], [200, 200]], \
+            (_rat, _ens_usr[_fb])  # 用户自由设置不覆盖
+        _cmb_all, _ = build_combos(
+            [b for b, _ in _pairs], {b: [w] for b, w in _pairs},
+            full_scan=False, channel_ranges=_ens_all, cfg={"rat": _rat})
+        assert _cmb_all and all(c[2] == "范围" for c in _cmb_all), \
+            (_rat, _cmb_all[:3])  # 不得回退三信道
+    set_rat("LTE")
     _rr = {"OB1": {"B100": [100, 120]}}
     _cmb_range, _ = build_combos(["OB1"], {"OB1": ["B100"]},
                                  full_scan=True, channel_ranges=_rr)
@@ -18353,6 +18901,9 @@ def run_selftest():
                                       "phase_granularity": "band_bw"}) == "global"
         assert effective_granularity({"rat": "GSM", "phase_split": "1",
                                       "phase_granularity": "band_bw"}) == "global"
+        # 界面复选框不勾 → phase_granularity=global → 全局两段式
+        assert effective_granularity({"rat": "LTE", "phase_split": "1",
+                                      "phase_granularity": "global"}) == "global"
         # band_bw 断点回退：done=seq位置，回退最后 1 条、done 减 1
         _bw_st = {"granularity": "band_bw", "done": 4, "total": 8,
                   "phase": "tx", "phase_done": 0,
@@ -18411,6 +18962,555 @@ def run_selftest():
         assert isinstance(_fv, float) and 0 < _fv < 200, _fv
         set_rat("LTE")
         print("[selftest] 多制式 OK | LTE 基线/WCDMA/GSM/PCL 场景/AT锁网/命令树/回切恢复")
+    # 温箱驱动 + LTE 温补文件（PPT page5-9）
+    assert chamber_driver is not None and temp_comp is not None
+    assert chamber_driver.build_modbus_rtu(1, 0x03, 0x0218, 1).hex().upper() \
+        == "01030218000105B5"
+    _body = bytes([1, 3, 2, 0, 0xFA])
+    _crc = chamber_driver.modbus_crc16(_body)
+    assert chamber_driver.parse_modbus_register(
+        _body + bytes([_crc & 0xFF, _crc >> 8]), 1, 0x03) == 250
+    assert chamber_driver.parse_rftemp_response("*RFTEMP:0,1004\r\nOK") == 1004
+    # ESPEC SH/SU（SH-242 ASCII，串口/LAN 透传均支持：1,MON? / 1,TEMP? / 1,TEMP,S / 1,POWER,ON/OFF）
+    _esp = chamber_driver.ChamberController(model="ESPEC SH/SU")
+    assert _esp.protocol == "espec_ascii" and _esp.eol == "\r\n" \
+        and _esp.baud == 9600 and _esp.spec["bytesize"] == 8 \
+        and _esp.spec["parity"] == "N" and _esp.spec["stopbits"] == 1 \
+        and chamber_driver.chamber_link_modes("ESPEC SH/SU") == ["串口", "LAN"]
+    _esp_lan = chamber_driver.ChamberController(
+        model="ESPEC SH/SU", link="LAN", target="192.168.1.50:4001")
+    assert _esp_lan.protocol == "espec_ascii" \
+        and _esp_lan.transport.link == "LAN" \
+        and _esp_lan.transport.tcp_host == "192.168.1.50" \
+        and _esp_lan.transport.tcp_port == 4001
+    class _FakeEspTransport(object):
+        def __init__(self):
+            self.last = None
+        def exchange(self, frame, timeout=None, eol=None):
+            self.last = frame
+            _q = frame.decode("ascii", errors="replace").strip()
+            if not _q.startswith("1, "):
+                return b""   # 只认带地址格式
+            if _q == "1, MON?":
+                return b"23.5, 85, CONSTANT, 0\r\n"
+            if _q == "1, TEMP?":
+                return b"23.0, 85.0, 100.0, 0.0\r\n"
+            return ("OK : " + _q + "\r\n").encode("ascii")
+    _esp.transport = _FakeEspTransport()
+    assert abs(_esp.read_temperature() - 23.5) < 0.01
+    # 严格解析：AT 模组回显/错误文本绝不能被当成温箱温度命中（2026-12-28 现场
+    # COM45 ASR Modem Device 回显 "1, MON?" 被旧版抓到 "1" → 误判 1.0℃ 温箱）
+    assert abs(chamber_driver.parse_espec_mon_temp("23.5, 85, CONSTANT, 0") - 23.5) < 0.01
+    assert abs(chamber_driver.parse_espec_mon_temp("1, 23.5, 85, CONSTANT, 0") - 23.5) < 0.01
+    for _echo in ("1, MON?", "MON?", "OK", "OK : 1, MON?", "+CME ERROR: 3",
+                  "ERROR", "AT", "AT\r\nOK", "NA : error", "1", ""):
+        assert chamber_driver.parse_espec_mon_temp(_echo) is None, _echo
+    assert abs(_esp.read_setpoint() - 85.0) < 0.01
+    assert _esp.set_temperature(23.0) is True
+    assert _esp.transport.last == b"1, TEMP, S23.0\r\n"
+    # 设温读回校验：SV 不等于目标时重发一次并判失败（防温箱按旧设定升温）
+    assert _esp.set_temperature(23.0, verify=True) is False
+    class _FakeEspVerifyTransport(object):
+        def __init__(self):
+            self.sv = 50.0
+            self.frames = []
+        def exchange(self, frame, timeout=None, eol=None):
+            _q = frame.decode("ascii", errors="replace").strip()
+            self.frames.append(_q)
+            if _q == "1, TEMP?":
+                return ("%.1f, %.1f, 105.0, -45.0\r\n" % (50.0, self.sv)).encode("ascii")
+            m = re.match(r"^1, TEMP, S(-?\d+\.\d+)$", _q)
+            if m:
+                self.sv = float(m.group(1))
+                return b"OK : TEMP\r\n"
+            return b"OK\r\n"
+    _espv = chamber_driver.ChamberController(model="ESPEC SH/SU")
+    _espv.transport = _FakeEspVerifyTransport()
+    assert _espv.set_temperature(-40.0, verify=True) is True
+    assert abs(_espv.read_setpoint() - (-40.0)) < 0.01
+    class _FakeEspProtectTransport(object):
+        def __init__(self):
+            self.frames = []
+        def exchange(self, frame, timeout=None, eol=None):
+            _q = frame.decode("ascii", errors="replace").strip()
+            self.frames.append(_q)
+            if _q.endswith("TEMP?"):
+                return b"50.0, 70.0, 105.0, -45.0\r\n"
+            if "TEMP, S" in _q:
+                return b"NA:PROTECT ON\r\n"
+            return b"OK\r\n"
+    _espp = chamber_driver.ChamberController(model="ESPEC SH/SU")
+    _espp.transport = _FakeEspProtectTransport()
+    assert _espp.set_temperature(-40.0, verify=True) is False
+    assert _espp.read_setpoint() == 70.0
+    assert _esp.start() is True and _esp.transport.last == b"1, POWER, ON\r\n"
+    assert _esp.stop() is True and _esp.transport.last == b"1, POWER, OFF\r\n"
+    # SH-242 RS-232C 标准协议：只认不带地址 "MON?"，带地址无响应 → 自动回退并锁定
+    _esp232 = chamber_driver.ChamberController(model="ESPEC SH/SU")
+    class _FakeEsp232Transport(object):
+        def __init__(self):
+            self.frames = []
+        def exchange(self, frame, timeout=None, eol=None):
+            self.frames.append(frame.decode("ascii", errors="replace").strip())
+            _q = self.frames[-1]
+            if _q == "MON?":
+                return b"23.5, 85, CONSTANT, 0\r\n"
+            if _q.startswith("1, "):
+                return b""   # 带地址不识别（旧格式）
+            return ("OK : " + _q + "\r\n").encode("ascii")
+    _esp232.transport = _FakeEsp232Transport()
+    assert abs(_esp232.read_temperature() - 23.5) < 0.01
+    assert _esp232.transport.frames == ["1, MON?", "MON?"], _esp232.transport.frames
+    assert _esp232.addr_prefix is False and _esp232._addr_auto is False
+    assert _esp232.set_temperature(23.0) is True
+    assert _esp232.transport.frames[-1] == "TEMP, S23.0"   # 锁定后直接不带地址
+    # ESPEC 连接成功后自动 POWER,ON 进入定值运行（省去面板手动切「运行中」）
+    _esp_conn = chamber_driver.ChamberController(model="ESPEC SH/SU")
+    class _FakeEspConnTransport(object):
+        def __init__(self):
+            self.frames = []
+        def connect(self):
+            return "串口 COM14 @9600"
+        def exchange(self, frame, timeout=None, eol=None):
+            _q = frame.decode("ascii", errors="replace").strip()
+            self.frames.append(_q)
+            if _q in ("1, MON?", "MON?"):
+                return b"34.0, , CONSTANT, 0\r\n"
+            return ("OK:" + _q + "\r\n").encode("ascii")
+    _esp_conn.transport = _FakeEspConnTransport()
+    _esp_desc = _esp_conn.connect()
+    assert "34.0" in _esp_desc
+    assert _esp_conn.transport.frames[-1] == "1, POWER, ON", \
+        _esp_conn.transport.frames
+    # TestEquity 115（Watlow F4，MODBUS-RTU：0x0064 读实测 / 0x012C 写设定，0.1℃ 有符号）
+    _teq = chamber_driver.ChamberController(model="TestEquity 115")
+    assert _teq.protocol == "modbus_rtu" and _teq.baud == 9600 \
+        and _teq.signed and _teq.no_start_stop \
+        and chamber_driver.chamber_link_modes("TestEquity 115") == ["串口"]
+    assert chamber_driver.build_modbus_rtu(1, 0x03, 0x0064, 1).hex().upper() \
+        == "010300640001C5D5"
+    assert chamber_driver.build_modbus_rtu(1, 0x06, 0x012C, (-300) & 0xFFFF).hex().upper() \
+        == "0106012CFED409C0"
+    class _FakeTeqTransport(object):
+        def __init__(self):
+            self.last = None
+        def exchange(self, frame, timeout=None, eol=None):
+            self.last = frame
+            if frame[1] == 0x03:
+                return bytes.fromhex("010302FED3B9B9")  # 实测 -30.1℃
+            return frame  # 0x06 正常响应回显请求帧
+    _teq.transport = _FakeTeqTransport()
+    assert abs(_teq.read_temperature() - (-30.1)) < 0.01
+    assert _teq.set_temperature(-30.0) is True
+    assert _teq.transport.last.hex().upper() == "0106012CFED409C0"
+    assert _teq.start() is True and _teq.stop() is True
+    # 面板 POWER/TEMP 物理开关未开 → 串口无响应，报错须提示先开物理开关
+    _teq_off = chamber_driver.ChamberController(model="TestEquity 115")
+    class _FakeTeqOffTransport(object):
+        def connect(self):
+            return "串口 COM13 @9600"
+        def exchange(self, frame, timeout=None, eol=None):
+            return b""
+        def close(self):
+            pass
+    _teq_off.transport = _FakeTeqOffTransport()
+    try:
+        _teq_off.connect()
+        assert False, "应抛出温箱无响应"
+    except RuntimeError as _e:
+        assert "POWER" in str(_e) and "TEMP" in str(_e), str(_e)
+    # hengbang（TempSignalTool 参考工具温箱：0x000A 读实测 / 0x003C 写设定，0.1℃ 有符号）
+    _hb = chamber_driver.ChamberController(model="hengbang")
+    assert _hb.protocol == "modbus_rtu" and _hb.signed and _hb.no_start_stop
+    assert chamber_driver.build_modbus_rtu(1, 0x03, 0x000A, 1).hex().upper() \
+        == "0103000A0001A408"
+    assert chamber_driver.build_modbus_rtu(1, 0x06, 0x003C, (-300) & 0xFFFF).hex().upper() \
+        == "0106003CFED409F9"
+    class _FakeHbTransport(object):
+        def __init__(self):
+            self.last = None
+        def exchange(self, frame, timeout=None, eol=None):
+            self.last = frame
+            if frame[1] == 0x03:
+                return bytes.fromhex("010302FED3B9B9")  # 实测 -30.1℃
+            return frame
+    _hb.transport = _FakeHbTransport()
+    assert abs(_hb.read_temperature() - (-30.1)) < 0.01
+    assert _hb.set_temperature(-30.0) is True
+    assert _hb.transport.last.hex().upper() == "0106003CFED409F9"
+    assert _hb.start() is True and _hb.stop() is True
+    _pts13 = temp_comp.temp_comp_points(80, -40, 10)
+    assert len(_pts13) == 13 and _pts13[0] == -40 and _pts13[-1] == 80 \
+        and _pts13[1] == -30 and all(isinstance(p, int) for p in _pts13)
+    # -40→85 每 10℃：末段 80→85 步进 5，整数取整，高温必为末点
+    _pts_step = temp_comp.temp_comp_points(85, -40, 10)
+    assert len(_pts_step) == 14 and _pts_step[0] == -40 and _pts_step[-1] == 85 \
+        and _pts_step[-2] == 80 and _pts_step[-1] - _pts_step[-2] == 5 \
+        and all(isinstance(p, int) for p in _pts_step)
+    try:
+        temp_comp.temp_comp_points(85, -40, 0)
+        assert False
+    except ValueError:
+        pass
+    assert temp_comp.temp_err_from_power(19.05) == 295
+    assert temp_comp.lte_band_key("B28B") == "B28B"
+    assert temp_comp.lte_band_key("OB1") == "B1"
+    assert temp_comp.lte_band_key("OB3") == "B3"
+    assert temp_comp.lte_band_key("OB28B") == "B28B"
+    _tbl = [983, 958, 933, 907, 881, 856, 830, 806, 781, 756, 730, 706, 681]
+    _errs = [temp_comp.temp_err_from_power(p)
+             for p in [19.05, 19.43, 19.81, 20.24, 20.66, 21.06, 21.45,
+                       21.73, 22.01, 22.39, 22.78, 23.13, 23.47]]
+    assert temp_comp.detect_format(temp_comp.default_template_text()) == "crane"
+    _tc_out = temp_comp.generate_temp_comp_text(
+        temp_comp.default_template_text(),
+        {"B1": {"temp_table": _tbl, "temp_err": _errs}}, ["B1", "B5"])
+    assert "B1TemperatureCompFlag={Y}" in _tc_out
+    assert "B5TemperatureCompFlag={Y}" in _tc_out
+    assert "B2TemperatureCompFlag" not in _tc_out      # 未测频段 Flag 删除
+    assert "B2TemperatureCompNum" not in _tc_out       # 未测频段数组块删除
+    assert "B1TemperatureCompNum={13}" in _tc_out
+    _err_str = "{295,257,219,176,134,94,55,27,-1,-39,-78,-113,-147}"
+    assert "B1TempErr_H = %s" % _err_str in _tc_out
+    # 默认 M/L 与 H 同值（1602 A0 口径：不同功率档默认填相同的中信道值）
+    assert "B1TempErr_M = %s" % _err_str in _tc_out
+    assert "B1TempErr_L = %s" % _err_str in _tc_out
+    assert "ReadTemperatureMethod=2" in _tc_out
+    # 内部 OB1/OB3 键必须归一成 B1/B3：原模板原地改 B<n> 块，不追加 OB<n>
+    _out_ob = temp_comp.generate_temp_comp_text(
+        temp_comp.default_template_text(),
+        {"B1": {"temp_table": [835, 875], "channels": {"中": [40, 68]}},
+         "B3": {"temp_table": [839, 873], "channels": {"中": [29, 25]}}},
+        ["B1", "B3"])
+    assert "OB1" not in _out_ob and "OB3" not in _out_ob
+    assert "B1TemperatureCompFlag={Y}" in _out_ob
+    assert "B3TemperatureCompFlag={Y}" in _out_ob
+    assert "B1TemperatureCompNum={2}" in _out_ob
+    assert "B1TemperatureTable = {835,875}" in _out_ob
+    assert "B1TempErr_H = {40,68}" in _out_ob
+    assert "B3TemperatureCompNum={2}" in _out_ob
+    assert "B3TempErr_H = {29,25}" in _out_ob
+    assert "B2TemperatureCompFlag" not in _out_ob
+    assert "B41TemperatureCompNum" not in _out_ob
+    assert "BCommonTemperatureCompNum={7}" in _out_ob
+    # 每个频段数据块之间固定 3 个空行（块内参数行仍间隔 1 行）
+    _ob_lines = _out_ob.splitlines()
+    _ob_starts = [i for i, l in enumerate(_ob_lines)
+                  if re.match(r"^B\d+[A-Z]?TemperatureCompNum\b", l.strip())]
+    assert len(_ob_starts) == 2 and all(
+        _ob_lines[i - 3:i] == ["", "", ""] and _ob_lines[i - 4].strip()
+        for i in _ob_starts), "Crane 频段块间须间隔 3 空行"
+    # 温箱到位：必须先达到设定温度，再用 ±tol 容限（31.0℃ 对设定 32℃ 不算到位）
+    class _FakeReach(object):
+        def __init__(self, seq):
+            self.seq = list(seq)
+            self.last = seq[0] if seq else None
+        def read_temperature(self):
+            if self.seq:
+                self.last = self.seq.pop(0)
+            return self.last
+    _wr = chamber_driver.ChamberController.wait_reach
+    _ok, _r, _pv = _wr(_FakeReach([30.0, 31.0, 31.5, 31.9, 32.0]),
+                       32.0, tol=1.0, timeout=1.0, poll=0.01, direction="up")
+    assert _ok and _pv == 32.0, (_ok, _pv)
+    _ok, _r, _pv = _wr(_FakeReach([31.0, 31.5, 31.9]),
+                       32.0, tol=1.0, timeout=0.06, poll=0.01, direction="up")
+    assert not _ok and _pv == 31.9, (_ok, _pv)
+    _ok, _r, _pv = _wr(_FakeReach([33.0, 32.5, 32.1, 31.8]),
+                       32.0, tol=1.0, timeout=1.0, poll=0.01, direction="down")
+    assert _ok and _pv == 31.8, (_ok, _pv)
+    _ok, _r, _pv = _wr(_FakeReach([33.0, 32.5]),
+                       32.0, tol=1.0, timeout=0.06, poll=0.01, direction="down")
+    assert not _ok and _pv == 32.5, (_ok, _pv)
+    # 保温期过冲监控：设定 30℃、容限 ±1℃ → 有效区间 [30.0, 31.0]
+    # ① 保温全程最高 30.9℃ 未超容限：不额外等待，返回保温结束实测
+    _ok, _r, _pv = _wr(_FakeReach([30.0] + [30.9] * 30),
+                       30.0, tol=1.0, timeout=1.0, settle_s=0.05, poll=0.01,
+                       direction="up")
+    assert _ok and _pv == 30.9 and "过冲峰值" not in _r, (_ok, _r, _pv)
+    # ② 保温期内冲到 32.0℃ > 31.0℃，随后回落到 30.8℃：判有效并记峰值
+    _ok, _r, _pv = _wr(_FakeReach([30.0, 30.5, 31.0, 32.0, 31.8, 31.5, 31.2,
+                                   31.0, 30.8] + [30.8] * 30),
+                       30.0, tol=1.0, timeout=1.0, settle_s=0.08, poll=0.01,
+                       direction="up")
+    assert _ok and 30.0 <= _pv <= 31.0 and "过冲峰值 32.0℃已回落" in _r, (_ok, _r, _pv)
+    # ③ 保温结束时仍在 31.3℃ 超容限：继续等回落到 31.0℃ 才有效
+    _ok, _r, _pv = _wr(_FakeReach([30.0, 32.0, 31.5, 31.3, 31.3, 31.3, 31.0]
+                                 + [30.9] * 30),
+                       30.0, tol=1.0, timeout=1.0, settle_s=0.04, poll=0.01,
+                       direction="up")
+    assert _ok and 30.0 <= _pv <= 31.0 and "过冲峰值 32.0℃已回落" in _r, (_ok, _r, _pv)
+    # ④ 过冲后一直未回落：超时并报过冲峰值未回落
+    _ok, _r, _pv = _wr(_FakeReach([30.0, 32.0] + [31.5] * 200),
+                       30.0, tol=1.0, timeout=0.15, settle_s=0.03, poll=0.01,
+                       direction="up")
+    assert not _ok and "过冲峰值 32.0℃ 未回落" in _r, (_ok, _r, _pv)
+    # ASR8603 格式：FrequencyTable 3 频率 = 低/中/高 3 信道，freq1/2/3 分别填
+    _asr_tpl = ("[TemperatureCompStart]\nTempUpdatedPeriod=100\n\n[LTE_B1]\n"
+                "TemperatureCompFlag = { N }\nTemperatureCompNum = { 3 }\n"
+                "TemperatureTable = {990,980,970}\nFrequencyCompNum = { 3 }\n"
+                "FrequencyTable = {18050, 18300, 18550}\n"
+                "TempErr_H_freq1 = {0,0,0}\nTempErr_M_freq1 = {0,0,0}\n"
+                "TempErr_L_freq1 = {0,0,0}\nTempErr_H_freq2 = {0,0,0}\n"
+                "TempErr_M_freq2 = {0,0,0}\nTempErr_L_freq2 = {0,0,0}\n"
+                "TempErr_H_freq3 = {0,0,0}\nTempErr_M_freq3 = {0,0,0}\n"
+                "TempErr_L_freq3 = {0,0,0}\n\n[LTE_B3]\n"
+                "TemperatureCompFlag = { N }\n")
+    assert temp_comp.detect_format(_asr_tpl) == "asr8603"
+    _asr_out = temp_comp.generate_temp_comp_text(
+        _asr_tpl,
+        {"B1": {"temp_table": [990, 980, 970],
+                "channels": {"低": [120, 60, 10], "中": [100, 50, 0], "高": [80, 40, -10]}}},
+        ["B1", "B3"])
+    assert "TempErr_H_freq1 = {120,60,10}" in _asr_out
+    assert "TempErr_H_freq2 = {100,50,0}" in _asr_out
+    assert "TempErr_H_freq3 = {80,40,-10}" in _asr_out
+    assert "TempErr_M_freq1 = {120,60,10}" in _asr_out
+    assert "TempErr_L_freq3 = {80,40,-10}" in _asr_out
+    _b1s = _asr_out[_asr_out.find("[LTE_B1]"):_asr_out.find("[LTE_B3]")]
+    assert "TemperatureCompFlag = { Y }" in _b1s
+    _asr_lines = _asr_out.splitlines()
+    _asr_starts = [i for i, l in enumerate(_asr_lines)
+                   if re.match(r"^\[LTE_B\d+[A-Z]?\]$", l.strip())]
+    assert len(_asr_starts) == 2 and \
+        _asr_lines[_asr_starts[1] - 3:_asr_starts[1]] == ["", "", ""], \
+        "ASR8603 频段节间须间隔 3 空行"
+    # 耗时统计：log + 温补 CSV 有，温补 txt 不写
+    import tempfile, csv as _csv, queue as _queue, types as _types
+    _el = _elapsed_summary(4813.0, 91, [(-30.0, 166.0), (85.0, 136.0)])
+    assert "总耗时 1h20m13s" in _el and "平均 52.9 秒/组合" in _el and \
+        "-30℃ 2m46s" in _el, _el
+    _td = tempfile.mkdtemp(prefix="tc_elapsed_")
+    _tc_job = {"out_txt": os.path.join(_td, "a.txt"),
+               "out_csv": os.path.join(_td, "a.csv"),
+               "checked_keys": ["B1"], "template": None, "target_dbm": 22.0}
+    _tc_logs = []
+    _fake_app = _types.SimpleNamespace(
+        log=lambda s: _tc_logs.append(s), msg_queue=_queue.Queue())
+    App._temp_comp_write_files(
+        _fake_app, _tc_job,
+        {"B1": {"temp_table": [669, 712], "temp_err": [132, 117]}},
+        [{"target_t": -30, "pv_t": -30.0, "band": "B1", "bw": "B100",
+          "earfcn": 300, "slot_label": "中", "power": 20.68,
+          "temp_table": 669, "temp_err": 132, "ts": "2026-12-30T14:02:34"}],
+        partial=True, elapsed_sec=4813.0, pt_times=[(-30.0, 166.0)])
+    assert "耗时统计" not in open(_tc_job["out_txt"], encoding="utf-8").read()
+    _tc_csv_rows = list(_csv.reader(
+        open(_tc_job["out_csv"], encoding="utf-8-sig", newline="")))
+    assert _tc_csv_rows[-1][0] == "汇总" and \
+        "总耗时 1h20m13s" in _tc_csv_rows[-1][-1]
+    assert any("耗时统计" in x for x in _tc_logs)
+    _b3s = _asr_out[_asr_out.find("[LTE_B3]"):]
+    assert "TemperatureCompFlag = { Y }" in _b3s
+    # 独立控温（不跑温补时手动设温）：驱动具备设温/启动/停止能力，配置有默认目标温度
+    assert all(hasattr(chamber_driver.ChamberController, m)
+               for m in ("set_temperature", "start", "stop", "read_temperature"))
+    assert "chamber_setpoint" in CONFIG_DEFAULTS
+    # 接口能力按型号区分（纯串口 vs 串口+LAN）+ 精简描述字段
+    assert chamber_driver.chamber_link_modes("ESPEC SH/SU") == ["串口", "LAN"]
+    assert chamber_driver.chamber_link_modes("TestEquity 115") == ["串口"]
+    assert chamber_driver.chamber_link_modes("TH1200") == ["串口"]
+    assert chamber_driver.chamber_link_modes("Vostch VT4002") == ["串口"]
+    assert chamber_driver.chamber_link_modes("hengbang") == ["串口"]
+    assert all(chamber_driver.CHAMBER_MODELS[m].get("short")
+               for m in chamber_driver.CHAMBER_MODELS)
+    # 温箱串口线序统一说明：现场实测 ESPEC 需 TX/RX 交叉、TestEquity 直连不交叉
+    _cable_sum, _cable_rows = chamber_driver.chamber_cable_guide()
+    assert len(_cable_rows) == len(chamber_driver.CHAMBER_MODELS)
+    assert all(tag and detail for _m, tag, detail in _cable_rows)
+    assert "交叉" in chamber_driver.CHAMBER_MODELS["ESPEC SH/SU"]["cable_tag"]
+    assert "不需交叉" in chamber_driver.CHAMBER_MODELS["TestEquity 115"]["cable_tag"]
+    assert "TX/RX" in _cable_sum
+    assert "DCE" in _cable_sum and "DTE" in _cable_sum
+    assert "2=SD(TxD)" in chamber_driver.CHAMBER_MODELS["ESPEC SH/SU"]["cable"]
+    assert "3=TxD" in chamber_driver.CHAMBER_MODELS["TestEquity 115"]["cable"]
+    assert "881228" in chamber_driver.CHAMBER_MODELS["Vostch VT4002"]["cable"]
+    # 线序说明只在温箱型号悬停提示中给出，不再单独设【线序】按键/弹框
+    assert not hasattr(App, "_show_cable_guide")
+    # 温补设置弹框点开始后自动关闭，主界面不放温补按钮栏，实时逐点数据直接进「测试结果」区
+    for _m in ("_close_tc_dialog", "_tc_live_clear", "_tc_live_progress",
+               "_tc_live_append", "_tc_result_enter_mode", "_tc_result_append",
+               "_tc_result_import_latest", "_tc_result_latest_csv"):
+        assert hasattr(App, _m), _m
+    assert not hasattr(App, "_refresh_tc_live_settings")
+    assert not hasattr(App, "_tc_live_show") and not hasattr(App, "_tc_live_hide")
+    _ui_src_tc = inspect.getsource(App._build_ui)
+    assert "tc_live_settings_var" not in _ui_src_tc
+    assert "tc_live_frame" not in _ui_src_tc and "温补设置与进度" not in _ui_src_tc
+    # 温补行沿用原 LTE 固定前 4 列(Band/BW/Channel/Frequency)，其后追加温补参数
+    _tc_grid = tc_row_to_grid(
+        {"target_t": 32, "pv_t": 32.1, "band": "B1", "bw": "10MHz",
+         "earfcn": 300, "slot_label": "中", "power": 21.66,
+         "temp_table": 838, "temp_err": 0, "ts": "2026-12-30T10:30:00",
+         "note": ""}, 22.0)
+    assert len(_tc_grid) == 4 + len(TC_APPEND_COLS) == 10
+    assert _tc_grid[:4] == ["B1", "10MHz", 300, "2140.0"], _tc_grid[:4]
+    assert _tc_grid[6] == "21.66" and _tc_grid[4] == 32 \
+        and _tc_grid[8] == 0 and _tc_grid[9] == 22.0, _tc_grid
+    # 功率读数统一 2 位小数（含浮点噪声与 CSV 字符串导入）
+    _tc_grid2 = tc_row_to_grid({"band": "B5", "bw": "10MHz", "earfcn": 2525,
+                                "Power(dBm)": "21.664"})
+    assert _tc_grid2[6] == "21.66", _tc_grid2
+    for _hidden in ("信道位置(低/中/高)", "时间", "备注"):
+        assert _hidden not in TC_APPEND_COLS, _hidden
+    _tc_src = inspect.getsource(App._temp_comp_worker)
+    assert "tc_status" in _tc_src and "tc_row" in _tc_src
+    assert "set_temperature(target_t, verify=True)" in _tc_src \
+        and "read_setpoint()" in _tc_src
+    assert "tc_result_show" in _tc_src and "tc_result_row" in _tc_src
+    assert "切回首个频段" in _tc_src
+    assert "_PORT_PROBE_LOCK.acquire" in inspect.getsource(App._connect_chamber)
+    assert "direction=_direction" in _tc_src
+    assert "ch.stop()" not in _tc_src and "ch.close()" not in _tc_src
+    assert "温箱保持运行" in _tc_src
+    # 频段/信道切换复用原 LTE 规则：统一热切 try_fast_retune，不直调 retune_cell
+    assert "retune_cell(" not in _tc_src and "_temp_comp_switch_cell(" in _tc_src
+    _sw_src = inspect.getsource(App._temp_comp_switch_cell)
+    assert "try_fast_retune(" in _sw_src and "duplex_change" in _sw_src \
+        and "ensure_registered(" in _sw_src and "self.cell_actual = last_cell" in _sw_src
+    _start_src = inspect.getsource(App._start_tc_job)
+    assert "self.tc_dialog.withdraw()" in _start_src
+    _ui_src = inspect.getsource(App._build_ui)
+    assert "self.res_frame" in _ui_src and "tc_result_status_label" in _ui_src
+    assert "try_fast_retune(" in inspect.getsource(App._temp_comp_switch_cell) \
+        and "self._wait_ue_ready(cfg)" in _tc_src
+    # 温补断点续测：复用 state/checkpoint.json（kind=temp_comp）、回退中断温度点、重算 measured
+    for _m in ("_start_tc_job", "_save_tc_checkpoint", "_confirm_tc_resume",
+               "_auto_resume_tc_check", "_offer_tc_resume",
+               "_finish_tc_resume_offer", "_start_tc_resume_over"):
+        assert hasattr(App, _m), _m
+    _tc_bands = [("OB1", "B014", 300, "B1", "中"), ("OB3", "B014", 1650, "B3", "中")]
+    _tc_cfg = {"points": [0.0, 10.0], "step": 10, "settle": 1, "band_settle": 1,
+               "tol": 1.0, "reach_timeout": 600, "target_dbm": 22,
+               "template": "", "at_cmd": "at*rftemp=1", "channel_mode": "mid",
+               "bands": _tc_bands, "checked_keys": ["B1", "B3"],
+               "channel_freqs": {}, "chamber_model": "TestEquity 115",
+               "chamber_baud": "9600", "chamber_addr": "1"}
+    _tf = temp_comp_fingerprint(_tc_cfg)
+    assert _tf == temp_comp_fingerprint(dict(_tc_cfg)), "温补指纹必须稳定"
+    for _k, _v in (("points", [0.0, 20.0]), ("step", 20), ("target_dbm", 21),
+                   ("channel_mode", "hlm"), ("chamber_model", "ESPEC SH/SU"),
+                   ("template", "x.txt")):
+        _c = dict(_tc_cfg)
+        _c[_k] = _v
+        assert temp_comp_fingerprint(_c) != _tf, "改 %s 后温补指纹应变化" % _k
+    _recs = [
+        {"target_t": 0.0, "earfcn": 300, "slot_label": "中", "key": "B1",
+         "temp_table": 100, "temp_err": 20},
+        {"target_t": 0.0, "earfcn": 1650, "slot_label": "中", "key": "B3",
+         "temp_table": 101, "temp_err": 21},
+        {"target_t": 10.0, "earfcn": 300, "slot_label": "中", "key": "B1",
+         "temp_table": 110, "temp_err": 25},
+    ]
+    _keep, _rw, _ti = tc_rewind_last_temp_point(_tc_cfg, _recs)
+    assert len(_keep) == 2 and _rw == 1 and _ti == 1, (_keep, _rw, _ti)
+    _meas = tc_rebuild_measured(_tc_cfg, _keep)
+    assert _meas["B1"]["temp_table"] == [100] and _meas["B1"]["channels"]["中"] == [20]
+    assert _meas["B3"]["temp_table"] == [101] and _meas["B3"]["channels"]["中"] == [21]
+    _td_tc = tempfile.mkdtemp(prefix="cmw_tc_ck_")
+    _old_tc_ck = CHECKPOINT_PATH
+    try:
+        CHECKPOINT_PATH = os.path.join(_td_tc, "state", "checkpoint.json")
+        assert write_checkpoint_meta({"version": CHECKPOINT_VERSION, "kind": "temp_comp",
+                                      "stamp": "20261230_000000", "cfg_key": _tf,
+                                      "rf_key": "rf", "total": 4, "done": 2,
+                                      "combos": [[0.0, "OB1", "B014", 300, "中"],
+                                                 [0.0, "OB3", "B014", 1650, "中"],
+                                                 [10.0, "OB1", "B014", 300, "中"],
+                                                 [10.0, "OB3", "B014", 1650, "中"]],
+                                      "tc": _tc_cfg})
+        assert append_checkpoint_items(_keep)
+        _back = read_checkpoint()
+        assert _back and _back.get("kind") == "temp_comp" and _back["done"] == 2
+        assert len(_back["items"]) == 2 \
+            and _back["tc"]["chamber_model"] == "TestEquity 115"
+        assert export_checkpoint_report(log=None) is None
+    finally:
+        CHECKPOINT_PATH = _old_tc_ck
+        shutil.rmtree(_td_tc, ignore_errors=True)
+    # 悬停提示位置绝不超出工具本身：常规/靠右/靠下/超尺寸均夹在窗口内
+    for _rx, _ry, _ww, _wh, _bw, _bh, _tw, _th in (
+            (100, 100, 80, 25, 1200, 900, 300, 120),
+            (1100, 100, 80, 25, 1200, 900, 300, 120),
+            (100, 850, 80, 25, 1200, 900, 300, 120),
+            (1100, 850, 80, 25, 1200, 900, 300, 120),
+            (10, 10, 80, 25, 400, 300, 600, 400)):
+        _ox, _oy = _tip_offset(_rx, _ry, _ww, _wh, _bw, _bh, _tw, _th)
+        assert _ox >= 6 and _oy >= 6
+        if _tw <= _bw - 12 and _th <= _bh - 12:
+            assert _ox + _tw <= _bw - 6 and _oy + _th <= _bh - 6
+    # 波特率下拉按数值升序、默认 9600（LAN 走 TCP 透传无需波特率，串口才显示）
+    assert list(chamber_driver.CHAMBER_BAUDS) == sorted(
+        chamber_driver.CHAMBER_BAUDS, key=int)
+    assert "9600" in chamber_driver.CHAMBER_BAUDS
+    assert CONFIG_DEFAULTS["chamber_baud"] == "9600"
+    # 温箱串口只读扫描识别：排除 AT 口、命中排前、绝不 start/设温
+    _orig_cc = chamber_driver.ChamberController
+    class _FakeProbeTransport(object):
+        timeout = 1.0
+        def connect(self):
+            return "fake"
+    class _FakeProbeCC(object):
+        def __init__(self, **kw):
+            self.target = kw.get("target")
+            self.transport = _FakeProbeTransport()
+        def read_temperature(self, **kw):
+            return 23.0 if self.target == "COM14" else None
+        def close(self):
+            pass
+    try:
+        chamber_driver.ChamberController = _FakeProbeCC
+        _hits = chamber_driver.probe_chamber_ports(
+            "ESPEC SH/SU",
+            [("COM13", "AT"), ("COM14", "Chamber"), ("COM20", "Other")],
+            exclude=["COM13"])
+        assert [h[0] for h in _hits] == ["COM14", "COM20"], _hits
+        assert _hits[0][2] and _hits[0][3] == 23.0 and not _hits[1][2]
+        # 固定波特率探测：只用配置波特率，不自动切换其它波特率（2026-12-29 定稿）
+        _bauds_used = []
+        class _FakeBaudCC(object):
+            def __init__(self, **kw):
+                self.target = kw.get("target")
+                self.baud = str(kw.get("baud"))
+                _bauds_used.append(self.baud)
+                self.transport = _FakeProbeTransport()
+            def read_temperature(self, **kw):
+                return 23.0 if (self.target == "COM14" and self.baud == "9600") else None
+            def close(self):
+                pass
+        chamber_driver.ChamberController = _FakeBaudCC
+        _hits2 = chamber_driver.probe_chamber_ports(
+            "ESPEC SH/SU", [("COM14", "Chamber")], baud="9600")
+        assert _hits2[0][2] and _bauds_used == ["9600"], (_hits2, _bauds_used)
+    finally:
+        chamber_driver.ChamberController = _orig_cc
+    # 串口只填数字自动补 COM 前缀；LAN 保持 IP 原样
+    assert chamber_driver.ChamberTransport("串口", "14").target == "COM14"
+    assert chamber_driver.ChamberTransport("串口", "COM14").target == "COM14"
+    assert chamber_driver.ChamberTransport("LAN", "192.168.1.50:4001").target \
+        == "192.168.1.50:4001"
+    # 有软件启动线圈的型号（TH1200）connect 成功后自动发启动线圈，
+    # 无软件启动命令的型号（TestEquity 115）跳过启动
+    _th = chamber_driver.ChamberController(model="TH1200")
+    _pv_resp = bytes([1, 3, 2]) + (250).to_bytes(2, "big")
+    _pv_resp += chamber_driver.modbus_crc16(_pv_resp).to_bytes(2, "little")
+    class _FakeThConnTransport(object):
+        def __init__(self):
+            self.frames = []
+        def connect(self):
+            return "串口 COM14 @9600"
+        def exchange(self, frame, timeout=None, eol=None):
+            self.frames.append(frame)
+            if frame[1] == 0x03:
+                return _pv_resp  # PV 0x0218 = 250 → 25.0℃
+            return frame  # 0x05 写线圈回显请求帧
+        def close(self):
+            pass
+    _th.transport = _FakeThConnTransport()
+    assert "25.0" in _th.connect()
+    assert any(f[1] == 0x05 for f in _th.transport.frames), \
+        "TH1200 connect 应自动写启动线圈"
+    print("[selftest] 温箱/温补 OK | ESPEC ASCII帧、TH1200帧、TestEquity115帧、hengbang帧、接口能力区分、纯数字COM补齐、连接自动启动、13/14点分配、Crane H=M=L、ASR8603 freq1/2/3、独立设温")
     print("selftest OK | 命令校验通过 | 结果行=%d | 导出=%s" % (len(rows), "OK" if ok else err))
     # VISA 只是可选项：本机没装运行库时 LAN 通路照常可用，仅 GPIB/USB 不可用
     print("[selftest] 地址识别 OK | VISA 运行库：%s"
@@ -18816,6 +19916,54 @@ def band_tip_text(band, scan_mode=None, channel_ranges=None, band_bws=None):
     return "\n".join(lines)
 
 
+def _tip_offset(rx, ry, ww, wh, win_w, win_h, tip_w, tip_h, pad=6):
+    """纯计算悬停提示相对所属窗口左上角的偏移，保证不超出窗口本身。
+
+    rx, ry, ww, wh 为控件相对窗口的坐标与宽高；win_w, win_h 为窗口尺寸；
+    tip_w, tip_h 为提示框尺寸。优先放控件右下，空间不足依次改放左下/右上，
+    最后夹紧到窗口边界内。
+    """
+    left, top = pad, pad
+    right = max(left, win_w - pad)
+    bottom = max(top, win_h - pad)
+    x = rx + 16
+    if x + tip_w > right:
+        x = rx - tip_w - 16
+    x = min(max(x, left), max(left, right - tip_w))
+    y = ry + wh + 2
+    if y + tip_h > bottom:
+        y = ry - tip_h - 2
+    y = min(max(y, top), max(top, bottom - tip_h))
+    return x, y
+
+
+def _place_tip_window(win, widget, label=None):
+    """定位悬停提示框：宽高均限制在 widget 所属顶层窗口（工具本身）内。"""
+    top = widget.winfo_toplevel()
+    bx, by = top.winfo_rootx(), top.winfo_rooty()
+    bw, bh = max(top.winfo_width(), 1), max(top.winfo_height(), 1)
+    rx, ry = widget.winfo_rootx() - bx, widget.winfo_rooty() - by
+    win.withdraw()
+    if label is not None:
+        # 最大宽度不超过工具宽度，长文本自动换行；避免右侧/底部溢出
+        label.configure(wraplength=max(120, bw - 30))
+    win.update_idletasks()
+    tw = max(win.winfo_reqwidth(), win.winfo_width())
+    th = max(win.winfo_reqheight(), win.winfo_height())
+    # 极端情况：提示比窗口还高时按行截断，保证完整落在窗口内
+    if label is not None and th > bh - 12:
+        lines = str(label.cget("text")).splitlines()
+        while lines and th > bh - 12:
+            lines = lines[:-1]
+            label.configure(text="\n".join(lines) + "\n…（略）")
+            win.update_idletasks()
+            th = max(win.winfo_reqheight(), win.winfo_height())
+    ox, oy = _tip_offset(rx, ry, widget.winfo_width(), widget.winfo_height(),
+                         bw, bh, tw, th)
+    win.wm_geometry("+%d+%d" % (bx + ox, by + oy))
+    win.deiconify()
+
+
 def _attach_band_tip(widget, band, provider=None):
     """频段勾选框/矩阵格子的悬停提示。
 
@@ -18830,12 +19978,12 @@ def _attach_band_tip(widget, band, provider=None):
             return
         win = tk.Toplevel(widget)
         win.wm_overrideredirect(True)
-        win.wm_geometry("+%d+%d" % (widget.winfo_rootx() + 16,
-                                    widget.winfo_rooty() + widget.winfo_height() + 2))
-        ttk.Label(win, text=text() if callable(text) else str(text),
-                  background="#ffffe0", relief="solid",
-                  borderwidth=1, padding=(8, 5), justify="left").pack()
+        lbl = ttk.Label(win, text=text() if callable(text) else str(text),
+                        background="#ffffe0", relief="solid",
+                        borderwidth=1, padding=(8, 5), justify="left")
+        lbl.pack()
         state["win"] = win
+        _place_tip_window(win, widget, lbl)
 
     def hide(_e=None):
         if state["win"]:
@@ -18844,6 +19992,8 @@ def _attach_band_tip(widget, band, provider=None):
 
     widget.bind("<Enter>", show)
     widget.bind("<Leave>", hide)
+    widget._tip_show = show
+    widget._tip_hide = hide
 
 
 def _attach_tip(widget, text, mono=False):
@@ -18851,6 +20001,7 @@ def _attach_tip(widget, text, mono=False):
 
     text 可以是字符串，也可以是可调用对象（每次弹出时求值，用于随下拉选择变化的提示）。
     mono=True 时用等宽字体渲染，用于贴表格（RF 路径映射表逐列对齐）。
+    提示框位置按所属窗口边界自动翻转/夹紧，绝不超出工具本身。
     """
     state = {"win": None}
 
@@ -18859,13 +20010,13 @@ def _attach_tip(widget, text, mono=False):
             return
         win = tk.Toplevel(widget)
         win.wm_overrideredirect(True)
-        win.wm_geometry("+%d+%d" % (widget.winfo_rootx() + 16,
-                                    widget.winfo_rooty() + widget.winfo_height() + 2))
-        ttk.Label(win, text=text() if callable(text) else text,
-                  background="#ffffe0", relief="solid", borderwidth=1,
-                  padding=(8, 5), justify="left",
-                  font=("Consolas", 9) if mono else None).pack()
+        lbl = ttk.Label(win, text=text() if callable(text) else text,
+                        background="#ffffe0", relief="solid", borderwidth=1,
+                        padding=(8, 5), justify="left",
+                        font=("Consolas", 9) if mono else None)
+        lbl.pack()
         state["win"] = win
+        _place_tip_window(win, widget, lbl)
 
     def hide(_e=None):
         if state["win"]:
@@ -18874,6 +20025,8 @@ def _attach_tip(widget, text, mono=False):
 
     widget.bind("<Enter>", show)
     widget.bind("<Leave>", hide)
+    widget._tip_show = show
+    widget._tip_hide = hide
 
 
 def _attach_hint(entry, var, provider, color="#9aa0a6"):
@@ -18984,6 +20137,49 @@ RESULT_VISIBLE_ROWS = 6   # 测试结果区只显示 6 条数据行（表头另�
 RESULT_HEADER_H = 40      # 结果表表头最小高度（px）；表头行数更多时按行数自动加高
 RESULT_HEADER_LINE_H = 17  # 表头单行文本高度（px），用于按行数估算表头高度
 RESULT_ROW_H = 23         # 结果表单行实测高度（px）
+# 温补结果 CSV 列（TempComp_*.csv 原始表头）
+TC_RESULT_COLS = ("温度点(℃)", "温箱实测(℃)", "频段", "带宽", "信道",
+                  "信道位置(低/中/高)", "Power(dBm)", "TemperatureTable",
+                  "TempErr", "目标功率(dBm)", "时间", "备注")
+# 温补显示时：原 LTE 结果表固定前 4 列(Band/BW/Channel/Frequency)完全不动，
+# 仅在其后追加这些温补参数列，界面所见即 result 所存。
+TC_APPEND_COLS = ("温度点(℃)", "温箱实测(℃)", "Power(dBm)",
+                  "TemperatureTable", "TempErr", "目标功率(dBm)")
+
+
+def tc_row_to_grid(rec, target_dbm=None):
+    """把一条温补 CSV 记录映射为「测试结果」表行：原 LTE 固定 4 列 + 温补追加列。
+
+    同时兼容工作线程的内部 dict（英文键）与 result CSV 的表头（中文键）。
+    """
+    def _pick(*keys):
+        for _k in keys:
+            if _k in rec and rec[_k] is not None and rec[_k] != "":
+                return rec[_k]
+        return ""
+    _band = _pick("band", "频段")
+    _bw = _pick("bw", "带宽")
+    _earfcn = _pick("earfcn", "信道")
+    try:
+        _f = earfcn_to_dl_center_mhz(_band, _earfcn)
+        _freq = "%.1f" % _f if _f is not None else ""
+    except Exception:
+        _freq = ""
+    # 功率读数统一 2 位小数（兼容工作线程 float 与 CSV 导入的字符串）
+    _pw = _pick("power", "Power(dBm)")
+    try:
+        if _pw != "" and _pw is not None:
+            _pw = "%.2f" % float(_pw)
+    except (TypeError, ValueError):
+        pass
+    return [_band, _bw, _earfcn, _freq,
+            _pick("target_t", "温度点(℃)"),
+            _pick("pv_t", "温箱实测(℃)"),
+            _pw,
+            _pick("temp_table", "TemperatureTable"),
+            _pick("temp_err", "TempErr"),
+            (target_dbm if target_dbm is not None
+             else _pick("target_dbm", "目标功率(dBm)"))]
 # 消息队列单轮最多处理多少条：日志爆量（一个组合几百行）时若无上限，
 # 主线程会被 _poll_queue 长时间占住 → 窗口假死、按钮点不动。
 # 剩余消息在 10ms 后的下一轮继续（队列空时回到 80ms 常规节奏）。
@@ -19054,6 +20250,14 @@ class App(tk.Tk):
         self._at_busy = False
         self._at_port_detected = ""
         self._at_probing = False      # 启动探测线程是否还在跑（初始化前要等它）
+        self._port_probing = False    # 双协议交叉探测线程是否还在跑
+        self._probe_gen = 0           # 探测代次：看门狗超时后作废旧线程迟到的结果
+        self._probe_start = 0.0
+        # 实测已确认的对方口：只有「真应答 AT OK」/「真读到温箱温度」的口才用于
+        # 互相排除。绝不拿 config 里的旧值排除（旧的 chamber_port 可能正是真 AT 口，
+        # 会把 AT 探测锁死）；探测命中后立即回填，下一次对方探测据此避开。
+        self._at_confirmed_port = ""
+        self._chamber_confirmed_port = ""
         # AT 串口全局互斥：探测/发送/测量掉线自动恢复共用模块级锁，
         # 避免手动发送与测量恢复同时开同一 COM 口报"资源在使用中"
         self._at_lock = _AT_SER_LOCK
@@ -19100,8 +20304,12 @@ class App(tk.Tk):
 
         self._build_ui()
         self.after(80, self._poll_queue)
-        # 启动时静默探测 AT 口（后台线程，结果经队列回填下拉框）
-        self.after(200, lambda: self._detect_at_ports(False))
+        # 启动时一次双协议交叉探测（后台线程，AT/温箱按应答协议各归其位、
+        # 结果经队列回填两个下拉框并落盘；单次持锁串行，彻底避免两线程抢口）
+        self._enumerated_ports = None   # 上次枚举到的 COM 口集合（热插拔监控用）
+        self.after(200, lambda: self._detect_ports(False))
+        # 串口热插拔监控：AT 模组后插上时自动触发一次交叉识别，无需点按键/重启
+        self.after(3000, self._watch_new_ports)
         # 断点续测：界面建好后检查 state\checkpoint.json，配置一致则倒计时自动续测
         # （放在 2.5s 之后，等 AT 口探测与配置热同步先完成，避免抢跑改配置）
         self.after(2500, self._auto_resume_check)
@@ -19130,6 +20338,12 @@ class App(tk.Tk):
         # 终测仪行（仪表型号下拉可扩展；RF口/RX 由接收模式下拉自动决定）
         self.rat_var = V("rat")                 # 制式：LTE / WCDMA / GSM
         self.xlsx_charts_var = B("xlsx_charts")  # 正式导出是否生成图示页（默认 True）
+        # LTE TX/RX 分段粒度：勾选=band_bw（按频段+带宽分组，一组 TX 完再测该组 RX），
+        # 不勾=global（全部组合 TX 跑完 → 全部 RX）。仅 LTE + phase_split=1 时生效。
+        self.phase_band_bw_var = tk.BooleanVar(
+            value=str(c.get("phase_granularity",
+                            CONFIG_DEFAULTS.get("phase_granularity", "band_bw")))
+                  .strip().lower() == "band_bw")
         self.instrument_var = V("instrument")   # 下拉候选 = INSTRUMENT_MODELS
         # 接口下拉：候选按当前仪表型号取能力表；旧配置没有 cmw_link 时按地址推断，
         # 避免升级后地址是 GPIB 串而接口显示 LAN
@@ -19185,6 +20399,35 @@ class App(tk.Tk):
             value=_psu_ch if _psu_ch in _psu_chans else _psu_chans[0])
         self.psu_voltage_var = V("psu_voltage")
         # psu_readv 不再有勾选框：电压/电流默认记录，下发给 True
+
+        # 温箱控制行（独立于电源）：型号/接口/端口/波特率/站号/程控
+        self.chamber_model_var = V("chamber_model")
+        self.chamber_enable_var = B("chamber_enable")
+        self.chamber_link_var = V("chamber_link")
+        self.chamber_port_var = V("chamber_port")
+        self.chamber_baud_var = V("chamber_baud")
+        self.chamber_addr_var = V("chamber_addr")
+        self.chamber_tcp_port_var = V("chamber_tcp_port")
+        self.chamber_setpoint_var = V("chamber_setpoint")
+        self.chamber_label = None
+        self.chamber = None
+        self.tc_dialog = None                # 温补设置弹框（独立 Toplevel）
+        self._tc_resume_st = None            # 温补断点续测的断点快照
+        self._tc_active = None               # 正在进行的温补任务（AT 口换口时同步）
+        # LTE 温补面板参数
+        self.tc_high_var = V("temp_comp_high")
+        self.tc_low_var = V("temp_comp_low")
+        self.tc_step_var = V("temp_comp_step")
+        self.tc_settle_var = V("temp_comp_settle")
+        self.tc_band_settle_var = V("temp_comp_band_settle")
+        self.tc_tol_var = V("temp_comp_tol")
+        self.tc_reach_timeout_var = V("temp_comp_reach_timeout")
+        self.tc_target_dbm_var = V("temp_comp_target_dbm")
+        self.tc_template_var = V("temp_comp_template")
+        self.tc_at_cmd_var = V("temp_comp_at_cmd")
+        self.tc_channel_mode_var = V("temp_comp_channel_mode")
+        self.tc_preview_var = tk.StringVar(value="")
+        self.tc_channel_hint_var = tk.StringVar(value="")
 
         # 测试参数（高级）
         self.freq_var = V("freq")
@@ -19298,8 +20541,9 @@ class App(tk.Tk):
         # 7 个按钮统一 35px 高（用户指定），底端与同行设置框底端齐平
         style.configure("Bar.TButton", padding=(8, 6))
         # 制式切换按钮：常态与当前制式高亮两态，放在频段与带宽上方一行
-        style.configure("Rat.TButton", padding=(8, 5))
-        style.configure("RatActive.TButton", padding=(8, 5),
+        # padding 与 Bar.TButton 一致 (8,6)，使制式栏按钮与主操作按钮同高 35px
+        style.configure("Rat.TButton", padding=(8, 6))
+        style.configure("RatActive.TButton", padding=(8, 6),
                         background="#2e7d32", foreground="#ffffff")
         style.map("RatActive.TButton",
                   background=[("active", "#276a2b"), ("disabled", "#2e7d32")],
@@ -19325,13 +20569,15 @@ class App(tk.Tk):
         # GPIB 地址框的按键校验：只允许 0~2 位数字（主地址 0~30）
         self._gpib_vcmd = (self.register(gpib_primary_typing_ok), "%P")
 
-        # ===== 第1/2/3行：终测仪 / 电源 / AT 三个设置框 =====
-        # 三者同处一列（col0, weight=1）→ 宽度完全一致；右侧为操作按钮列（col1）。
-        # 三行同属 uniform 分组 → 行高统一，三个外框大小完全相同。
+        # ===== 第1/2/3/4行：终测仪 / 电源 / 温箱 / AT 四个设置框 =====
+        # 四者同处一列（col0, weight=1）→ 宽度完全一致；右侧为操作按钮列（col1/2）。
+        # 四行同属 uniform 分组 → 行高统一，四个外框大小完全相同。
+        # 终测仪/电源/温箱三行逐列对齐（型号/接口/地址/程控/连接状态上下对应），
+        # AT 控制行放最下方（指令较长，单独一行）。
         set_row = ttk.Frame(root)
         set_row.pack(fill="x", pady=(0, 6))
         set_row.columnconfigure(0, weight=1)
-        for _r in (0, 1, 2):
+        for _r in (0, 1, 2, 3):
             set_row.rowconfigure(_r, weight=1, uniform="setframe")
         f1 = ttk.LabelFrame(set_row, text="终测仪设置", padding=(8, 5))
         f1.grid(row=0, column=0, sticky="nsew", pady=(0, 4))
@@ -19376,8 +20622,8 @@ class App(tk.Tk):
                     "• 在 NI-MAX 的 Devices and Interfaces 里能看到实际板号\n"
                     "• LAN 方式下本框置灰不参与")
         self.cmw_addr_lbl_var = tk.StringVar(value="IP 地址:")
-        ttk.Label(f1, textvariable=self.cmw_addr_lbl_var, width=10,
-                  anchor="w").grid(row=0, column=6, sticky="w", padx=(8, 4))
+        ttk.Label(f1, textvariable=self.cmw_addr_lbl_var, width=7,
+                  anchor="w").grid(row=0, column=6, sticky="w", padx=(8, 2))
         self.cmw_addr_entry = ttk.Entry(f1, textvariable=self.ip_var, width=14)
         self.cmw_addr_entry.grid(row=0, column=7, sticky="w")
         _attach_tip(self.cmw_addr_entry,
@@ -19386,7 +20632,8 @@ class App(tk.Tk):
         self._cmw_hint = _attach_hint(self.cmw_addr_entry, self.ip_var,
                                       lambda: self._addr_hint("cmw"))
         # 接收模式：PRX / DRX / PRX+DRX，端口由参数配置的 rx_path_ports 派生
-        ttk.Label(f1, text="接收模式:").grid(row=0, column=8, sticky="w", padx=(10, 4))
+        ttk.Label(f1, text="接收模式:", width=7, anchor="w").grid(
+            row=0, column=8, sticky="w", padx=(10, 4))
         _rx_vals = self._rx_path_ui_values()
         # 宽度按最长显示串实测（如「PRX+DRX 双流（RF1C+RF2C）」，
         # 若在参数配置里把上行口改成 RF3C 还会更长），固定 width 会截断
@@ -19453,8 +20700,8 @@ class App(tk.Tk):
                     "• 在 NI-MAX 的 Devices and Interfaces 里可确认\n"
                     "• LAN 方式下本框置灰不参与")
         self.psu_addr_lbl_var = tk.StringVar(value="IP 地址:")
-        ttk.Label(f2, textvariable=self.psu_addr_lbl_var, width=10,
-                  anchor="w").grid(row=0, column=6, sticky="w", padx=(8, 4))
+        ttk.Label(f2, textvariable=self.psu_addr_lbl_var, width=7,
+                  anchor="w").grid(row=0, column=6, sticky="w", padx=(8, 2))
         self.psu_addr_entry = ttk.Entry(f2, textvariable=self.psu_host_var, width=14)
         self.psu_addr_entry.grid(row=0, column=7, sticky="w")
         _attach_tip(self.psu_addr_entry,
@@ -19464,7 +20711,8 @@ class App(tk.Tk):
                     "\n• 仅勾选【程控】时才会连接；不程控时可留空")
         self._psu_hint = _attach_hint(self.psu_addr_entry, self.psu_host_var,
                                       lambda: self._addr_hint("psu"))
-        ttk.Label(f2, text="通道:").grid(row=0, column=8, sticky="w", padx=(10, 4))
+        ttk.Label(f2, text="通道:", width=7, anchor="w").grid(
+            row=0, column=8, sticky="w", padx=(10, 4))
         self.psu_channel_cb = ttk.Combobox(f2, textvariable=self.psu_channel_var,
                                            values=list(psu_channels(self.psu_model_var.get())),
                                            width=8, state="readonly")
@@ -19484,7 +20732,8 @@ class App(tk.Tk):
               "• P6V = CH1，0 ~ 6.18 V\n• P25V = CH2，0 ~ +25.75 V\n"
               "• N25V = CH3，0 ~ +25.75 V（正电压）\n"
               "• N25V 是 SCPI 通道标识符，E36312A 正常模式下输出正电压"))))
-        ttk.Label(f2, text="电压(V):").grid(row=0, column=10, sticky="w", padx=(8, 4))
+        ttk.Label(f2, text="电压(V):", width=7, anchor="w").grid(
+            row=0, column=10, sticky="w", padx=(8, 4))
         psu_volt_entry = ttk.Entry(f2, textvariable=self.psu_voltage_var, width=9)
         psu_volt_entry.grid(row=0, column=11, sticky="w")
         _attach_tip(psu_volt_entry, lambda: (
@@ -19537,9 +20786,9 @@ class App(tk.Tk):
                     "• 测量进行中不刷新配置，结束或下次初始化时生效")
         # 频段参数入口已取消：频段/带宽/参考灵敏度全部内置在 specs/，界面不再暴露目录。
 
-        # ===== 第3行：AT 控制（与上面两个框同列同高，右侧放操作按钮） =====
+        # ===== 第4行：AT 控制（放最下方；与上面三框同列同高） =====
         f_at = ttk.LabelFrame(set_row, text="AT 控制", padding=(8, 5))
-        f_at.grid(row=2, column=0, sticky="nsew", pady=(0, 4))
+        f_at.grid(row=3, column=0, sticky="nsew", pady=(0, 4))
         ttk.Label(f_at, text="AT口:").grid(row=0, column=0, sticky="w", padx=(2, 4))
         # 旧配置残留的 auto 过渡为空；下拉只列实际 COM 口，由用户手动选择
         if str(self.at_port_var.get()).strip().lower() == "auto":
@@ -19578,6 +20827,148 @@ class App(tk.Tk):
         self.btn_at_send = ttk.Button(f_at, text="发送", width=5, style="Inline.TButton",
                                       command=self._send_at_cmd)
         self.btn_at_send.grid(row=0, column=5, sticky="w", padx=(4, 2))
+
+        # ===== 第3行：温箱设置（高低温试验箱，类似电源控制；与上方仪器行逐列对齐） =====
+        f_ch = ttk.LabelFrame(set_row, text="温箱设置", padding=(8, 5))
+        self.chamber_frame = f_ch
+        f_ch.grid(row=2, column=0, sticky="nsew", pady=(0, 4))
+        # 单行精简布局：与上方电源行逐列对齐
+        #   0/1 型号、2/3 接口、4/5 波特率(串口显示/LAN隐藏，占原站号位)、
+        #   6/7 串口或IP(地址，与上方 IP 地址框同宽)、8/9 温度框、10 程控、11 连接状态；
+        #   读温度/设温/停止按钮组放在 col12，不打乱前 12 列的上下对齐
+        ttk.Label(f_ch, text="温箱:").grid(row=0, column=0, sticky="w", padx=(2, 4))
+        _ch_models = (list(chamber_driver.CHAMBER_MODELS)
+                      if chamber_driver else ["ESPEC SH/SU", "TH1200", "Vostch VT4002", "TestEquity 115", "hengbang"])
+        self.chamber_model_cb = ttk.Combobox(
+            f_ch, textvariable=self.chamber_model_var,
+            values=_ch_models, width=10, state="readonly")
+        self.chamber_model_cb.grid(row=0, column=1, sticky="w")
+        self.chamber_model_cb.bind("<<ComboboxSelected>>", self._on_chamber_model_change)
+        def _ch_model_tip():
+            cur = str(self.chamber_model_var.get()).strip()
+            head = "温箱型号（资料见 docs/Temperature chamber/）：\n"
+            if chamber_driver:
+                body = "\n".join("• %s：%s" % (
+                    m, chamber_driver.CHAMBER_MODELS[m].get("short", ""))
+                    for m in _ch_models)
+                spec = chamber_driver.CHAMBER_MODELS.get(cur)
+                if spec:
+                    body += ("\n\n【当前型号串口线序】%s —— %s\n%s"
+                             % (cur, spec.get("cable_tag", "未实测"),
+                                spec.get("cable", "")))
+                _sum, _rows = chamber_driver.chamber_cable_guide()
+                body += ("\n\n【各型号线序速查】\n"
+                         + "\n".join("• %s：%s" % (m, tag) for m, tag, _ in _rows)
+                         + "\n准则：一端 TxD 接另一端 RxD、GND 共地；"
+                           "RS-485 则 A↔A、B↔B。")
+            else:
+                body = ""
+            return head + body
+        _attach_tip(self.chamber_model_cb, _ch_model_tip)
+        ttk.Label(f_ch, text="接口:").grid(row=0, column=2, sticky="w", padx=(8, 4))
+        self.chamber_link_cb = ttk.Combobox(
+            f_ch, textvariable=self.chamber_link_var,
+            values=list(chamber_driver.chamber_link_modes(
+                self.chamber_model_var.get())) if chamber_driver else ["串口", "LAN"],
+            width=5, state="readonly")
+        self.chamber_link_cb.grid(row=0, column=3, sticky="w")
+        self.chamber_link_cb.bind("<<ComboboxSelected>>",
+                                  lambda _e: self._update_chamber_link_ui())
+        _attach_tip(self.chamber_link_cb,
+                    "温箱连接接口：\n• 串口 = 直接 RS-232/RS-485（填 COM 口，可设波特率）\n"
+                    "• LAN  = 串口服务器/网口透传（填 IP 或 IP:端口，无需波特率）")
+        # 红圈位（col4/5，与上方板号列对齐）：串口时放波特率，LAN 时隐藏；
+        # minsize 保证 LAN 隐藏波特率后 col6/7 地址列仍与上方对齐
+        f_ch.grid_columnconfigure(4, minsize=43)
+        f_ch.grid_columnconfigure(5, minsize=62)
+        self.chamber_baud_lbl = ttk.Label(f_ch, text="波特率:", anchor="w")
+        self.chamber_baud_lbl.grid(row=0, column=4, sticky="w", padx=(2, 0))
+        self.chamber_baud_cb = ttk.Combobox(
+            f_ch, textvariable=self.chamber_baud_var,
+            values=list(chamber_driver.CHAMBER_BAUDS) if chamber_driver
+            else ["4800", "9600", "19200", "38400", "115200"], width=6)
+        self.chamber_baud_cb.grid(row=0, column=5, sticky="w")
+        # 站号（RS-485 从站地址）默认恒为 1，单台温箱直连时非必须，界面不显示；
+        # 保留控件对象与变量（不 grid）；多机总线需改站号时可在 config.json 的 chamber_addr 指定
+        self.chamber_addr_entry = ttk.Entry(f_ch, textvariable=self.chamber_addr_var,
+                                            width=8)
+        self.chamber_addr_lbl_var = tk.StringVar(value="串口:")
+        ttk.Label(f_ch, textvariable=self.chamber_addr_lbl_var, width=7,
+                  anchor="w").grid(row=0, column=6, sticky="w", padx=(8, 2))
+        # col7 固定与上方仪器/电源行 IP 地址输入框(Entry width=14=104px)同宽：
+        # Combobox 自带下拉箭头，width=11 实测 100px < 104px，配合 minsize=104
+        # 使串口下拉框与 LAN IP 框都不撑宽该列，保证 col8 温度标签与上方「通道:」对齐
+        f_ch.grid_columnconfigure(7, minsize=104)
+        # 串口：可输入或下拉选本机 COM 口，也允许直接输数字（如 14 → COM14）
+        self.chamber_port_entry = ttk.Combobox(
+            f_ch, textvariable=self.chamber_port_var,
+            values=self._chamber_com_ports(), width=11, state="normal")
+        self.chamber_port_entry.grid(row=0, column=7, sticky="w")
+        # LAN：普通输入框（无下拉箭头），与串口控件共用同一变量，按接口切换显示
+        self.chamber_port_ip_entry = ttk.Entry(
+            f_ch, textvariable=self.chamber_port_var, width=14)
+        _attach_tip(self.chamber_port_entry,
+                    "串口：下拉选本机 COM 口，或直接输数字（如 14 → COM14）")
+        _attach_tip(self.chamber_port_ip_entry,
+                    "LAN：填温箱 IP 地址或 IP:端口（默认 4001）")
+        # 温度(℃)框读写共用：点【读温度】回填实测值，改数值后点【设温】/回车下发
+        ttk.Label(f_ch, text="温度(℃):", width=7, anchor="w").grid(
+            row=0, column=8, sticky="w", padx=(10, 4))
+        self.chamber_setpoint_entry = ttk.Entry(
+            f_ch, textvariable=self.chamber_setpoint_var, width=9)
+        self.chamber_setpoint_entry.grid(row=0, column=9, sticky="w")
+        self.chamber_setpoint_entry.bind("<Return>",
+                                         lambda _e: self._set_chamber_temp_now())
+        _attach_tip(self.chamber_setpoint_entry,
+                    "温度(℃) 读写共用框：\n"
+                    "• 点【读温度】把当前实测温度回填到此框\n"
+                    "• 输入目标温度后点【设温】（或回车）下发，不启动温补测试\n"
+                    "• 设温后温箱保持运行，点【停止】可停止控温")
+        self.chamber_enable_cb = ttk.Checkbutton(
+            f_ch, text="程控", variable=self.chamber_enable_var,
+            command=self._on_chamber_enable_change)
+        self.chamber_enable_cb.grid(row=0, column=10, sticky="w", padx=(10, 2))
+        self.chamber_label = ttk.Label(f_ch, text="● 未连接", foreground="#888888")
+        self.chamber_label.grid(row=0, column=11, sticky="w", padx=(10, 2))
+        # 控温操作按钮组：放在末列 col12 并靠右对齐（col12 吸收整行剩余宽度，
+        # 按钮组 sticky="e" 贴到温箱框右边缘）；前 12 列与上方逐列对齐不受影响
+        f_ch.grid_columnconfigure(12, weight=1)
+        ch_cmd = ttk.Frame(f_ch)
+        ch_cmd.grid(row=0, column=12, sticky="e", padx=(3, 0))
+        self.btn_chamber_scan = ttk.Button(
+            ch_cmd, text="扫描", width=4, style="Inline.TButton",
+            command=lambda: self._detect_chamber_ports(True))
+        self.btn_chamber_scan.pack(side="left")
+        _attach_tip(self.btn_chamber_scan,
+                    "自动扫描本机串口并识别温箱（打开工具时已自动做过一次）\n"
+                    "• 枚举全部 COM 口，按当前温箱型号逐个只读探测（仅读一次温度，\n"
+                    "  不启动/不设温，不改变温箱状态），能读到温度的口排最前并自动选中\n"
+                    "• 排除 AT 口避免抢占；温箱未开前面板 POWER/TEMP 开关时也可能\n"
+                    "  探测不到，此时全部 COM 口仍会列在下拉框供手动选择")
+        self.btn_chamber_read = ttk.Button(
+            ch_cmd, text="读温", width=4, style="Inline.TButton",
+            command=self._read_chamber_temp_now)
+        self.btn_chamber_read.pack(side="left")
+        _attach_tip(self.btn_chamber_read,
+                    "连接温箱并读取当前实测温度，回填到左侧温度框（不启动温补测试）\n"
+                    "• 勾选【程控】后点此按钮即可验证温箱串口/站号是否正确\n"
+                    "• 温补测试开始时也会自动连接温箱")
+        self.btn_chamber_set = ttk.Button(
+            ch_cmd, text="设温", width=4, style="Inline.TButton",
+            command=self._set_chamber_temp_now)
+        self.btn_chamber_set.pack(side="left")
+        _attach_tip(self.btn_chamber_set,
+                    "独立控温（不启动温补测试）：把左侧温度框的值作为目标温度下发并启动定值运行\n"
+                    "• 温度到位需一定时间，可点【读温】查看当前实测温度\n"
+                    "• 设温后温箱保持运行，点【停止】可停止控温")
+        self.btn_chamber_stop = ttk.Button(
+            ch_cmd, text="停止", width=4, style="Inline.TButton",
+            command=self._stop_chamber_now)
+        self.btn_chamber_stop.pack(side="left")
+        _attach_tip(self.btn_chamber_stop,
+                    "停止温箱定值运行（POWER OFF / 关闭运行线圈），不关闭串口连接")
+        self._on_chamber_model_change()
+
         # 第2行：初始化仪表 | 开始测量
         self.btn_init = ttk.Button(set_row, text="初始化仪表", command=self.initialize,
                                    width=12, style="Bar.TButton")
@@ -19603,7 +20994,7 @@ class App(tk.Tk):
         rat_bar.pack(fill="x", pady=(0, 2))
         self.rat_btns = {}
         for _name in (list(rat_drivers.RAT_CHOICES) if rat_drivers else ["LTE"]):
-            _btn = ttk.Button(rat_bar, text=_name, width=11,
+            _btn = ttk.Button(rat_bar, text=_name, width=12,
                               style="Rat.TButton",
                               command=lambda n=_name: self._on_rat_change(n))
             _btn.pack(side="left", padx=(0, 6))
@@ -19617,13 +21008,29 @@ class App(tk.Tk):
                 "  频段/带宽、指标文案、信道列标题会随制式同步；\n"
                 "  传输/电源/断点/导出流程不变"))
             self.rat_btns[_name] = _btn
+        # 温补入口（跟当前制式走，参数在独立弹框里设置、不占主界面高度）：
+        # 各制式温补方法不同，点开弹框按当前制式分发，避免误套 LTE 算法。
+        self.btn_temp_comp = ttk.Button(
+            rat_bar, text="温补设置", width=12, style="Rat.TButton",
+            command=self._on_temp_comp_click)
+        self.btn_temp_comp.pack(side="left", padx=(0, 6))
+        _attach_tip(self.btn_temp_comp,
+                    "打开当前制式的温补设置弹框（不占主界面高度）：\n"
+                    "• 点【开始温补】后弹框自动关闭，逐点实测进度在「测试结果」区显示\n"
+                    "• 各制式温补方法不同，弹框按当前制式显示对应参数与口径\n"
+                    "• LTE（当前已实现，参考 Crane 平台 PPT page5-9）：\n"
+                    "  设低温/高温/步进、到位保温与切频段等待，逐温度测勾选频段\n"
+                    "  full RB 功率 + at*rftemp=1 → TemperatureTable，\n"
+                    "  TempErr=(22-Power)*100，写 BxTemperatureCompFlag={Y/N} 重生成 txt\n"
+                    "• WCDMA / GSM：温补方法待按各制式口径另行实现")
 
         # 报告图示开关与事后补生成入口（放在制式栏右侧，与制式选择同一行）。
         # xlsx_charts 默认 True；关掉可显著减小全信道报告体积（隐藏 Chart标签
         # 数据页 + 图表 XML），需要时在界面点【报告补图示】对已有 xlsx 再生成。
         self.xlsx_charts_cb = ttk.Checkbutton(
             rat_bar, text="生成图示", variable=self.xlsx_charts_var)
-        self.xlsx_charts_cb.pack(side="right", padx=(6, 2))
+        # 两个右侧控件按『后 pack 靠左』排布：先 pack 报告补图示(右)、
+        # 再 pack 生成图示(左)，实现与之前左右交换（用户要求）。
         _attach_tip(self.xlsx_charts_cb, lambda: (
             "正式导出的 Excel 是否包含图表页（PowerChart/ACLRChart/EVMChart/\n"
             "FreqErrChart/PhaseErrChart/灵敏度Chart/开关谱Chart/调制谱Chart）：\n"
@@ -19632,7 +21039,7 @@ class App(tk.Tk):
             "• 事后要补图：点右侧【报告补图示】选已有 xlsx 即可，不用重测\n"
             "• 测试过程中的 partial 快照不受此开关影响（仍按 partial_charts）"))
         self.btn_add_charts = ttk.Button(
-            rat_bar, text="报告补图示", width=11, style="Inline.TButton",
+            rat_bar, text="报告补图示", width=12, style="Rat.TButton",
             command=self._enhance_report_dialog)
         self.btn_add_charts.pack(side="right", padx=(2, 4))
         _attach_tip(self.btn_add_charts, lambda: (
@@ -19641,6 +21048,23 @@ class App(tk.Tk):
             "• 自动加空值标橙、超限标红、各指标图表页与隐藏标签页\n"
             "• 另存为 <原名>_enhanced.xlsx，原文件保持不动\n"
             "• 若选的已是 enhanced 文件，会先清理旧图再重建，不会重复叠加"))
+        # 后 pack → 靠左：生成图示在报告补图示左侧
+        self.xlsx_charts_cb.pack(side="right", padx=(6, 2))
+
+        # LTE TX/RX 分段粒度开关（2026-12-17 用户要求移到界面）。
+        # 勾选=band_bw：按「频段+带宽」分组，每组测完该组所有信道 TX 再测该组 RX；
+        # 不勾=global：全部组合 TX 跑完再统一测 RX（兼容旧行为）。
+        # 仅 LTE 制式生效；GSM/WCDMA 恒为全局两段式，此勾选对它们无影响。
+        self.phase_band_bw_cb = ttk.Checkbutton(
+            rat_bar, text="按频段带宽分段", variable=self.phase_band_bw_var)
+        self.phase_band_bw_cb.pack(side="right", padx=(6, 2))
+        _attach_tip(self.phase_band_bw_cb, lambda: (
+            "LTE 的 TX/RX 分段方式（仅 LTE 生效，GSM/WCDMA 恒为全局两段式）：\n"
+            "• 勾选（默认）=按频段+带宽分段：每组测完该组 TX 再测该组 RX，\n"
+            "  已完成组即有完整 TX+RX，中断续测不丢组\n"
+            "• 不勾=全局两段式：全部组合 TX 跑完再统一测 RX\n"
+            "  实测某些仪表上 15/20MHz 邻道 INV 时，可切到全局模式规避\n"
+            "• 切换后点【开始测量】生效；已测数据/断点指纹不含此开关"))
 
         # ===== 中间：频段 → 带宽 → 指标，自上而下依次分布 =====
         mid = ttk.Frame(root)
@@ -19763,6 +21187,89 @@ class App(tk.Tk):
             command=self._on_metrics_change)
         self.sensitivity_cb.grid(row=0, column=0, sticky="w", padx=(2, 6), pady=3)
         _attach_sensitivity_tip(self.sensitivity_cb)
+        self.metrics_row = metrics_row
+
+        # ===== 温补设置弹框（独立 Toplevel，按当前制式显示，不占主界面高度） =====
+        tc_dlg = tk.Toplevel(root)
+        tc_dlg.title("温补设置")
+        tc_dlg.withdraw()               # 默认隐藏，点【温补设置】才弹出
+        tc_dlg.transient(root)          # 跟随主窗口，最小化/置顶一致
+        tc_dlg.resizable(False, False)
+        tc_dlg.protocol("WM_DELETE_WINDOW", self._close_tc_dialog)  # 关闭仅隐藏，参数保留
+        self.tc_dialog = tc_dlg
+        tc_panel = ttk.LabelFrame(
+            tc_dlg, text="LTE 温补设置（参考 Crane 平台 PPT page5-9，前期仅支持 LTE）",
+            padding=(8, 4))
+        tc_panel.pack(fill="x", padx=6, pady=(6, 2))
+        self.temp_comp_panel = tc_panel
+        _tc_entry = lambda var, w=8: ttk.Entry(tc_panel, textvariable=var, width=w)
+        ttk.Label(tc_panel, text="低温(℃):").grid(row=0, column=0, sticky="w", padx=(2, 4), pady=2)
+        _tc_entry(self.tc_low_var, 7).grid(row=0, column=1, sticky="w")
+        ttk.Label(tc_panel, text="高温(℃):").grid(row=0, column=2, sticky="w", padx=(10, 4))
+        _tc_entry(self.tc_high_var, 7).grid(row=0, column=3, sticky="w")
+        ttk.Label(tc_panel, text="步进(℃):").grid(row=0, column=4, sticky="w", padx=(10, 4))
+        _tc_entry(self.tc_step_var, 5).grid(row=0, column=5, sticky="w")
+        ttk.Label(tc_panel, text="温度点:").grid(row=0, column=6, sticky="w", padx=(10, 4))
+        ttk.Label(tc_panel, textvariable=self.tc_preview_var,
+                  foreground="#2e7d32").grid(row=0, column=7, sticky="w")
+        ttk.Label(tc_panel, text="到位保温等待(s):").grid(row=1, column=0, sticky="w", padx=(2, 4), pady=2)
+        _tc_entry(self.tc_settle_var, 8).grid(row=1, column=1, sticky="w")
+        _attach_tip(tc_panel,
+                    "温度到位保温等待：达到设定温度后开始保温，期间每 2s 读温监控过冲；\n"
+                    "若曾冲出±容限，须在保温结束前回落到容限内才有效，无过冲则总耗时不变")
+        ttk.Label(tc_panel, text="切频段等待(s):").grid(row=1, column=2, sticky="w", padx=(10, 4))
+        _tc_entry(self.tc_band_settle_var, 8).grid(row=1, column=3, sticky="w")
+        ttk.Label(tc_panel, text="到位容差(℃):").grid(row=1, column=4, sticky="w", padx=(10, 4))
+        _tc_entry(self.tc_tol_var, 6).grid(row=1, column=5, sticky="w")
+        ttk.Label(tc_panel, text="到位超时(s):").grid(row=1, column=6, sticky="w", padx=(10, 4))
+        _tc_entry(self.tc_reach_timeout_var, 8).grid(row=1, column=7, sticky="w")
+        ttk.Label(tc_panel, text="目标功率(dBm):").grid(row=2, column=0, sticky="w", padx=(2, 4), pady=2)
+        _tc_target_entry = _tc_entry(self.tc_target_dbm_var, 6)
+        _tc_target_entry.grid(row=2, column=1, sticky="w")
+        _attach_tip(_tc_target_entry,
+                    "full RB 目标功率：PPT page7 校准 TB 目标 23dBm(part RB) → full RB 为 22dBm；\n"
+                    "TempErr = (目标功率 - 实测 full RB 功率) × 100")
+        ttk.Label(tc_panel, text="读温AT指令:").grid(row=2, column=2, sticky="w", padx=(10, 4))
+        _tc_entry(self.tc_at_cmd_var, 14).grid(row=2, column=3, sticky="w")
+        ttk.Label(tc_panel, text="温补模板:").grid(row=2, column=4, sticky="w", padx=(10, 4))
+        ttk.Entry(tc_panel, textvariable=self.tc_template_var,
+                  width=26).grid(row=2, column=5, sticky="w")
+        ttk.Button(tc_panel, text="选择模板", width=12, style="Bar.TButton",
+                   command=self._choose_temp_comp_template).grid(
+            row=2, column=6, sticky="w", padx=(6, 2))
+        _tc_ch_label = ttk.Label(tc_panel, text="温补信道:")
+        _tc_ch_label.grid(row=3, column=0, sticky="w", padx=(2, 4), pady=2)
+        _attach_tip(_tc_ch_label,
+                    "仅中信道（默认）：每个频段只测中信道 max power 全 RB；\n"
+                    "  · Crane/1602 模板写 TempErr_H=M=L 同值；\n"
+                    "  · ASR8603 模板写 freq1/2/3 同值（H/M/L 功率档同值）。\n"
+                    "高/中/低三信道：每个频段测低/中/高三信道；\n"
+                    "  · ASR8603 模板按 freq1(低)/freq2(中)/freq3(高) 分别填入（部分平台口径）；\n"
+                    "  · Crane/1602 模板无频率维度，仍取中信道值填 H=M=L。")
+        ttk.Radiobutton(tc_panel, text="仅中信道",
+                        variable=self.tc_channel_mode_var, value="mid",
+                        command=self._update_tc_preview).grid(
+            row=3, column=1, sticky="w")
+        ttk.Radiobutton(tc_panel, text="高/中/低三信道",
+                        variable=self.tc_channel_mode_var, value="hlm",
+                        command=self._update_tc_preview).grid(
+            row=3, column=2, sticky="w", columnspan=2)
+        ttk.Label(tc_panel, textvariable=self.tc_channel_hint_var,
+                  foreground="#777777").grid(row=4, column=0, columnspan=8, sticky="w", pady=(2, 0))
+        for _v in (self.tc_high_var, self.tc_low_var, self.tc_step_var,
+                   self.tc_channel_mode_var):
+            _v.trace_add("write", lambda *_a: self._update_tc_preview())
+        self._update_tc_preview()
+        # 弹框底部操作行：开始温补 / 关闭（关闭仅隐藏弹框，参数保留）
+        tc_btn_row = ttk.Frame(tc_dlg)
+        tc_btn_row.pack(fill="x", padx=6, pady=(2, 6))
+        self.btn_tc_start = ttk.Button(
+            tc_btn_row, text="开始温补", width=12, style="Bar.TButton",
+            command=self.start_temp_compensation)
+        self.btn_tc_start.pack(side="right", padx=(6, 0))
+        ttk.Button(tc_btn_row, text="关闭", width=12, style="Bar.TButton",
+                   command=self._close_tc_dialog).pack(side="right")
+
         # 外部衰减（旧版手动输入框已移除，改用 freq_loss_segments 按频段/信道
         # 自动插值补偿 EATT:OUTP/EATT:INP，见 retune_cell + else 快速路径）
 
@@ -19783,7 +21290,15 @@ class App(tk.Tk):
         # 结果区不再预留该行。保留对象以兼容 _show_result 的 config 调用。
         self.elapsed_label = ttk.Label(self.res_frame, text="",
                                        foreground="#4a9eda")
+        # 温补过程状态（如「[温箱] 温度到位，保温等待 60.0s 后开始测试」）
+        # 直接显示在「测试结果」区顶部，与逐点实测数据同处一屏；非温补时空闲不占位。
+        self.tc_live_progress_var = tk.StringVar(value="")
+        self.tc_result_status_label = ttk.Label(
+            self.res_frame, textvariable=self.tc_live_progress_var,
+            foreground="#1565c0", justify="left", anchor="w")
         self._build_result_grid(self.cfg_loaded)
+        # 温补入口在顶部制式栏【温补设置】，逐点实测/进度直接显示在上方「测试结果」区，
+        # log 仍在测试结果最下方；主界面不再额外占用温补按钮栏高度。
         # 初始化功率工况输入框可用状态
         self.after(0, self._on_sens_mode_change)
 
@@ -20139,11 +21654,7 @@ class App(tk.Tk):
             self._refresh_gsm_pcl_hint(), self._refresh_band_bw_summary(),
             self._on_sens_mode_change(),   # PCL 范围变了 → 立即重建 @PCL 指标列
             win.destroy())).pack(side="right", padx=(0, 6))
-        # 弹窗居中（与信道范围对话框同口径）
-        win.update_idletasks()
-        tx = self.winfo_rootx() + (self.winfo_width() - win.winfo_width()) // 2
-        ty = self.winfo_rooty() + (self.winfo_height() - win.winfo_height()) // 2
-        win.geometry("+%d+%d" % (max(0, tx), max(0, ty)))
+        self._center_dialog(win)
         win.grab_set()
 
     def _open_power_custom_range_dialog(self):
@@ -20294,10 +21805,7 @@ class App(tk.Tk):
         ttk.Button(row3, text="确定", command=lambda: (
             self._refresh_power_custom_hint(), self._on_metrics_change(),
             win.destroy())).pack(side="right", padx=(0, 6))
-        win.update_idletasks()
-        tx = self.winfo_rootx() + (self.winfo_width() - win.winfo_width()) // 2
-        ty = self.winfo_rooty() + (self.winfo_height() - win.winfo_height()) // 2
-        win.geometry("+%d+%d" % (max(0, tx), max(0, ty)))
+        self._center_dialog(win)
         win.grab_set()
 
     def _power_scenario_tip(self, key):
@@ -20431,7 +21939,7 @@ class App(tk.Tk):
             w = self.winfo_width()
             if w <= 1:                       # 尚未显示（启动早期）用默认宽
                 w = 1320
-            h = max(860, min(req + 8, 1010))
+            h = max(860, min(req + 8, 1180))
             self.geometry("%dx%d" % (int(w), int(h)))
         except tk.TclError:
             pass
@@ -20922,7 +22430,7 @@ class App(tk.Tk):
         ttk.Label(win, text="选频段×带宽，在「信道/范围」填信道后点【添加】；"
                             "多个用逗号分隔：100, 200-300, CH400；"
                             "同一频段×带宽可反复添加，新组追加不覆盖；"
-                            "未设置的组合保持默认三信道。").pack(
+                            "已设组合原样保留，未设置的组合默认取中间信道。").pack(
                                 anchor="w", padx=10, pady=(10, 6))
         band_names = []
         band_by_name = {}
@@ -21050,12 +22558,12 @@ class App(tk.Tk):
             refresh_list()
 
         def clear_all():
-            """删除所有：清空当前自定义信道范围表（恢复默认三信道）。"""
+            """删除所有：清空当前自定义信道范围表（测量时按默认中间信道补齐）。"""
             if not self.channel_ranges:
                 return
             if not messagebox.askyesno("自定义信道范围",
                                        "删除所有已设置的信道范围？\n"
-                                       "删除后所有频段恢复默认三信道。",
+                                       "删除后测量时各频段按默认中间信道补齐。",
                                        parent=win):
                 return
             self.channel_ranges.clear()
@@ -21088,20 +22596,7 @@ class App(tk.Tk):
                    self.channel_ranges.update(orig), win.destroy())).pack(side="right")
         ttk.Button(row3, text="确定", command=lambda: (
             self._refresh_band_bw_summary(), win.destroy())).pack(side="right", padx=(0, 6))
-        # 弹窗中心对齐主窗口中心（上下左右都居中），不依赖窗口管理器默认位置。
-        # geometry 的 +x+y 定位窗口外框，winfo_root* 给的是客户区；Windows 上
-        # 标题栏/边框会带来十几到几十像素偏差，故按实测残差再校正一次。
-        win.update_idletasks()
-        tx = self.winfo_rootx() + (self.winfo_width() - win.winfo_width()) // 2
-        ty = self.winfo_rooty() + (self.winfo_height() - win.winfo_height()) // 2
-        win.geometry("+%d+%d" % (max(0, tx), max(0, ty)))
-        win.update_idletasks()
-        dx = (self.winfo_rootx() + self.winfo_width() / 2.0) - \
-             (win.winfo_rootx() + win.winfo_width() / 2.0)
-        dy = (self.winfo_rooty() + self.winfo_height() / 2.0) - \
-             (win.winfo_rooty() + win.winfo_height() / 2.0)
-        if abs(dx) > 0.5 or abs(dy) > 0.5:
-            win.geometry("+%d+%d" % (max(0, int(tx + dx)), max(0, int(ty + dy))))
+        self._center_dialog(win)
         win.grab_set()
 
     def _refresh_band_bw_summary(self):
@@ -21257,21 +22752,27 @@ class App(tk.Tk):
             self.log("[配置] config.json 暂不可读，稍后重试")
             return
         self._cfg_mtime = mtime
-        self._apply_link_cfg(data)
         old_ports = normalize_rx_path_ports(
             (self.cfg_loaded or {}).get("rx_path_ports"))
-        if new_ports == old_ports:
-            return
-        self.cfg_loaded["rx_path_ports"] = new_ports
-        self.cfg_loaded["rf_port_combo"] = combo_of_ports(new_ports) or ""
-        self.cfg_loaded["rx_path"] = norm_rx_path(
-            rx_path_from_ui(data.get("rx_path", self.cfg_loaded.get("rx_path", "prx"))))
-        _rf, _rx = rx_path_ports(self.cfg_loaded["rx_path"], self.cfg_loaded)
-        self.cfg_loaded["rf"], self.cfg_loaded["rx"] = _rf, _rx
-        self._refresh_rx_path_ui()
-        self._set_status("已同步 RF 口配置：" + rx_path_desc(
-            self.cfg_loaded["rx_path"], self.cfg_loaded))
-        self.log("[配置] 检测到参数配置变更，RF 口/下拉已自动刷新")
+        # 全量刷新已加载配置：freq_loss_segments / chamber_registers / AT 指令 /
+        # 各类等待时长等非界面项改后立即生效（_read_cfg 由其叠加到测量 cfg）。
+        # 界面上有控件的键仍由 _apply_link_cfg + 下方 RF 口同步，避免打断输入。
+        self.cfg_loaded = normalize_cfg(data)
+        self._apply_link_cfg(data)
+        rf_changed = (new_ports != old_ports)
+        if rf_changed:
+            self.cfg_loaded["rx_path_ports"] = new_ports
+            self.cfg_loaded["rf_port_combo"] = combo_of_ports(new_ports) or ""
+            self.cfg_loaded["rx_path"] = norm_rx_path(
+                rx_path_from_ui(data.get("rx_path", self.cfg_loaded.get("rx_path", "prx"))))
+            _rf, _rx = rx_path_ports(self.cfg_loaded["rx_path"], self.cfg_loaded)
+            self.cfg_loaded["rf"], self.cfg_loaded["rx"] = _rf, _rx
+            self._refresh_rx_path_ui()
+        self._set_status("已同步参数配置：" + (
+            rx_path_desc(self.cfg_loaded["rx_path"], self.cfg_loaded)
+            if rf_changed else "修改已立即生效"))
+        self.log("[配置] 检测到参数配置变更，已全量重载%s" %
+                 ("，RF 口/下拉已自动刷新" if rf_changed else "，非界面参数即时生效"))
 
     def _apply_link_cfg(self, data):
         """把 config.json 的接口/板号/地址/端口同步到界面（外部改文件即时生效）。"""
@@ -21339,6 +22840,176 @@ class App(tk.Tk):
         if notes:
             self._set_status("已同步 config.json：" + "、".join(notes[:3]))
             self.log("[配置] 检测到 config.json 变更：" + "；".join(notes))
+        self._apply_chamber_cfg(data)
+
+    def _apply_chamber_cfg(self, data):
+        """把 config.json 的温箱设置同步到界面（外部改文件即时生效）。
+
+        与仪器/电源行同口径：正在输入的控件不覆盖。温箱串口纯数字自动补 COM
+        前缀（与下拉枚举值、_chamber_params 一致）；接口下拉按当前型号能力限定。
+        这样改 config.json 的 chamber_port 后界面立即更新，关闭回写也不会把
+        外部修改覆盖回旧值。
+        """
+        keys = ("chamber_model", "chamber_link", "chamber_port",
+                "chamber_baud", "chamber_addr", "chamber_enable",
+                "chamber_setpoint")
+        if not any(k in data for k in keys):
+            return
+        notes = []
+        models = (list(chamber_driver.CHAMBER_MODELS)
+                  if chamber_driver else ["ESPEC SH/SU", "TH1200",
+                                          "Vostch VT4002", "TestEquity 115",
+                                          "hengbang"])
+        model = str(data.get("chamber_model") or "").strip()
+        if model in models and str(self.chamber_model_var.get()).strip() != model:
+            self.chamber_model_var.set(model)
+            notes.append("温箱型号→%s" % model)
+        cur_model = str(self.chamber_model_var.get()).strip()
+        modes = (list(chamber_driver.chamber_link_modes(cur_model))
+                 if chamber_driver else ["串口", "LAN"])
+        if getattr(self, "chamber_link_cb", None) is not None:
+            self.chamber_link_cb["values"] = modes
+        if "chamber_link" in data:
+            link = str(data.get("chamber_link") or "").strip()
+            if link not in modes:
+                link = modes[0]
+            if str(self.chamber_link_var.get()).strip() != link:
+                self.chamber_link_var.set(link)
+                notes.append("温箱接口→%s" % link)
+        else:
+            link = str(self.chamber_link_var.get()).strip()
+            if link not in modes:
+                link = modes[0]
+                self.chamber_link_var.set(link)
+        is_lan = link.upper() == "LAN"
+        for key, var, label in (("chamber_baud", self.chamber_baud_var, "波特率"),
+                                ("chamber_addr", self.chamber_addr_var, "站号"),
+                                ("chamber_setpoint", self.chamber_setpoint_var, "温度")):
+            if key not in data:
+                continue
+            val = str(data.get(key) or "").strip()
+            try:
+                focused = (getattr(self, "chamber_setpoint_entry", None) is not None
+                           and self.chamber_setpoint_entry.focus_get()
+                           is self.chamber_setpoint_entry) if key == "chamber_setpoint" else False
+            except Exception:
+                focused = False
+            if val and not focused and str(var.get()).strip() != val:
+                var.set(val)
+                notes.append("温箱%s→%s" % (label, val))
+        if "chamber_enable" in data:
+            en = bool(data.get("chamber_enable"))
+            if bool(self.chamber_enable_var.get()) != en:
+                self.chamber_enable_var.set(en)
+        port = str(data.get("chamber_port") or "").strip()
+        if port:
+            if not is_lan and port.isdigit():
+                port = "COM" + port
+            try:
+                ent = (self.chamber_port_ip_entry if is_lan
+                       else self.chamber_port_entry)
+                focused = ent.focus_get() is ent
+            except Exception:
+                focused = False
+            if not focused and str(self.chamber_port_var.get()).strip() != port:
+                self.chamber_port_var.set(port)
+                notes.append("温箱串口→%s" % port)
+        self._update_chamber_link_ui()
+        if notes:
+            self._set_status("已同步参数配置：" + "、".join(notes[:3]))
+            self.log("[配置] 温箱参数变更：" + "；".join(notes))
+        self._apply_ui_scalar_cfg(data)
+
+    def _var_has_focus(self, var):
+        """判断某 Tk 变量绑定的控件当前是否有输入焦点。"""
+        try:
+            w = self.focus_get()
+            if w is None:
+                return False
+            name = str(var)
+            return (str(w.cget("textvariable") or "") == name
+                    or str(w.cget("variable") or "") == name)
+        except Exception:
+            return False
+
+    def _apply_ui_scalar_cfg(self, data):
+        """把 config.json 中的标量业务参数同步到界面控件（外部改文件即时生效）。
+
+        覆盖温补/测量数值/限值/场景等所有「一键一值」控件；结构化项（制式/频段/
+        带宽/指标勾选/自定义范围）涉及控件重建，仍以启动加载 + 界面操作为准。
+        有焦点的控件不覆盖，避免打断正在输入；值相同不 set，减少无谓 trace。
+        """
+        s_map = (
+            ("instrument", "instrument_var"), ("psu_model", "psu_model_var"),
+            ("psu_voltage", "psu_voltage_var"), ("psu_channel", "psu_channel_var"),
+            ("temp_comp_high", "tc_high_var"), ("temp_comp_low", "tc_low_var"),
+            ("temp_comp_step", "tc_step_var"), ("temp_comp_settle", "tc_settle_var"),
+            ("temp_comp_band_settle", "tc_band_settle_var"),
+            ("temp_comp_tol", "tc_tol_var"),
+            ("temp_comp_reach_timeout", "tc_reach_timeout_var"),
+            ("temp_comp_target_dbm", "tc_target_dbm_var"),
+            ("temp_comp_template", "tc_template_var"),
+            ("temp_comp_at_cmd", "tc_at_cmd_var"),
+            ("temp_comp_channel_mode", "tc_channel_mode_var"),
+            ("freq", "freq_var"), ("enp", "enp_var"), ("eatt", "eatt_var"),
+            ("umar", "umar_var"), ("rsrp", "rsrp_var"), ("pmax", "pmax_var"),
+            ("dl_rb", "dl_rb_var"), ("dl_mod", "dl_mod_var"),
+            ("sens_start", "sens_start_var"), ("sens_stop", "sens_stop_var"),
+            ("sens_step", "sens_step_var"), ("sens_near", "sens_near_var"),
+            ("sens_coarse", "sens_coarse_var"),
+            ("sens_hotspot_margin", "sens_hotspot_margin_var"),
+            ("sens_hotspot_span", "sens_hotspot_span_var"),
+            ("sens_throughput", "sens_throughput_var"),
+            ("bler_subframes", "bler_subframes_var"),
+            ("bler_timeout", "bler_timeout_var"), ("tpc_settle", "tpc_settle_var"),
+            ("evm_lim", "evm_lim_var"), ("aclr_lim", "aclr_lim_var"),
+            ("freq_lim", "freq_lim_var"), ("sens_lim", "sens_lim_var"),
+            ("sens_low_power", "sens_low_power_var"),
+            ("sens_power_mode", "sens_power_mode_var"),
+            ("power_scenario", "sens_power_mode_var"),
+            ("gsm_pcl_mode", "gsm_pcl_mode_var"),
+            ("gsm_pcl_list", "gsm_pcl_list_var"),
+            ("gsm_call_mode", "gsm_call_mode_var"),
+            ("at_port", "at_port_var"), ("at_cmd", "at_cmd_var"),
+        )
+        b_map = (
+            ("xlsx_charts", "xlsx_charts_var"), ("psu_enable", "psu_enable_var"),
+            ("full_scan", "full_scan_var"), ("range_scan", "range_scan_var"),
+        )
+        notes = []
+        for key, attr in s_map:
+            if key not in data:
+                continue
+            var = getattr(self, attr, None)
+            if var is None or self._var_has_focus(var):
+                continue
+            val = "" if data[key] is None else str(data[key]).strip()
+            if str(var.get()).strip() != val:
+                var.set(val)
+                notes.append("%s→%s" % (key, val or "(空)"))
+        for key, attr in b_map:
+            if key not in data:
+                continue
+            var = getattr(self, attr, None)
+            if var is None or self._var_has_focus(var):
+                continue
+            val = bool(data[key]) if isinstance(data[key], bool) else \
+                str(data[key]).strip().lower() in ("1", "true", "yes", "y")
+            if bool(var.get()) != val:
+                var.set(val)
+                notes.append("%s→%s" % (key, "1" if val else "0"))
+        # phase_granularity：界面复选框勾选=band_bw
+        if "phase_granularity" in data:
+            var = getattr(self, "phase_band_bw_var", None)
+            if var is not None and not self._var_has_focus(var):
+                val = str(data["phase_granularity"]).strip().lower() == "band_bw"
+                if bool(var.get()) != val:
+                    var.set(val)
+                    notes.append("phase_granularity→%s" %
+                                 ("band_bw" if val else "global"))
+        if notes:
+            self.log("[配置] 业务参数同步：" + "；".join(notes[:8]) +
+                     ("…" if len(notes) > 8 else ""))
 
     def _on_rx_path_change(self, *_event):
         """兼容旧调用：端口映射由配置驱动，切换下拉无需额外动作。"""
@@ -21556,6 +23227,626 @@ class App(tk.Tk):
             self.log("[仪表] 已切换为 %s，接口下拉已限定为 %s"
                      % (model, "/".join(modes)))
 
+    # ---------------- 温箱控制（类似电源控制） ----------------
+    @staticmethod
+    def _chamber_com_ports():
+        """枚举本机可用 COM 口，供温箱串口下拉选择。"""
+        try:
+            return [p.device for p in serial.tools.list_ports.comports()] if serial else []
+        except Exception:
+            return []
+
+    def _detect_ports(self, manual=False):
+        """一次枚举、双协议交叉探测 AT 口与温箱串口，各自回填下拉框并落盘。
+
+        后台线程全程持有 _PORT_PROBE_LOCK，调用 cross_probe_ports：
+        温箱只读多波特率探测命中 → 归类温箱；其余口发 AT 探测 → 归类 AT。
+        两类按协议互斥、天然不抢口，不再互相排除，故 AT/温箱都不会因对方的
+        旧 config 值被误排除（消除 COM45/COM30 那类互排除死锁）。
+        结果经既有 at_ports / ch_ports 两条消息回主线程刷新 UI 并落盘。
+        """
+        if serial is None:
+            if manual:
+                self.log("[端口] 缺少 pyserial 模块，无法探测串口（pip install pyserial）")
+            return
+        if getattr(self, "_port_probing", False):
+            if manual:
+                self.log("[端口] 上次探测仍在运行（超时 25s 会自动解锁），请稍候再点【检测】")
+            return
+        # Tk 变量只在主线程读取
+        at_prefer = self.at_port_var.get().strip()
+        model = str(self.chamber_model_var.get()).strip()
+        baud = str(self.chamber_baud_var.get()).strip() or None
+        ch_prefer = str(self.chamber_port_var.get()).strip()
+        is_lan = str(self.chamber_link_var.get()).strip().upper() == "LAN"
+        try:
+            addr = int(str(self.chamber_addr_var.get()).strip())
+        except (TypeError, ValueError):
+            addr = None
+        cur_ch = ch_prefer
+        # 已连接并独占的温箱串口：探测必须跳过，否则自己抢自己报 PermissionError 13
+        exclude = []
+        _ch = getattr(self, "chamber", None)
+        if not is_lan and _ch is not None:
+            try:
+                _t = getattr(_ch, "transport", None)
+                _p = getattr(_t, "target", None) or getattr(_t, "port", None)
+                if _p:
+                    exclude = [str(_p).strip()]
+            except Exception:
+                pass
+        self._probe_gen += 1
+        gen = self._probe_gen
+        self._probe_start = time.time()
+        self._port_probing = True
+        self._at_probing = True      # _resolve_at_port_for_run 等它
+        self._ch_probing = True
+        # 硬超时看门狗：Windows 打开/关闭某些 USB Modem 串口可能无限阻塞，
+        # 若无兜底会让 _port_probing 永远为真，【检测】按钮从此静默失效
+        self.after(26000, lambda: self._probe_watchdog(gen))
+
+        def worker():
+            names, at_suggest, at_hits = [], "", []
+            ch_suggest, ch_hits = "", []
+            try:
+                with _PORT_PROBE_LOCK:
+                    ports = [(p.device, (p.description or "").strip())
+                             for p in serial.tools.list_ports.comports()]
+                    names = [dev for dev, _ in ports]
+                    self._enumerated_ports = set(names)
+                    if manual:
+                        for dev, desc in ports:
+                            self.log("[端口] 发现 %s  %s" % (dev, desc or "（无描述）"))
+                    else:
+                        self.log("[端口] 枚举到 %d 个 COM 口：%s" % (
+                            len(names),
+                            "、".join((dev + ("（" + desc + "）" if desc else ""))
+                                      for dev, desc in ports[:8])
+                            + ("…" if len(ports) > 8 else "") if ports else "无"))
+                    res = cross_probe_ports(
+                        ports, at_prefer=at_prefer,
+                        chamber_model="" if is_lan else model,
+                        chamber_baud=baud, chamber_addr=addr,
+                        chamber_prefer=ch_prefer,
+                        chamber_timeout=0.8 if manual else 0.45,
+                        exclude=exclude,
+                        log=self.log)
+                    at_suggest, at_hits = res["at_port"], res["at_hits"]
+                    ch_suggest, ch_hits = res["ch_port"], res["ch_hits"]
+                    at_probe_store(at_suggest, bool(at_suggest))
+                    self._at_confirmed_port = at_suggest
+                    self._chamber_confirmed_port = ch_suggest
+                    if manual:
+                        if not at_suggest:
+                            busy = [d for d, _s, st in at_hits
+                                    if st == "被占用/打不开"]
+                            if busy:
+                                self.log("[AT] %s 打不开（已被其它程序独占：串口助手 / Windows"
+                                         " 电话服务 TapiSrv（ASR Modem 口常见）/ 另一个工具实例）"
+                                         "→ 请关闭占用程序并确保只运行一个本工具；设备管理器里能看到"
+                                         " COM 口 ≠ 本工具能打开" % "、".join(busy))
+                            self.log("[AT] %d 个口全部无 AT 回显（模组未插/未上电/线松，"
+                                     "或端口被占用）" % len(at_hits))
+                        else:
+                            self.log("[AT] 默认选 %s（已实测有 AT 回显）" % at_suggest)
+                        if not is_lan and not ch_suggest and self.chamber is None:
+                            self.log("[温箱] 未识别到 %s 温箱（已列出全部 %d 个 COM 口，"
+                                     "请确认前面板 POWER/TEMP 开关与波特率/接线）"
+                                     % (model, len(names)))
+            except Exception as e:
+                self.log("[端口] 探测异常：%s" % type(e).__name__)
+            finally:
+                # 看门狗已超时的旧线程不得清掉新探测的状态/投递过期结果
+                if gen == self._probe_gen:
+                    self._port_probing = False
+                    self._at_probing = False
+                    self._ch_probing = False
+                    # 复用既有主线程处理逻辑：刷新两个下拉框并落盘（不自动改温箱波特率）
+                    self.msg_queue.put(("at_ports", (names, at_suggest, manual, at_hits)))
+                    self.msg_queue.put(("ch_ports", (names, ch_suggest, manual, cur_ch,
+                                                     is_lan, ch_hits)))
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _probe_watchdog(self, gen):
+        """探测超过 25s 未返回：强制复位探测状态并换新锁，恢复【检测】可用。"""
+        if gen != getattr(self, "_probe_gen", 0) or not getattr(self, "_port_probing", False):
+            return
+        if time.time() - getattr(self, "_probe_start", 0) < 24.0:
+            return
+        global _PORT_PROBE_LOCK
+        self.log("[端口] 探测超过 25s 未完成（某个 COM 口打开/关闭卡住），"
+                 "已强制解锁，可重新点【检测】；请排查最后一条探测日志对应的串口")
+        self._probe_gen += 1
+        self._port_probing = False
+        self._at_probing = False
+        self._ch_probing = False
+        _PORT_PROBE_LOCK = threading.Lock()   # 旧线程仍卡在旧锁上，不阻塞新探测
+        # 至少把已枚举的口刷新到下拉框，避免界面停在过期 COM 号
+        names = sorted(getattr(self, "_enumerated_ports", None) or [])
+        self.msg_queue.put(("at_ports", (names, "", False, [])))
+        self.msg_queue.put(("ch_ports", (names, "", False,
+                                         str(self.chamber_port_var.get()).strip(),
+                                         str(self.chamber_link_var.get()).strip().upper() == "LAN",
+                                         [])))
+
+    def _watch_new_ports(self):
+        """轻量串口热插拔监控：只枚举设备名，出现新增 COM 口才触发交叉识别。
+
+        测量中不打扰；拔口不主动改配置（尊重用户上次选择），只在新口插入时
+        自动把 AT/温箱按协议各归其位并落盘（AT 模组后插上无需点【检测】）。
+        """
+        try:
+            if serial is not None and not self.busy and not getattr(self, "_port_probing", False):
+                names = {p.device for p in serial.tools.list_ports.comports()}
+                prev = getattr(self, "_enumerated_ports", None)
+                self._enumerated_ports = names
+                if prev is not None and (names - prev):
+                    new_ports = "、".join(sorted(names - prev))
+                    self.log("[端口] 检测到新串口 %s，自动重新识别 AT/温箱口" % new_ports)
+                    self._detect_ports(False)
+        except Exception:
+            pass
+        self.after(3000, self._watch_new_ports)
+
+    def _on_chamber_model_change(self, _event=None):
+        """温箱型号切换：接口下拉按型号能力更新，波特率回填该型号默认值。"""
+        model = str(self.chamber_model_var.get()).strip()
+        cb = getattr(self, "chamber_link_cb", None)
+        modes = (list(chamber_driver.chamber_link_modes(model))
+                 if chamber_driver else ["串口", "LAN"])
+        if cb is not None:
+            cb["values"] = modes
+        if str(self.chamber_link_var.get()).strip() not in modes:
+            self.chamber_link_var.set(modes[0])
+        if chamber_driver:
+            spec = chamber_driver.chamber_defaults(model)
+            self.chamber_baud_var.set(str(spec["baud"]))
+            self.chamber_addr_var.set(str(spec["addr"]))
+            if getattr(self, "log_box", None) is not None:
+                self.log("[温箱] 型号 %s 串口线序：%s（详见型号悬停提示）"
+                         % (model, spec.get("cable_tag", "未实测")))
+        self._update_chamber_link_ui()
+        # 换型号后按新型号协议重新做一次双协议交叉探测
+        if str(self.chamber_link_var.get()).strip().upper() != "LAN":
+            self.after(80, lambda: self._detect_ports(False))
+
+    def _update_chamber_link_ui(self):
+        is_lan = str(self.chamber_link_var.get()).strip().upper() == "LAN"
+        lbl = getattr(self, "chamber_addr_lbl_var", None)
+        if lbl is not None:
+            lbl.set("IP 地址:" if is_lan else "串口:")
+        # LAN 走 TCP 透传，波特率仅串口有效 → 隐藏标签与下拉，串口时恢复显示
+        baud_lbl = getattr(self, "chamber_baud_lbl", None)
+        baud_cb = getattr(self, "chamber_baud_cb", None)
+        if baud_lbl is not None:
+            if is_lan:
+                baud_lbl.grid_forget()
+            else:
+                baud_lbl.grid(row=0, column=4, sticky="w", padx=(2, 0))
+        if baud_cb is not None:
+            if is_lan:
+                baud_cb.grid_forget()
+            else:
+                baud_cb.grid(row=0, column=5, sticky="w")
+        # LAN 用 IP 地址定位设备，站号（RS-485 从站/ESPEC 地址）无意义 → 置灰
+        addr = getattr(self, "chamber_addr_entry", None)
+        if addr is not None:
+            addr.configure(state="disabled" if is_lan else "normal")
+        entry = getattr(self, "chamber_port_entry", None)
+        ip_entry = getattr(self, "chamber_port_ip_entry", None)
+        if entry is not None and ip_entry is not None:
+            if is_lan:
+                entry.grid_forget()
+                ip_entry.grid(row=0, column=7, sticky="w")
+            else:
+                ip_entry.grid_forget()
+                entry.grid(row=0, column=7, sticky="w")
+                try:
+                    entry["values"] = self._chamber_com_ports()
+                except Exception:
+                    pass
+            if is_lan and not re.search(r"\d+\.\d+\.\d+\.\d+",
+                                        self.chamber_port_var.get()):
+                self.chamber_port_var.set("")
+            elif not is_lan and self.chamber_port_var.get().strip().startswith("192."):
+                self.chamber_port_var.set("")
+
+    def _on_chamber_enable_change(self):
+        if not bool(self.chamber_enable_var.get()) and self.chamber_label is not None:
+            self.chamber_label.config(text="○ 未程控", foreground="#888888")
+
+    def _chamber_params(self):
+        """把界面温箱设置整理成 ChamberController 参数。"""
+        link = str(self.chamber_link_var.get()).strip()
+        target = str(self.chamber_port_var.get()).strip()
+        # 串口只输入数字时自动补 COM 前缀（如 14 → COM14）
+        if link != "LAN" and target.isdigit():
+            target = "COM" + target
+        return {
+            "model": str(self.chamber_model_var.get()).strip(),
+            "link": link,
+            "target": target,
+            "baud": str(self.chamber_baud_var.get()).strip(),
+            "addr": str(self.chamber_addr_var.get()).strip() or "1",
+            "tcp_port": str(self.chamber_tcp_port_var.get()).strip() or "4001",
+        }
+
+    def _new_chamber(self, log=None):
+        if chamber_driver is None:
+            return None
+        p = self._chamber_params()
+        return chamber_driver.ChamberController(
+            model=p["model"], link=p["link"], target=p["target"],
+            baud=p["baud"], addr=p["addr"], tcp_port=p["tcp_port"],
+            log=log, overrides=(self.cfg_loaded or {}).get("chamber_registers"))
+
+    def _connect_chamber(self, log=None):
+        """连接温箱并读一次温度；与端口探测共用 _PORT_PROBE_LOCK 防抢口。
+
+        2026-12-30 10:28 日志：启动自动探测正打开 COM31 时，手动【读温】
+        并发连接同一串口，报「拒绝访问」并让探测把温箱口误判为未识别。
+        限时等待避免探测线程被某个 COM 卡死时把主线程一起拖死。
+        """
+        if not _PORT_PROBE_LOCK.acquire(timeout=8.0):
+            if log:
+                log("[温箱] 端口探测仍在进行，暂缓连接（稍后重试）")
+            return None
+        try:
+            return self._connect_chamber_unlocked(log)
+        finally:
+            _PORT_PROBE_LOCK.release()
+
+    def _connect_chamber_unlocked(self, log=None):
+        """连接温箱并读一次温度；失败返回 None（不阻断射频测试）。"""
+        if chamber_driver is None:
+            if log:
+                log("[温箱] 缺少 chamber_driver 模块")
+            return None
+        p = self._chamber_params()
+        if not p["target"]:
+            if log:
+                log("[温箱] 未填写串口/地址，跳过温箱连接")
+            if self.chamber_label is not None:
+                self.chamber_label.config(text="● 未连接", foreground="#888888")
+            return None
+        if self.chamber is not None:
+            try:
+                self.chamber.close()
+            except Exception:
+                pass
+            self.chamber = None
+        ch = None
+        last_err = None
+        # 温箱严格用配置里的固定波特率，不自动切换（2026-12-29 现场 9600/19200/4800
+        # 三档全无响应，切波特率无收益反拖慢并叠加抢口）；仅串口被瞬时占用时短重试。
+        for attempt in range(3):
+            try:
+                ch = self._new_chamber(log)
+                if log and attempt == 0:
+                    _where = ("%s:%s" % (ch.transport.tcp_host, ch.transport.tcp_port)
+                              if p["link"] == "LAN" else "%s @%s" % (p["target"], p["baud"]))
+                    log("[温箱] 连接中：%s %s → %s（协议 %s，站号 %s）" % (
+                        p["model"], p["link"], _where, ch.protocol, p["addr"]))
+                desc = ch.connect()
+                self.chamber = ch
+                if self.chamber_label is not None:
+                    self.chamber_label.config(text="● 已连接", foreground="#2e7d32")
+                if log:
+                    log("[温箱] 连接成功：%s %s" % (p["model"], desc))
+                return ch
+            except Exception as e:
+                last_err = e
+                if ch is not None:
+                    try:
+                        ch.close()
+                    except Exception:
+                        pass
+                    ch = None
+                _denied = isinstance(e, PermissionError) or "拒绝访问" in str(e)
+                if _denied and attempt < 2:
+                    if log:
+                        log("[温箱] 串口被占用（拒绝访问），%.1fs 后重试(%d/3)…"
+                            % (1.5, attempt + 1))
+                    time.sleep(1.5)
+                    continue
+                break
+        if self.chamber_label is not None:
+            self.chamber_label.config(text="⚠️ 连接失败", foreground="#e67e22")
+        if log:
+            _denied = isinstance(last_err, PermissionError) or "拒绝访问" in str(last_err)
+            if _denied:
+                log("[温箱] 连接失败：%s（COM 口被其它程序占用：串口助手/参考温箱工具/"
+                    "本工具 AT 探测，或驱动权限异常；设备管理器能看到 COM 口 ≠ 能打开）"
+                    % last_err)
+            else:
+                log("[温箱] 连接失败：%s" % last_err)
+            if p["link"] != "LAN":
+                _spec = chamber_driver.CHAMBER_MODELS.get(p["model"], {})
+                log("[温箱] 线序核对：%s —— %s" % (
+                    _spec.get("cable_tag", "未实测"),
+                    _spec.get("cable", "以【读温】能返回温度为准确认")))
+        return None
+
+    def _read_chamber_temp_now(self):
+        """【读温度】按钮：后台连接温箱并读一次当前实测温度。"""
+        if getattr(self, "busy", False):
+            messagebox.showinfo("忙", "请等待当前操作结束。")
+            return
+        threading.Thread(target=self._read_chamber_temp_worker, daemon=True).start()
+
+    def _read_chamber_temp_worker(self):
+        try:
+            ch = self._connect_chamber(self.log)
+            if ch is None:
+                self.msg_queue.put(("auto_notice", (
+                    "温箱连接失败",
+                    "未能读取温箱温度。请检查【温箱设置】的串口/地址、站号、波特率与接线。")))
+                return
+            t = ch.read_temperature()
+            if t is None:
+                self.msg_queue.put(("auto_notice", ("温箱无响应",
+                                                   "温箱已连接但读温度无响应，请检查站号与协议设置。")))
+                return
+            # 回填到读写共用的温度框（主线程设置，避免后台线程直接操作 Tk 变量）
+            self.msg_queue.put(("chamber_temp", t))
+            self.msg_queue.put(("auto_notice", (
+                "温箱当前温度", "%s 当前实测温度：%.1f ℃" % (
+                    self.chamber_model_var.get(), t))))
+        except Exception as e:
+            self.msg_queue.put(("error", "读温箱温度失败：%s" % e))
+
+    def _set_chamber_temp_now(self):
+        """【设温】按钮：独立控温，连接温箱 → 设定目标温度 → 启动定值运行。"""
+        if getattr(self, "busy", False):
+            messagebox.showinfo("忙", "请等待当前操作结束。")
+            return
+        try:
+            target = float(self.chamber_setpoint_var.get().strip())
+        except (TypeError, ValueError):
+            messagebox.showwarning("温度无效", "请输入有效的目标温度（℃），例如 25 或 -40。")
+            return
+        threading.Thread(target=self._set_chamber_target_worker,
+                         args=(target,), daemon=True).start()
+
+    def _set_chamber_target_worker(self, target):
+        """后台执行独立设温，避免阻塞 GUI。"""
+        try:
+            ch = self._connect_chamber(self.log)
+            if ch is None:
+                self.msg_queue.put(("auto_notice", (
+                    "温箱连接失败",
+                    "未能连接温箱设定温度。请检查【温箱设置】的串口/地址、站号、波特率与接线。")))
+                return
+            ok = bool(ch.set_temperature(target, verify=True))
+            ch.start()
+            cur = ch.read_temperature()
+            msg = "%s 设定目标 %.1f℃%s" % (
+                self.chamber_model_var.get(), target,
+                "" if ok else "（设定未生效：检查面板【设置保护/远程设定】与报警上下限）")
+            if cur is not None:
+                msg += "，当前实测 %.1f℃（升温/降温到位需一定时间，可点【读温度】查看）" % cur
+            self.log("[温箱] " + msg)
+            self.msg_queue.put(("auto_notice", ("温箱设温", msg)))
+        except Exception as e:
+            self.msg_queue.put(("error", "温箱设温失败：%s" % e))
+
+    def _stop_chamber_now(self):
+        """【停止】按钮：停止温箱定值运行。"""
+        if getattr(self, "busy", False):
+            messagebox.showinfo("忙", "请等待当前操作结束。")
+            return
+        threading.Thread(target=self._stop_chamber_worker, daemon=True).start()
+
+    def _stop_chamber_worker(self):
+        try:
+            ch = self.chamber if self.chamber is not None else self._connect_chamber(self.log)
+            if ch is None:
+                self.msg_queue.put(("auto_notice", (
+                    "温箱连接失败", "未能连接温箱，无法停止控温。")))
+                return
+            ch.stop()
+            self.log("[温箱] 已停止定值运行")
+            self.msg_queue.put(("auto_notice", ("温箱已停止", "温箱定值运行已停止。")))
+        except Exception as e:
+            self.msg_queue.put(("error", "停止温箱失败：%s" % e))
+
+    # ---------------- LTE 温补面板 ----------------
+    def _update_tc_preview(self):
+        lbl = getattr(self, "tc_preview_var", None)
+        if lbl is None or temp_comp is None:
+            return
+        try:
+            pts = temp_comp.temp_comp_points(
+                self.tc_high_var.get(), self.tc_low_var.get(),
+                self.tc_step_var.get())
+            txt = ",".join("%g" % p for p in pts)
+            if len(txt) > 90:
+                txt = txt[:87] + "..."
+            lbl.set("%d点(步进%s℃)：%s" %
+                    (len(pts), self.tc_step_var.get().strip(), txt))
+        except ValueError as e:
+            lbl.set(str(e))
+        hint = getattr(self, "tc_channel_hint_var", None)
+        if hint is not None:
+            mode = str(getattr(self, "tc_channel_mode_var", None) and
+                       self.tc_channel_mode_var.get() or "mid").strip().lower()
+            if mode == "hlm":
+                hint.set("模板路径空=内置默认(Crane)；频段/带宽在上方勾选，每频段测低/中/高三信道 "
+                         "→ ASR8603 的 freq1/2/3；总测点 = 温度点数 × 频段数 × 3")
+            else:
+                hint.set("模板路径空=内置默认(Crane)；频段/带宽在上方勾选，每频段取中信道 "
+                         "→ H=M=L 同值；总测点 = 温度点数 × 频段数")
+
+    def _choose_temp_comp_template(self):
+        path = filedialog.askopenfilename(
+            title="选择温补模板 txt（只按勾选频段改 Flag 与实测数组）",
+            filetypes=[("温补文件", "*.txt"), ("所有文件", "*.*")])
+        if path:
+            self.tc_template_var.set(path)
+
+    def _apply_tc_dialog_rat(self):
+        """按当前制式设置温补弹框标题与【开始温补】可用状态。
+
+        各制式温补方法不同：LTE 已实现（Crane/ASR8603 口径），
+        WCDMA / GSM 尚未实现，不允许误套 LTE 算法。
+        """
+        dlg = getattr(self, "tc_dialog", None)
+        if dlg is None:
+            return
+        cur = str(self.rat_var.get()).strip().upper() or "LTE"
+        if cur == "LTE":
+            title = "LTE 温补设置（参考 Crane 平台 PPT page5-9，前期仅支持 LTE）"
+        else:
+            title = "%s 温补设置（该制式温补方法尚未实现，当前仅支持 LTE）" % cur
+        if getattr(self, "temp_comp_panel", None) is not None:
+            self.temp_comp_panel.configure(text=title)
+        dlg.title("%s 温补设置" % cur)
+        self._update_tc_preview()
+        self.btn_tc_start.config(state="normal" if cur == "LTE" else "disabled")
+        return cur
+
+    def _center_dialog(self, win):
+        """把弹框客户区中心对齐主窗口客户区中心（上下左右均居中）。
+
+        geometry 的 +x+y 定位的是窗口外框（含标题栏/边框），winfo_root* 给的
+        是客户区左上角，二者相差标题栏/边框尺寸（Windows 约 8×31px）。用主窗口
+        自身 geometry 外框坐标与 winfo_root 客户区坐标之差得到该偏移，一次算出
+        弹框外框目标位置；纯几何计算，不触发 update()/事件循环重入。
+        """
+        try:
+            import re
+            g = self.geometry()
+            m = re.search(r"([+-])(\d+)([+-])(\d+)$", g)
+            if m:
+                ox = -int(m.group(2)) if m.group(1) == "-" else int(m.group(2))
+                oy = -int(m.group(4)) if m.group(3) == "-" else int(m.group(4))
+                offx = self.winfo_rootx() - ox
+                offy = self.winfo_rooty() - oy
+            else:
+                offx = offy = 0
+            # 主窗口客户区中心
+            mcx = self.winfo_rootx() + self.winfo_width() / 2.0
+            mcy = self.winfo_rooty() + self.winfo_height() / 2.0
+            # 弹框客户区尺寸（resizable=False 时 req 即最终尺寸，不依赖是否已映射）
+            win.update_idletasks()
+            dw, dh = win.winfo_reqwidth(), win.winfo_reqheight()
+            # 弹框外框位置 = 期望客户区左上角 - 边框偏移
+            gx = int(round(mcx - dw / 2.0 - offx))
+            gy = int(round(mcy - dh / 2.0 - offy))
+            win.geometry("+%d+%d" % (max(0, gx), max(0, gy)))
+        except (tk.TclError, ValueError, AttributeError):
+            pass
+
+    def _on_temp_comp_click(self):
+        """点击【温补设置】：弹出当前制式的温补设置弹框（不占主界面高度）。"""
+        if getattr(self, "busy", False):
+            messagebox.showwarning("测量中", "测量进行中不能打开温补设置，请先暂停或停止。")
+            return
+        dlg = getattr(self, "tc_dialog", None)
+        if dlg is None:
+            return
+        cur = self._apply_tc_dialog_rat() or "LTE"
+        dlg.deiconify()
+        self._center_dialog(dlg)
+        dlg.lift()
+        self.log("[温补] 打开 %s 温补设置弹框%s" %
+                 (cur, "" if cur == "LTE" else "（方法尚未实现）"))
+
+    def _close_tc_dialog(self):
+        """关闭温补设置弹框：隐藏并保留参数，逐点进度直接显示在「测试结果」区。"""
+        dlg = getattr(self, "tc_dialog", None)
+        if dlg is not None:
+            dlg.withdraw()
+
+    def _tc_live_clear(self):
+        """清空「测试结果」区的温补数据并恢复射频列。"""
+        self._clear_result_rows()
+        self._rebuild_result_columns(self.cfg_loaded)
+        self._tc_live_progress("")
+
+    def _tc_live_progress(self, text):
+        """主线程安全更新「测试结果」区顶部的温补状态行（工作线程走 msg_queue）。"""
+        text = str(text or "")
+        var = getattr(self, "tc_live_progress_var", None)
+        if var is not None:
+            var.set(text)
+        lbl = getattr(self, "tc_result_status_label", None)
+        if lbl is not None:
+            show = bool(text.strip())
+            mapped = lbl.winfo_ismapped()
+            if show and not mapped:
+                # res_frame 内四象限表用 grid 布局（row0~2），状态行放 row3 同用 grid，
+                # 不能混用 pack（Tk 会报 cannot use geometry manager pack inside ...）
+                lbl.grid(row=3, column=0, columnspan=3, sticky="ew", pady=(2, 0))
+                self._fit_window_height()
+            elif not show and mapped:
+                lbl.grid_remove()
+                self._fit_window_height()
+
+    def _tc_live_append(self, text):
+        """兼容旧调用：逐点数据已改在「测试结果」区表格显示，不再占独立文本区。"""
+        pass
+
+    @staticmethod
+    def _tc_result_latest_csv():
+        """按修改时间找 result/（及 logs/ 兜底）里最新的 TempComp_*.csv。"""
+        import glob as _glob
+        cands = []
+        for d in (RESULT_DIR, LOG_DIR):
+            try:
+                cands.extend(_glob.glob(os.path.join(d, "TempComp_*.csv")))
+            except Exception:
+                pass
+        return max(cands, key=lambda p: (os.path.getmtime(p), p)) if cands else ""
+
+    def _tc_result_enter_mode(self, csv_path=None, clear=True):
+        """把原 LTE「测试结果」表追加温补列（固定前 4 列不变，不新增结果框）。"""
+        self._tc_result_mode = True
+        self._build_result_grid(self.cfg_loaded, tc_mode=True)
+        if clear:
+            self._clear_result_rows()
+        if csv_path:
+            self.log("[温补] 测试结果区显示：%s" % csv_path)
+
+    def _tc_result_append(self, rec, target_dbm=None):
+        """把一条温补实测记录追加到原「测试结果」表（固定 4 列 + 温补列）。"""
+        if not isinstance(rec, dict):
+            return
+        vals = tc_row_to_grid(rec, target_dbm)
+        try:
+            self._append_result_row(vals, [False] * len(vals))
+        except Exception:
+            pass
+
+    def _tc_result_import_latest(self, csv_path=None):
+        """读取 result 目录最新的 TempComp_*.csv 填入原「测试结果」表。"""
+        import csv as _csv
+        path = csv_path or self._tc_result_latest_csv()
+        if not path or not os.path.exists(path):
+            messagebox.showinfo("温补结果",
+                                "未在 result 目录找到 TempComp_*.csv 温补记录。")
+            return
+        try:
+            with open(path, "r", encoding="utf-8-sig", newline="") as f:
+                rows = list(_csv.reader(f))
+            self._tc_result_enter_mode(path, clear=True)
+            _imported = 0
+            for row in rows[1:]:
+                # 跳过尾部空行与「汇总」耗时统计行
+                if not row or not str(row[0]).strip() or \
+                        str(row[0]).strip() == "汇总":
+                    continue
+                vals = tc_row_to_grid(dict(zip(TC_RESULT_COLS, row)))
+                self._append_result_row(vals, [False] * len(vals))
+                _imported += 1
+            self._tc_live_progress("已导入 %s：%d 条温补实测数据" %
+                                   (os.path.basename(path), _imported))
+            self.log("[温补] 已导入结果表：%s（%d 条）" %
+                     (path, _imported))
+        except Exception as e:
+            messagebox.showerror("温补结果", "读取 %s 失败：%s" % (path, e))
+
     def _on_rat_change(self, name, _event=None):
         """制式切换：切全局 profile + 原地重建界面（频段/带宽/指标/结果表）。
 
@@ -21584,6 +23875,15 @@ class App(tk.Tk):
         if saved is None:
             saved = self._default_band_selection_for(name)
         self._apply_band_selection(saved)
+        # 自定义信道模式下切制式：给新制式刚勾选的 (频段,带宽) 补默认中间信道，
+        # 否则 channel_ranges 里只有旧制式 key（如 OB1/OB2），GSM 频段查不到
+        # 范围 → build_combos 回退三信道（2026-12-17 用户反馈）。
+        if getattr(self, "range_scan_var", None) and self.range_scan_var.get():
+            _pairs = [(b, w) for b in ALL_BANDS if self.band_vars[b].get()
+                      for w in BW_CHOICES if w in band_supported_bws(b)
+                      and self.band_bw_vars[b][w].get()]
+            self.channel_ranges = ensure_default_mid_channel_ranges(
+                _pairs, self.channel_ranges)
 
         prof = RAT
         # 整块重建频段×带宽矩阵（ALL_BANDS / 带宽列都变了，只改变量不够）
@@ -21609,6 +23909,10 @@ class App(tk.Tk):
                  (name, "原 LTE 命令树" if prof is None else
                   "%s 命令树，%d 个频段" % (prof.label, len(prof.load_bands()[0]))))
         self._set_status("已切换到 %s（频段/带宽/指标已同步，无需重启）" % name)
+        # 温补弹框若正打开，随制式同步标题与【开始温补】可用状态
+        _dlg = getattr(self, "tc_dialog", None)
+        if _dlg is not None and _dlg.winfo_ismapped():
+            self._apply_tc_dialog_rat()
         self.save_settings()   # rat 与当前制式的频段选择立即写入 config.json
 
     def _on_psu_model_change(self, _event=None):
@@ -21730,57 +24034,12 @@ class App(tk.Tk):
     AT_PROBE_HINTS = ("modem", "asr", "at ", "at-", "serial")  # 描述关键词 → 优先探测
 
     def _detect_at_ports(self, manual=False):
-        """枚举 COM 口 + 主动探测哪个口真能应答 AT，回填下拉框。
+        """AT【检测】入口：统一走双协议交叉探测（AT/温箱各归其位）。"""
+        self._detect_ports(manual)
 
-        manual=True 由【检测】按钮触发（逐个口写日志）；启动时静默跑一次。
-        2026-12-03 起不再只看描述：配置里残留的 COM1（主板串口）能枚举到却永远
-        没有 AT 回显，只按枚举结果保留它 → 初始化时 CFUN/AT*BAND 全零回显、
-        2 次即熔断，GSM 根本建不起链路。现在开串口发 AT 实测，只认有回显的口。
-        """
-        if serial is None:
-            self.log("[AT] 缺少 pyserial 模块，AT 控制不可用（pip install pyserial）")
-            return
-        # Tk 变量只能在主线程读，先取出配置口（探测时排最前先试）
-        prefer = self.at_port_var.get().strip()
-        self._at_probing = True
-
-        def worker():
-            names, suggest, hits = [], "", []
-            try:
-                ports = [(p.device, (p.description or "").strip())
-                         for p in serial.tools.list_ports.comports()]
-                names = [dev for dev, _ in ports]
-                if not ports:
-                    if manual:
-                        self.log("[AT] 未发现任何 COM 口（请检查 DUT USB 是否插好）")
-                    at_probe_store("", False)
-                else:
-                    if manual:
-                        for dev, desc in ports:
-                            self.log("[AT] 发现 %s  %s" % (dev, desc or "（无描述）"))
-                    # 主动探测：配置口排最前，能应答就直接用它
-                    suggest, hits = probe_at_port(ports, prefer=prefer,
-                                                  log=self.log if manual else None)
-                    at_probe_store(suggest, bool(suggest))
-                    if not suggest:
-                        busy = [d for d, _s, st in hits if st == "被占用/打不开"]
-                        if busy:
-                            self.log("[AT] %s 打不开（已被其它程序占用：串口助手/别的测试工具"
-                                     "都开着同一个口）→ 请关掉占用程序；设备管理器里能看到"
-                                     " COM 口 ≠ 本工具能打开" % "、".join(busy))
-                        self.log("[AT] %d 个口全部无 AT 回显（模组未插/未上电/线松，"
-                                 "或端口被占用）" % len(ports))
-                    elif manual:
-                        self.log("[AT] 默认选 %s（modem device 优先，已实测有回显）"
-                                 % suggest)
-            except Exception as e:
-                self.log("[AT] 端口枚举异常: %s" % type(e).__name__)
-            finally:
-                self._at_probing = False
-                # 带上 manual / hits：手动【检测】与启动探测都要能按结果换口
-                self.msg_queue.put(("at_ports", (names, suggest, manual, hits)))
-
-        threading.Thread(target=worker, daemon=True).start()
+    def _detect_chamber_ports(self, manual=False):
+        """温箱【扫描】入口：统一走双协议交叉探测（AT/温箱各归其位）。"""
+        self._detect_ports(manual)
 
     def _resolve_at_port_for_run(self, cfg, wait_s=8.0, probe_if_missing=True,
                                  force_probe=False):
@@ -21804,7 +24063,12 @@ class App(tk.Tk):
                 ports = [(p.device, (p.description or "").strip())
                          for p in serial.tools.list_ports.comports()]
                 if ports:
-                    probed, _hits = probe_at_port(ports, prefer=cur, log=self.log)
+                    # 与温箱探测/连接共用锁，排除已确认温箱口，避免上电补探抢口
+                    _ch_ex = ([self._chamber_confirmed_port]
+                              if self._chamber_confirmed_port else [])
+                    with _PORT_PROBE_LOCK:
+                        probed, _hits = probe_at_port(ports, prefer=cur,
+                                                      log=self.log, exclude=_ch_ex)
                     ok = bool(probed)
                     at_probe_store(probed, ok)
                     _busy = [d for d, _s, st in _hits if st == "被占用/打不开"]
@@ -22004,6 +24268,13 @@ class App(tk.Tk):
                 _b.config(state=state)
             except tk.TclError:
                 pass
+        for _b in (getattr(self, "btn_temp_comp", None),
+                   getattr(self, "btn_tc_start", None)):
+            if _b is not None:
+                try:
+                    _b.config(state=state)
+                except tk.TclError:
+                    pass
         # 暂停/停止只在测量进行中可用：初始化时 _run_stop 还是 None（那是
         # _init_worker，不是测量线程），此时即使 busy 也得置灰。
         _run_state = "normal" if (busy and self._run_stop is not None) else "disabled"
@@ -22081,13 +24352,18 @@ class App(tk.Tk):
 
     def _read_cfg(self):
         cfg = dict(CONFIG_DEFAULTS)
+        # config.json 全部键叠加到默认配置上，确保【参数配置】里改的非界面参数
+        # （freq_loss_segments/chamber_registers/AT 指令/各类等待时长等）立即
+        # 进入测量 cfg；界面上有对应控件的键在下方 cfg.update({...}) 里被界面
+        # 当前值覆盖（界面优先），热加载只负责让文件里的非界面项即时生效。
+        cfg.update(self.cfg_loaded or {})
         # 非界面项（只能改 config.json）：从已加载配置原样带过来，否则每次保存
         # 都会被 CONFIG_DEFAULTS 覆盖 —— 包括 AT 锁网/呼叫指令、TDD 帧结构、
         # 注册等待时长等。界面上有对应控件的键不在此列（由下面 UI 值覆盖）。
         for _k in ("at_tdd_cmds", "at_lock_enable", "at_lock_lte",
                    "at_lock_wcdma", "at_lock_gsm",
                    "gsm_call_dial_cmd", "gsm_call_answer_cmd",
-                   "phase_split", "phase_granularity"):
+                   "phase_split"):
             if _k in (self.cfg_loaded or {}):
                 cfg[_k] = self.cfg_loaded[_k]
         _rx_mode = rx_path_from_ui(self.rx_path_var.get())
@@ -22103,6 +24379,9 @@ class App(tk.Tk):
         cfg.update({
             "rat": self.rat_var.get().strip(),
             "xlsx_charts": bool(self.xlsx_charts_var.get()),  # 正式导出是否带图示
+            # LTE TX/RX 分段粒度：界面复选框驱动（勾选=band_bw，不勾=global）
+            "phase_granularity": ("band_bw" if self.phase_band_bw_var.get()
+                                  else "global"),
             "instrument": self.instrument_var.get().strip(),
             "psu_model": self.psu_model_var.get().strip(),
             "cmw_ip": _cmw_lan,
@@ -22124,6 +24403,26 @@ class App(tk.Tk):
             "psu_voltage": self.psu_voltage_var.get().strip(),
             "psu_readv": True,   # 电压/电流默认记录，无勾选框
             "psu_samples": PSU_DEFAULT_SAMPLES,
+            # 温箱控制（独立于电源）
+            "chamber_model": self.chamber_model_var.get().strip(),
+            "chamber_enable": bool(self.chamber_enable_var.get()),
+            "chamber_link": self.chamber_link_var.get().strip(),
+            "chamber_port": self.chamber_port_var.get().strip(),
+            "chamber_baud": self.chamber_baud_var.get().strip(),
+            "chamber_addr": self.chamber_addr_var.get().strip(),
+            "chamber_tcp_port": self.chamber_tcp_port_var.get().strip(),
+            "chamber_setpoint": self.chamber_setpoint_var.get().strip(),
+            # LTE 温补参数
+            "temp_comp_high": self.tc_high_var.get().strip(),
+            "temp_comp_low": self.tc_low_var.get().strip(),
+            "temp_comp_step": self.tc_step_var.get().strip(),
+            "temp_comp_settle": self.tc_settle_var.get().strip(),
+            "temp_comp_band_settle": self.tc_band_settle_var.get().strip(),
+            "temp_comp_tol": self.tc_tol_var.get().strip(),
+            "temp_comp_reach_timeout": self.tc_reach_timeout_var.get().strip(),
+            "temp_comp_target_dbm": self.tc_target_dbm_var.get().strip(),
+            "temp_comp_template": self.tc_template_var.get().strip(),
+            "temp_comp_at_cmd": self.tc_at_cmd_var.get().strip(),
             "freq": self.freq_var.get().strip(),
             "enp": self.enp_var.get().strip(),
             "eatt": self.eatt_var.get().strip(),
@@ -22188,6 +24487,13 @@ class App(tk.Tk):
         # 信道按 (频段, 带宽) 从本目录 specs\LTE\bands.json 的 R19 数据取
         if cfg["range_scan"]:
             cfg["full_scan"] = False   # 配置文件里同时为真时以自定义范围为准
+            # 兜底：自定义开启但当前勾选的 (频段,带宽) 缺范围（如切制式后 GSM
+            # 频段无 key、或手改配置），补默认中间信道，避免静默回退三信道。
+            # 只补当前 pairs，其它制式已设范围原样保留。
+            _cur_pairs = [(b, w) for b in cfg["bands"]
+                          for w in (cfg.get("band_bws") or {}).get(b, [])]
+            cfg["channel_ranges"] = ensure_default_mid_channel_ranges(
+                _cur_pairs, cfg["channel_ranges"])
         ranges = cfg["channel_ranges"] if cfg["range_scan"] else None
         combos, skipped = build_combos(cfg["bands"], band_bws,
                                        full_scan=bool(cfg.get("full_scan")),
@@ -22338,6 +24644,757 @@ class App(tk.Tk):
         except Exception:
             pass
 
+    def _save_chamber_port_only(self):
+        """只把温箱串口写回 config.json，绕过其它业务校验（类似 _save_at_port_only）。"""
+        try:
+            data = {}
+            if os.path.isfile(CONFIG_PATH):
+                with open(CONFIG_PATH, "r", encoding="utf-8") as f:
+                    data = json.load(f)
+            port = self.chamber_port_var.get().strip()
+            if data.get("chamber_port") == port:
+                return
+            data["chamber_port"] = port
+            save_config(data)
+            if isinstance(getattr(self, "cfg_loaded", None), dict):
+                self.cfg_loaded["chamber_port"] = port
+        except Exception:
+            pass
+
+    # ---------------- LTE 温补流程 ----------------
+    def _temp_comp_at_query(self, port, cmd, log=None, wait=3.0):
+        """在 AT 口下发 at*rftemp=1 并解析 *RFTEMP:0,1004 → TemperatureTable。
+
+        只读查询，不参与 AT 熔断计数（读不到不影响 CFUN/锁网主流程）；
+        与手动 AT / 掉线恢复共用 _AT_SER_LOCK 避免抢同一串口。
+        """
+        if not port or not serial:
+            return None, ""
+        try:
+            with _AT_SER_LOCK:
+                ser = serial.Serial(port, AT_PORT_BAUD, timeout=1.0)
+                try:
+                    ser.dtr = True
+                    ser.rts = True
+                    time.sleep(0.3)
+                    ser.reset_input_buffer()
+                    ser.write((cmd + "\r\n").encode())
+                    if log:
+                        log("[温补AT] %s > %s" % (port, cmd))
+                    t0 = time.time()
+                    lines = []
+                    while time.time() - t0 < wait:
+                        _raise_if_stopped()
+                        data = ser.readline()
+                        if not data:
+                            continue
+                        line = data.decode(errors="replace").strip()
+                        if line:
+                            if log:
+                                log("[温补AT] %s < %s" % (port, line))
+                            lines.append(line)
+                        if (line.lower() in ("ok", "error") or
+                                line.lower().startswith("+cme error")):
+                            break
+                    blob = "\n".join(lines)
+                    val = (chamber_driver.parse_rftemp_response(blob)
+                           if chamber_driver else None)
+                    if log:
+                        log("[温补AT] TemperatureTable=%s" % (
+                            val if val is not None else "未解析到"))
+                    return val, blob
+                finally:
+                    ser.close()
+        except RunStopped:
+            raise
+        except Exception as e:
+            if log:
+                log("[温补AT] 异常：%s %s" % (type(e).__name__, e))
+            return None, ""
+
+    @staticmethod
+    def _temp_comp_band_list(cfg, channel_mode="mid"):
+        """生成温补测试组合列表 [(band,bw,earfcn,key,pos),...]，pos ∈ {低,中,高}。
+
+        channel_mode:
+          "mid" —— 每个勾选频段取『中』信道（1 条）；
+                   Crane 格式填 TempErr_H=M=L 同值，ASR8603 格式 freq1/2/3 同值。
+          "hlm" —— 每个勾选频段取低/中/高三信道（3 条，来自 3GPP 标准三点）；
+                   ASR8603 格式按 freq1(低)/freq2(中)/freq3(高) 分别填入，
+                   Crane 格式仍只取中信道值填 H=M=L（无频率维度）。
+        """
+        if temp_comp is None:
+            return []
+        combos = cfg.get("combos") or []
+        out = []
+        for b in (cfg.get("bands") or []):
+            cands = [c for c in combos if c[0] == b]
+            if not cands:
+                continue
+            bw = str(cands[0][1])
+            key = temp_comp.lte_band_key(b)
+            if str(channel_mode).strip().lower() == "hlm":
+                triples = band_channels(b, bw) or []
+                if not triples:
+                    # 兜底：从 combos 的信道按 EARFCN 升序取首/中/末三点
+                    chans = sorted({int(c[3]) for c in cands
+                                    if len(c) > 3 and str(c[3]).lstrip("-").isdigit()})
+                    if not chans:
+                        continue
+                    triples = [("低", chans[0]),
+                               ("中", chans[len(chans) // 2]),
+                               ("高", chans[-1])]
+                for pos, earfcn in triples:
+                    try:
+                        _e = int(earfcn)
+                    except (TypeError, ValueError):
+                        continue
+                    out.append((b, bw, _e, key, pos))
+            else:
+                mid = [c for c in cands if len(c) > 2 and c[2] == "中"]
+                pick = mid[0] if mid else cands[0]
+                try:
+                    earfcn = int(pick[3])
+                except (TypeError, ValueError, IndexError):
+                    continue
+                out.append((b, str(pick[1]), earfcn, key, "中"))
+        return out
+
+    def start_temp_compensation(self):
+        """点击【开始温补】：校验参数 → 初始化 LTE 信令 → 启动温补工作线程。"""
+        if self.busy:
+            messagebox.showinfo("忙", "上一次操作尚未结束。")
+            return
+        if temp_comp is None or chamber_driver is None:
+            messagebox.showerror("缺少模块", "缺少 chamber_driver / temp_comp 模块，无法做温补。")
+            return
+        cur = str(self.rat_var.get()).strip().upper() or "LTE"
+        if cur != "LTE":
+            messagebox.showwarning("温补暂不支持该制式",
+                                   "%s 温补方法尚未实现（各制式温补口径不同），\n"
+                                   "当前仅支持 LTE 温补，请切回 LTE 制式后再试。" % cur)
+            return
+        if not bool(self.chamber_enable_var.get()):
+            messagebox.showwarning("温箱未程控", "请先在【温箱设置】勾选【程控】，并填好串口/地址与站号。")
+            return
+        try:
+            cfg = self._read_cfg()
+            pts = temp_comp.temp_comp_points(
+                self.tc_high_var.get(), self.tc_low_var.get(),
+                self.tc_step_var.get())
+            settle = float(self.tc_settle_var.get() or 0)
+            band_settle = float(self.tc_band_settle_var.get() or 0)
+            tol = float(self.tc_tol_var.get() or 1.0)
+            reach_timeout = float(self.tc_reach_timeout_var.get() or 3600)
+            target_dbm = float(self.tc_target_dbm_var.get() or 22)
+        except ValueError as exc:
+            messagebox.showwarning("温补参数错误", str(exc))
+            return
+        channel_mode = str(self.tc_channel_mode_var.get() or "mid").strip().lower()
+        bands = self._temp_comp_band_list(cfg, channel_mode)
+        if not bands:
+            messagebox.showwarning("未勾选频段", "请先在上方频段/带宽区勾选要温补的 LTE 频段与带宽。")
+            return
+        at_port = _at_port_for(cfg) or self.at_port_var.get().strip()
+        if not at_port:
+            messagebox.showwarning("AT口未配置",
+                                   "温补需要读取 at*rftemp=1，请先在【AT 控制】选好可用 AT 口。")
+            return
+        # ASR8603 格式 FrequencyTable 的 3 个频率 = 勾选频段对应的低/中/高信道
+        channel_freqs = {}
+        for b in (cfg.get("bands") or []):
+            cands = [c for c in (cfg.get("combos") or []) if c[0] == b]
+            bw = str(cands[0][1]) if cands else ""
+            triples = band_channels(b, bw) or []
+            if len(triples) >= 3:
+                channel_freqs[temp_comp.lte_band_key(b)] = [
+                    int(triples[i][1]) for i in (0, 1, 2)]
+        tc = {
+            "points": pts, "step": float(self.tc_step_var.get() or 0),
+            "settle": max(0.0, settle),
+            "band_settle": max(0.0, band_settle), "tol": max(0.1, tol),
+            "reach_timeout": max(60.0, reach_timeout),
+            "target_dbm": target_dbm,
+            "template": self.tc_template_var.get().strip(),
+            "at_cmd": self.tc_at_cmd_var.get().strip() or "at*rftemp=1",
+            "at_port": at_port,
+            "channel_mode": channel_mode,
+            "channel_freqs": channel_freqs,
+            "bands": bands,
+            "checked_keys": sorted(set(b[3] for b in bands)),
+            "chamber_model": self.chamber_model_var.get().strip(),
+            "chamber_baud": str(self.chamber_baud_var.get() or "").strip(),
+            "chamber_addr": str(self.chamber_addr_var.get() or "").strip(),
+        }
+        stamp = datetime.datetime.now().strftime("%Y%m%d_%H%M%S")
+        tc["stamp"] = stamp
+        tc["out_txt"] = os.path.join(RESULT_DIR, "TempComp_%s.txt" % stamp)
+        tc["out_csv"] = os.path.join(RESULT_DIR, "TempComp_%s.csv" % stamp)
+        cfg["rat"] = "LTE"
+        set_rat("LTE")
+        # 温补断点续测：同一套 state/checkpoint.json，按 kind="temp_comp" 区分。
+        # 参数一致则问续测/从头；参数变了丢弃旧断点，避免两套口径混进同一温补文件。
+        _st = read_checkpoint()
+        if _st and str(_st.get("kind") or "") == "temp_comp":
+            _match = (temp_comp_fingerprint(tc) == _st.get("cfg_key")
+                      and resume_fingerprint(cfg) == _st.get("rf_key")
+                      and int(_st.get("done") or 0) < int(_st.get("total") or 0))
+            if _match:
+                _ans = self._confirm_tc_resume(_st)
+                if _ans == "cancel":
+                    return
+                if _ans == "over":
+                    self._start_tc_job(cfg, tc)
+                    return
+                _tc_st = _st.get("tc") or {}
+                _tc_st["stamp"] = _st.get("stamp") or _tc_st.get("stamp") or stamp
+                self._start_tc_job(cfg, _tc_st, resume_st=_st)
+                return
+            messagebox.showinfo(
+                "温补断点（参数已变更）",
+                "上次温补断点：%s（%d/%d 组合）\n\n"
+                "当前温补参数/频段/配置与断点不一致，已完成数据不可比，"
+                "本次从头测（旧断点已丢弃）。"
+                % (_st.get("stamp") or "?", int(_st.get("done") or 0),
+                   int(_st.get("total") or 0)))
+            clear_checkpoint()
+            self.log("[温补断点] 参数与断点不一致，已丢弃断点，从头测")
+        self._start_tc_job(cfg, tc)
+
+    def _start_tc_job(self, cfg, tc, resume_st=None):
+        """温补开跑统一入口：初始化 LTE 信令后由 _launch_temp_comp_worker 启动工作线程。"""
+        self._temp_comp_autostart = True
+        self._temp_comp_job = (cfg, tc)
+        self._tc_active = tc
+        self._tc_resume_st = resume_st
+        self._tc_ckpt_written = 0
+        _tag = "温补续测" if resume_st else "温补"
+        self.log("[%s] %s：%d 个温度点(%g→%g℃) × %d 个频段 × %s，"
+                 "共 %d 组合，保温 %.0fs，切频段等待 %.0fs，目标功率 %g dBm，AT口 %s"
+                 % (_tag, "开始续测" if resume_st else "开始温补",
+                    len(tc["points"]), tc["points"][0], tc["points"][-1],
+                    len(tc["checked_keys"]),
+                    "高/中/低三信道" if tc.get("channel_mode") == "hlm" else "仅中信道",
+                    len(tc["bands"]), tc["settle"], tc["band_settle"],
+                    tc["target_dbm"], tc.get("at_port", "")))
+        # 点开始后弹框自动关闭，逐点实测直接显示在「测试结果」区
+        self._tc_live_clear()
+        self._tc_live_progress("正在初始化 LTE 信令，稍后开始%s…" % _tag)
+        self._tc_live_append("=== %s：%d 温度点 × %d 频段（%s）==="
+                             % (_tag, len(tc["points"]), len(tc["checked_keys"]),
+                                "高/中/低三信道" if tc.get("channel_mode") == "hlm"
+                                else "仅中信道"))
+        try:
+            self.tc_dialog.withdraw()
+        except Exception:
+            pass
+        self._fit_window_height()
+        self.initialize(force=True)
+
+    def _confirm_tc_resume(self, st):
+        """点【开始温补】时发现温补断点：问继续续测 / 从头重新测 / 取消。"""
+        self._watchdog_hold(3600.0)
+        try:
+            _tc = st.get("tc") or {}
+            _pts = _tc.get("points") or []
+            _desc = ("上次温补：%s\n进度：%d / %d 组合（%d 个温度点 %g→%g℃）\n"
+                     "温箱：%s｜目标功率：%g dBm｜断点时间：%s"
+                     % (st.get("stamp") or "?", int(st.get("done") or 0),
+                        int(st.get("total") or 0), len(_pts),
+                        _pts[0] if _pts else 0, _pts[-1] if _pts else 0,
+                        _tc.get("chamber_model") or "-",
+                        _tc.get("target_dbm") or 0,
+                        st.get("updated_at") or "?"))
+            _ans = messagebox.askyesnocancel(
+                "发现未完成的温补 — 是否续测？",
+                "%s\n\n点【是】回退中断温度点后继续（已完成记录保留，最终合并成一份文件）；\n"
+                "点【否】从头重新测（旧断点丢弃）；点【取消】稍后再说。" % _desc)
+        except Exception:
+            _ans = None
+        if _ans is None:
+            self.log("[温补断点] 用户取消，断点保留")
+            return "cancel"
+        if not _ans:
+            clear_checkpoint()
+            self.log("[温补断点] 用户选择从头测，旧断点已丢弃")
+            return "over"
+        return "resume"
+
+    def _launch_temp_comp_worker(self):
+        if not getattr(self, "_temp_comp_autostart", False):
+            return
+        self._temp_comp_autostart = False
+        job = getattr(self, "_temp_comp_job", None)
+        if not job:
+            return
+        cfg, tc = job
+        self._temp_comp_job = None
+        self._run_stop = threading.Event()
+        self._run_stop_mode = ""
+        self._paused = False
+        self.busy = True
+        self._set_busy(True)
+        threading.Thread(target=self._temp_comp_worker,
+                         args=(cfg, tc), daemon=True).start()
+
+    def _save_tc_checkpoint(self, cfg, tc, done, rec, stamp=""):
+        """每测完 1 个温补组合落一次断点：明细追加 + meta 原子写。
+
+        复用常规测量同一套 state/checkpoint.json（kind="temp_comp" 区分），
+        tc 参数字典与 cfg 指纹一并落盘，重启后按参数比对决定是否续测。
+        """
+        if done <= 0:
+            return
+        _tc = {k: v for k, v in tc.items() if k != "_resume_st"}
+        _now = datetime.datetime.now().isoformat(timespec="seconds")
+        st = {
+            "version": CHECKPOINT_VERSION,
+            "kind": "temp_comp",
+            "stamp": stamp or tc.get("stamp") or "",
+            "created_at": tc.get("created_at") or _now,
+            "updated_at": _now,
+            "cfg_key": temp_comp_fingerprint(tc),
+            "rf_key": resume_fingerprint(cfg),
+            "total": len(tc["points"]) * len(tc["bands"]),
+            "done": int(done),
+            "combos": [[t, b[0], b[1], b[2], b[4]]
+                       for t in tc["points"] for b in tc["bands"]],
+            "tc": _tc,
+            "summary": {
+                "bands": tc.get("checked_keys") or [],
+                "points": tc.get("points") or [],
+                "metrics": ["maxpower"],
+                "scenario": "temp_comp",
+                "combo": tc.get("chamber_model") or "",
+            },
+        }
+        _written = int(getattr(self, "_tc_ckpt_written", 0) or 0)
+        if _written < done and rec is not None:
+            if append_checkpoint_items([rec], reset=False):
+                self._tc_ckpt_written = done
+            elif not getattr(self, "_tc_ckpt_warned", False):
+                self._tc_ckpt_warned = True
+                self.log("[温补断点] ⚠️ 明细写入失败（本次中断将无法续测）：%s"
+                         % checkpoint_items_path())
+        if not write_checkpoint_meta(st) and not getattr(self, "_tc_ckpt_warned", False):
+            self._tc_ckpt_warned = True
+            self.log("[温补断点] ⚠️ 进度写入失败（本次中断将无法续测）：%s"
+                     % checkpoint_path())
+
+    def _temp_comp_write_files(self, tc, measured, records, partial=False,
+                               elapsed_sec=None, pt_times=None):
+        """生成温补 txt 与功率-温度对应记录 CSV（含耗时统计）。"""
+        _summary = _elapsed_summary(elapsed_sec, len(records), pt_times) \
+            if elapsed_sec is not None else ""
+        if _summary:
+            self.log("[温补] 耗时统计：%s" % _summary)
+            try:
+                self.msg_queue.put(("tc_row", "=== 耗时统计：" + _summary + " ==="))
+            except Exception:
+                pass
+        ok, err = temp_comp.generate_temp_comp_file(
+            tc["out_txt"], measured, tc["checked_keys"],
+            tc["template"] or None, tc["target_dbm"], tc.get("channel_freqs"))
+        if ok:
+            self.log("[温补] 已生成温补文件：%s" % tc["out_txt"])
+        else:
+            self.log("[温补] ⚠️ 温补文件生成失败：%s" % err)
+        try:
+            import csv
+            with open(tc["out_csv"], "w", encoding="utf-8-sig", newline="") as f:
+                w = csv.writer(f)
+                w.writerow(["温度点(℃)", "温箱实测(℃)", "频段", "带宽", "信道",
+                            "信道位置(低/中/高)", "Power(dBm)", "TemperatureTable", "TempErr",
+                            "目标功率(dBm)", "时间", "备注"])
+                for r in records:
+                    w.writerow([r.get("target_t"), r.get("pv_t"), r.get("band"),
+                                r.get("bw"), r.get("earfcn"), r.get("slot_label"),
+                                r.get("power"), r.get("temp_table"), r.get("temp_err"),
+                                tc["target_dbm"], r.get("ts"), r.get("note", "")])
+                if _summary:
+                    w.writerow([])
+                    w.writerow(["汇总"] + [""] * 10 + [_summary])
+            self.log("[温补] 已生成功率-温度对应记录：%s" % tc["out_csv"])
+        except Exception as e:
+            self.log("[温补] ⚠️ CSV 记录生成失败：%s" % e)
+        if not partial:
+            clear_checkpoint()
+            self.log("[温补断点] 温补全部完成，已清除断点")
+        else:
+            self.log("[温补断点] 部分数据已保存，断点保留：重启工具或再点【开始温补】可续测")
+        self.msg_queue.put(("auto_notice", (
+            "温补已中止（部分数据 + 断点）" if partial else "温补测试完成",
+            "温补文件：%s\n功率-温度记录：%s\n共 %d 条记录，%d 个频段%s"
+            % (tc["out_txt"], tc["out_csv"], len(records), len(measured),
+               "\n断点已保留，可续测" if partial else ""))))
+
+    def _temp_comp_switch_cell(self, scpi, cfg, band, bw, earfcn, last_cell, log):
+        """温补频段/信道切换：完全复用原 LTE 制式的切换与注册规则。
+
+        原 LTE 测量对换频段/带宽/信道统一走 try_fast_retune（连接态热改参数，
+        不 CELL OFF、不重建小区、不 CFUN；UE 保持注册），仅 FDD↔TDD 跨双工
+        或热切失败才回退 retune_cell 重建小区，再按同样顺序做 AT 恢复 / 等回网。
+        温补此前每次换 band 直调 retune_cell，导致 UE 掉线重注册（B1→B5 重连）。
+        返回更新后的 last_cell=(band,bw)，并同步 self.cell_actual。
+        """
+        last_cell = tuple(last_cell or ("", ""))
+        duplex_change = (bool(last_cell[0]) and
+                         band_duplex(band) != band_duplex(last_cell[0]))
+        retuning = (band != last_cell[0] or bw != last_cell[1])
+        if duplex_change:
+            # duplex 决定 BAND 允许范围，必须在 CELL OFF 后切换（手册 p.306）
+            log("[温补][频段切换] %s↔%s 跨双工 → 重建小区"
+                "（duplex 只能在 CELL OFF 后切换）" % (last_cell[0], band))
+            retune_cell(scpi, cfg, band, bw, earfcn, log, for_tx=True)
+        elif retuning or str(cfg.get("lte_unify_fast_retune", "1")) == "1":
+            # 与原 LTE 主测量一致：统一热切（含同频段同带宽换信道）
+            _hot_ok = try_fast_retune(scpi, cfg, band, bw, earfcn, log,
+                                      last_cell=last_cell, for_tx=True)
+            if not _hot_ok:
+                log("[温补][切换] 热切后 UE 未回 CEST → 直接重建小区"
+                    "（先重建再考虑 AT：CFUN 冷启动会与重建抢时序）")
+                _bad = ""
+                try:
+                    retune_cell(scpi, cfg, band, bw, earfcn, log, for_tx=True)
+                except ScpiError as exc:
+                    _m = str(exc)
+                    if "UE 未重新附着" in _m or "UE 掉线" in _m:
+                        _bad = _m
+                    else:
+                        raise
+                if _bad:
+                    _st_at = at_recover_ue(scpi, cfg, log) if cfg else None
+                    if _st_at:
+                        try:
+                            _cold_settle = max(1.0, min(15.0,
+                                float(cfg.get("attach_settle", 2) or 2) * 3))
+                        except (TypeError, ValueError):
+                            _cold_settle = 6.0
+                        if _cold_settle:
+                            log("[AT恢复] CFUN 冷启动后等待 %.1fs 让 UE 功控环路锁定"
+                                % _cold_settle)
+                            time.sleep(_cold_settle)
+                    elif not self._recover_wait_ue(scpi, cfg, _bad):
+                        raise ScpiError(_bad)
+        else:
+            # 关闭统一热切时的裸写参数路径（与主测量 else 分支一致）
+            for _cmd in ("CONF:LTE:SIGN:BAND %s" % band,
+                         "CONF:LTE:SIGN:CELL:BAND:DL %s" % bw):
+                scpi.write(_cmd)
+                log("[SCPI] " + _cmd)
+            if earfcn is not None and int(earfcn) >= 0:
+                _cmd = build_channel_cmd(cfg, earfcn)
+                scpi.write(_cmd)
+                log("[SCPI] " + _cmd)
+                _ul = build_ul_chan_cmd(band, earfcn)
+                if _ul:
+                    scpi.write(_ul)
+                    log("[SCPI] " + _ul)
+            try:
+                _chan_settle = max(0.0, min(10.0, float(cfg.get("chan_settle", 1.5))))
+            except (TypeError, ValueError):
+                _chan_settle = 1.5
+            if _chan_settle:
+                time.sleep(_chan_settle)
+            check_scpi_errors(scpi, log, "温补切信道后")
+        last_cell = (band, bw)
+        self.cell_actual = last_cell
+        # 非 retuning（同频段同带宽换信道）：KEEP 模式补发 UL RMC + 复查注册态，
+        # 与主测量测前复查口径一致
+        if not retuning:
+            try:
+                _rb = 6 if bw == "B014" else int(BW_TO_MHZ.get(bw, 10) * 5)
+            except (TypeError, ValueError):
+                _rb = 50
+            for _cmd in ul_rmc_ul_cmds(band, bw, full_rb=_rb, for_tx=True):
+                scpi.write(_cmd)
+                log("[SCPI] " + _cmd)
+            try:
+                ensure_registered(scpi, log, cfg=cfg)
+            except ScpiError as exc:
+                if not self._recover_wait_ue(scpi, cfg, str(exc)):
+                    raise
+        return last_cell
+
+    def _temp_comp_worker(self, cfg, tc):
+        """一个温度下测完所有勾选频段 → 切下一个温度；完成后生成 txt 温补文件。"""
+        log = self.log
+        # 主界面实时进度（全部经 msg_queue 回主线程，不直接碰控件）
+        def _tc_push(kind, text):
+            try:
+                self.msg_queue.put((kind, text))
+            except Exception:
+                pass
+        def _tc_log(text):
+            log(text)
+            if str(text).startswith(("[温箱] 等待", "[温箱] 已达到",
+                                    "[温箱] 温度到位")):
+                _tc_push("tc_status", text)
+        ch = None
+        tc_start = time.time()          # 温补全流程起点（含温箱到位/保温/测量）
+        pt_times = []                   # [(温度点, 该点耗时秒), ...]
+        # band_key -> {"temp_table":[...], "channels": {"低":[...],"中":[...],"高":[...]}}
+        measured = {}
+        records = []
+        n_pts, n_combos = len(tc["points"]), len(tc["bands"])
+        # 按频段把组合分组（hlm 模式每频段 3 条，mid 模式每频段 1 条）
+        by_band = {}
+        for band, bw, earfcn, key, pos in tc["bands"]:
+            by_band.setdefault(key, []).append((band, bw, earfcn, pos))
+        n_bands = len(by_band)
+        _tc_push("tc_result_show", tc["out_csv"])
+        # 温补断点续测：读回已完成记录，回退中断温度点（温箱物理温度无法从断点恢复，
+        # 续测必须从该温度点重新设温到位），重建 measured 与结果表回填
+        resume_st = getattr(self, "_tc_resume_st", None)
+        start_ti = 0
+        if resume_st and str(resume_st.get("kind") or "") == "temp_comp":
+            _prior, _rw, start_ti = tc_rewind_last_temp_point(
+                tc, resume_st.get("items") or [])
+            records = list(_prior)
+            measured = tc_rebuild_measured(tc, _prior)
+            self._tc_ckpt_written = len(_prior)
+            log("[温补断点] 续测：已完成 %d/%d，回退中断温度点 %d 条，"
+                "从第 %d/%d 温度点继续"
+                % (len(_prior), n_pts * n_combos, _rw, start_ti + 1, n_pts))
+            _tc_push("tc_status", ("温补断点续测：已完成 %d/%d，从第 %d/%d 温度点继续…"
+                                   % (len(_prior), n_pts * n_combos,
+                                      start_ti + 1, n_pts)))
+            for _r in _prior:
+                _tc_push("tc_result_row", (_r, tc["target_dbm"]))
+        try:
+            set_rat("LTE")
+            ch = self._connect_chamber(log)
+            if ch is None:
+                raise RuntimeError("温箱连接失败，无法做温补；请检查【温箱设置】")
+            scpi = self.scpi
+            if scpi is None:
+                raise RuntimeError("CMW500 未连接，请先点【初始化仪表】")
+            # 与原 LTE 测量一致：initialize 只保证小区 ON,ADJ，开测前先等 UE 注册
+            if not self._wait_ue_ready(cfg):
+                raise RuntimeError("开跑前 UE 仍未注册到小区，温补未开始（小区保持建立；"
+                                   "板子注册后直接再点【开始温补】即可，无需重新初始化）")
+            _tc_cfg = dict(cfg)
+            _tc_cfg["metrics"] = {"maxpower": True}   # MEV 只开 TXM，不测 ACLR
+            _tpc_settle = max(0.0, float(cfg.get("tpc_settle", 2.5) or 2.5))
+            last_tuned = None
+            # 与 LTE 主测量同源：从初始化后的实际小区 (band,bw) 起算，避免首组合
+            # 误判 duplex_change / band_changed
+            _cell_actual = getattr(self, "cell_actual", None)
+            last_cell = (_cell_actual if _cell_actual and _cell_actual[0] and _cell_actual[1]
+                         else (tc["bands"][0][0], tc["bands"][0][1]))
+            done = len(records)
+            for ti in range(start_ti, n_pts):
+                target_t = tc["points"][ti]
+                pt_t0 = time.time()
+                _raise_if_stopped()
+                _st = "温补 %d/%d 温度 %.1f℃：设置温箱…" % (ti + 1, n_pts, target_t)
+                self._set_status(_st)
+                _tc_push("tc_status", _st)
+                log("[温补] === 温度点 %d/%d：目标 %.1f℃ ===" %
+                    (ti + 1, n_pts, target_t))
+                _tc_push("tc_row", "--- 温度点 %d/%d：设定 %.1f℃ ---" %
+                         (ti + 1, n_pts, target_t))
+                # 明确升温/降温方向：先跨过设定温度，再按 ±tol 容差判到位
+                _prev_t = tc["points"][ti - 1] if ti > start_ti else None
+                _pv0 = ch.read_temperature()
+                # 续测首点以温箱当前实测为准判升降温方向（温箱可能已停在别处）
+                _base = _prev_t if _prev_t is not None else _pv0
+                _direction = "up" if (_base is None or target_t >= _base) else "down"
+                # 设温后读回设定点校验：ESPEC 面板【设置保护/远程设定】开启时
+                # TEMP,S 回 NA:PROTECT ON，但 POWER,ON 仍会执行并让温箱按旧设定
+                # 升温（50℃ 不降反升到 70℃）。此处失败立即中止并给出面板提示，
+                # 不再干等旧设定跑完。
+                if not ch.set_temperature(target_t, verify=True):
+                    _msg = ("温箱设定 %.1f℃ 未生效，已中止温补（温箱可能仍按旧设定运行；"
+                            "请检查面板【设置保护/远程设定】是否已关闭、报警上下限是否覆盖目标温度，"
+                            "原始 TX/RX 见上方 [温箱] 日志）" % target_t)
+                    log("[温补] " + _msg)
+                    _tc_push("tc_status", _msg)
+                    raise RuntimeError(_msg)
+                ch.start()
+                _sv = ch.read_setpoint()
+                if _sv is not None and abs(float(_sv) - float(target_t)) > 0.2:
+                    _msg = ("启动定值运行后设定点读回 %.1f℃ ≠ 目标 %.1f℃，已中止温补"
+                            "（请检查温箱面板运行状态与远程设定保护）" % (_sv, target_t))
+                    log("[温补] " + _msg)
+                    _tc_push("tc_status", _msg)
+                    raise RuntimeError(_msg)
+                ok, reason, pv = ch.wait_reach(
+                    target_t, tol=tc["tol"], timeout=tc["reach_timeout"],
+                    settle_s=tc["settle"], stop_probe=_raise_if_stopped,
+                    log=_tc_log, direction=_direction)
+                if not ok:
+                    raise RuntimeError(reason)
+                _st = "温补 %d/%d 温度 %.1f℃ 已到位（实测 %.1f℃），开始测频段" % (
+                    ti + 1, n_pts, target_t, pv if pv is not None else target_t)
+                self._set_status(_st)
+                _tc_push("tc_status", _st)
+                _tc_push("tc_row", reason)
+                for bi, (key, items) in enumerate(by_band.items()):
+                    _raise_if_stopped()
+                    band_temp = None        # 同一温度点+频段，三个信道共用同一 TemperatureTable
+                    _entry = measured.setdefault(
+                        key, {"temp_table": [],
+                              "channels": {"低": [], "中": [], "高": []}})
+                    for band, bw, earfcn, pos in items:
+                        _raise_if_stopped()
+                        _st = ("温补 %d/%d 温度 %.1f℃，%s %d/%d %s信道…" %
+                               (ti + 1, n_pts, target_t,
+                                band_label(band), bi + 1, n_bands, pos))
+                        self._set_status(_st)
+                        _tc_push("tc_status", _st)
+                        cur = (band, bw, earfcn)
+                        retuned = False
+                        if last_tuned != cur:
+                            _st = ("温补 %d/%d 温度 %.1f℃，切换 %s CH%s，等待 %.0fs…" %
+                                   (ti + 1, n_pts, target_t,
+                                    band_label(band), earfcn,
+                                    tc["band_settle"]))
+                            self._set_status(_st)
+                            _tc_push("tc_status", _st)
+                            last_cell = self._temp_comp_switch_cell(
+                                scpi, _tc_cfg, band, bw, earfcn, last_cell, log)
+                            last_tuned = cur
+                            retuned = True
+                            if tc["band_settle"] > 0:
+                                t0 = time.time()
+                                while time.time() - t0 < tc["band_settle"]:
+                                    _raise_if_stopped()
+                                    time.sleep(min(0.5, tc["band_settle"] -
+                                                   (time.time() - t0)))
+                        # 满 RB 上行功率：与正常 TX 测量同源
+                        ensure_tx_meas_ready(scpi, _tc_cfg, band, bw, earfcn,
+                                             "high", log, ctx="温补")
+                        if _tpc_settle:
+                            time.sleep(_tpc_settle)
+                        d = measure_tx(scpi, _tc_cfg, {"maxpower"}, log,
+                                       band=band, bw=bw, earfcn=earfcn,
+                                       context="hotswitch" if retuned else "")
+                        power = at(d.get("mod_avg") or [], 17)
+                        # 读模组温度表值：at*rftemp=1 -> *RFTEMP:0,1004
+                        # AT 口可能在初始化/探测期间被自动换口（例如配置口 COM46
+                        # 被占用而改用 COM45），每次按最新生效口查询，不锁死启动值。
+                        _tc_at_port = ((self._tc_active or {}).get("at_port")
+                                       or tc["at_port"])
+                        temp_table, _raw = self._temp_comp_at_query(
+                            _tc_at_port, tc["at_cmd"], log)
+                        terr = (temp_comp.temp_err_from_power(power, tc["target_dbm"])
+                                if power is not None else None)
+                        rec = {
+                            "target_t": target_t, "pv_t": pv, "band": band_label(band),
+                            "bw": bw_label(bw), "earfcn": earfcn,
+                            "key": key, "slot_label": pos,
+                            "power": ("%.2f" % power) if power is not None else None,
+                            "temp_table": temp_table, "temp_err": terr,
+                            "ts": datetime.datetime.now().isoformat(timespec="seconds"),
+                            "note": "",
+                        }
+                        if power is None or temp_table is None:
+                            rec["note"] = "功率或TemperatureTable无效，本点不入温补文件"
+                            log("[温补] ⚠️ %s %s信道 数据无效：Power=%s TemperatureTable=%s（跳过）"
+                                % (band_label(band), pos,
+                                   ("%.2f" % power) if power is not None else "INV",
+                                   temp_table if temp_table is not None else "INV"))
+                        else:
+                            if band_temp is None:
+                                band_temp = int(temp_table)
+                            _entry["channels"].setdefault(pos, []).append(int(terr))
+                        records.append(rec)
+                        _tc_push("tc_result_row", (rec, tc["target_dbm"]))
+                        done += 1
+                        # 温补断点：每组合落盘（明细追加 + meta 原子写）
+                        self._save_tc_checkpoint(cfg, tc, done, rec, tc.get("stamp", ""))
+                        _line = ("[%d/%d] T=%.1f℃(实测%s) %s/%s/CH%s/%s信道 "
+                                 "Power=%s dBm TemperatureTable=%s TempErr=%s"
+                                 % (done, n_pts * n_combos, target_t,
+                                    "%.1f℃" % pv if pv is not None else "?",
+                                    band_label(band), bw_label(bw), earfcn, pos,
+                                    ("%.2f" % power) if power is not None else "INV",
+                                    temp_table if temp_table is not None else "INV",
+                                    terr if terr is not None else "INV"))
+                        log("[温补] " + _line)
+                        _tc_push("tc_row", _line)
+                        if rec["note"]:
+                            _tc_push("tc_row", "    ⚠️ " + rec["note"])
+                    # 该温度点该频段的 TemperatureTable 记一次（三信道同温）
+                    if band_temp is not None:
+                        _entry["temp_table"].append(band_temp)
+                    else:
+                        # 本温度点全信道读温失败：补占位，保持数组与温度点等长
+                        _entry["temp_table"].append(0)
+                    # 仅对本模式实际测量的信道档位补 0，保证与温度点等长；
+                    # 未测档位（mid 模式的 低/高）留空，由 temp_comp 用中信道兜底
+                    for _pos in {it[3] for it in items}:
+                        if len(_entry["channels"].get(_pos, [])) < len(_entry["temp_table"]):
+                            _entry["channels"].setdefault(_pos, []).append(0)
+                _pt_secs = time.time() - pt_t0
+                pt_times.append((target_t, _pt_secs))
+                log("[温补] 温度点 %d/%d（%.1f℃）耗时 %s（%.1f 秒，%d 组合，平均 %.1f 秒/组合）"
+                    % (ti + 1, n_pts, target_t, _fmt_elapsed(_pt_secs),
+                       _pt_secs, n_combos, _pt_secs / max(n_combos, 1)))
+                # 本温度点所有频段测完、且还有后续温度点：先把小区切回第一个测试频段，
+                # 再让温箱升降温。retune + band_settle 与升降温重叠，到位后可直接测首组；
+                # 且 DUT 在温度过渡期驻留同一频段，各温度点首组热状态更一致。
+                if ti + 1 < n_pts and tc["bands"]:
+                    _fb, _fbw, _fearfcn = tc["bands"][0][:3]
+                    _first_cur = (_fb, _fbw, _fearfcn)
+                    if last_tuned != _first_cur:
+                        _raise_if_stopped()
+                        _st = ("温补 %d/%d 温度 %.1f℃ 全部频段完成，切回首个频段"
+                               " %s CH%s 后再切换温度…"
+                               % (ti + 1, n_pts, target_t,
+                                  band_label(_fb), _fearfcn))
+                        self._set_status(_st)
+                        _tc_push("tc_status", _st)
+                        log("[温补] " + _st)
+                        last_cell = self._temp_comp_switch_cell(
+                            scpi, _tc_cfg, _fb, _fbw, _fearfcn, last_cell, log)
+                        last_tuned = _first_cur
+                        if tc["band_settle"] > 0:
+                            t0 = time.time()
+                            while time.time() - t0 < tc["band_settle"]:
+                                _raise_if_stopped()
+                                time.sleep(min(0.5, tc["band_settle"] -
+                                               (time.time() - t0)))
+            self._temp_comp_write_files(tc, measured, records, partial=False,
+                                        elapsed_sec=time.time() - tc_start,
+                                        pt_times=pt_times)
+            _st = ("温补完成：%d 点 × %d 频段（%s），温箱停留在 %.1f℃"
+                   % (n_pts, n_bands,
+                      "高/中/低三信道" if tc.get("channel_mode") == "hlm" else "仅中信道",
+                      tc["points"][-1]))
+            self._set_status(_st)
+            _tc_push("tc_status", _st)
+            _tc_push("tc_row", "=== " + _st + " ===")
+        except RunStopped:
+            log("[温补] 用户中止，保存已完成 %d 条功率-温度记录" % len(records))
+            self._temp_comp_write_files(tc, measured, records, partial=True,
+                                        elapsed_sec=time.time() - tc_start,
+                                        pt_times=pt_times)
+            self._set_status("温补已中止（部分数据 + 断点已保存）")
+            _tc_push("tc_status", "温补已中止（部分数据与断点已保存，温箱保持当前温度运行；"
+                                  "重启工具或再点【开始温补】可续测）")
+            _tc_push("tc_row", "=== 温补中止 ===")
+        except Exception as e:
+            log("[温补] 失败：%s\n%s" % (e, traceback.format_exc()))
+            self.msg_queue.put(("error", "温补失败：%s" % e))
+            self._set_status("温补失败：%s" % e)
+            _tc_push("tc_status", "温补失败：%s" % e)
+            _tc_push("tc_row", "=== 温补失败：%s ===" % e)
+            if records:
+                self._temp_comp_write_files(tc, measured, records, partial=True,
+                                            elapsed_sec=time.time() - tc_start,
+                                            pt_times=pt_times)
+        finally:
+            # 温补结束后温箱保持在最后测试温度继续运行，不 POWER OFF、不关闭串口；
+            # 如需停温由用户在【温箱设置】点【停止控温】。
+            if ch is not None:
+                log("[温补] 温箱保持运行，停留设定温度 %.1f℃（未停止/未断开）"
+                    % tc["points"][-1])
+            self._tc_active = None
+            self.busy = False
+            self._set_busy(False)
+
     # ---------------- 连接 ----------------
     def _connect_scpi(self):
         raw = self.ip_var.get()
@@ -22463,9 +25520,17 @@ class App(tk.Tk):
         if self.psu:
             self.psu.close()
             self.psu = None
+        if getattr(self, "chamber", None):
+            try:
+                self.chamber.close()
+            except Exception:
+                pass
+            self.chamber = None
         self.initialized = False
         self.conn_label.config(text="● 未连接", foreground="#888888")
         self.psu_label.config(text="● 未连接", foreground="#888888")
+        if getattr(self, "chamber_label", None) is not None:
+            self.chamber_label.config(text="● 未连接", foreground="#888888")
 
     # ---------------- ① 初始化仪表 ----------------
     def initialize(self, force=False):
@@ -23238,6 +26303,14 @@ class App(tk.Tk):
                     self.log("[暂停] 从暂停点继续：已完成 %d/%d，从第 %d 个组合开始"
                              % (_st["done"], _st["total"],
                                 _st["total"] - _pd + 1))
+            elif _st and str(_st.get("kind") or "") == "temp_comp":
+                # 温补断点与常规测量共用 checkpoint.json：不让常规测量覆盖它
+                messagebox.showinfo(
+                    "存在未完成的温补断点",
+                    "上次温补尚未完成（%d/%d）。为保护温补断点，本次常规测量未启动。\n\n"
+                    "请点【温补设置】→【开始温补】选择续测或从头重新测。" %
+                    (int(_st.get("done") or 0), int(_st.get("total") or 0)))
+                return
             elif _st:
                 resume = self._confirm_resume(_st, cfg)
                 if resume is not None:
@@ -24817,6 +27890,8 @@ class App(tk.Tk):
                 self.log("[断点] 本轮已全部完成并导出，断点已清除")
             else:
                 self.log("[断点] ⚠️ 导出失败，断点保留：重启工具后可再跑一次重新导出")
+            self.log("[测试] 耗时统计：%s" % _elapsed_summary(
+                _secs, len(_merged_items)))
             self.msg_queue.put(("result", result))
         except RunStopped as _rs:
             # 在长等待里（等 UE 注册、切频段后重附着）点了暂停/停止：这不是故障，
@@ -24921,6 +27996,10 @@ class App(tk.Tk):
                      % (_label, _label, _done, total, _done + 1))
         else:
             self.log("[%s] 本轮%s时还没有完成的组合，无断点可续" % (_label, _label))
+        if start_dt is not None:
+            _secs = max(0.0, (datetime.datetime.now() - start_dt).total_seconds())
+            self.log("[%s] 耗时统计：%s" % (
+                _label, _elapsed_summary(_secs, _done)))
         if mode != "pause" and _done:
             try:
                 self._export_partial(items, start_dt, cfg,
@@ -25325,6 +28404,9 @@ class App(tk.Tk):
         st = read_checkpoint()
         if not st:
             return
+        if str(st.get("kind") or "") == "temp_comp":
+            self._auto_resume_tc_check(st)
+            return
         # done==total 只可能是"跑完但导出失败"遗留：没有待测组合，不自动开跑
         # （两段式下 RX 段未完成时 done 也是 total，故用 checkpoint_pending_done 判）
         if checkpoint_pending_done(st) <= 0:
@@ -25368,6 +28450,159 @@ class App(tk.Tk):
         # 不再倒计时自动开跑：旧版 10s 后直接初始化 + 接着测，用户还没看清
         # 就跑了（还常常来不及改勾选）。现在弹窗等用户明确选择。
         self._offer_resume(st)
+
+    def _auto_resume_tc_check(self, st):
+        """启动后检测到温补断点（kind=temp_comp）：参数一致就弹窗三选一，不自动开跑。"""
+        _done, _total = int(st.get("done") or 0), int(st.get("total") or 0)
+        if _done >= _total:
+            self.log("[温补断点] 断点显示 %d/%d 已测完（疑似导出失败遗留），不自动续测"
+                     % (_done, _total))
+            return
+        if not bool(self.cfg_loaded.get("auto_resume", True)):
+            self.log("[温补断点] 发现未完成温补（%d/%d），但 auto_resume=false；"
+                     "点【温补设置】→【开始温补】可续测" % (_done, _total))
+            return
+        try:
+            max_h = float(self.cfg_loaded.get("auto_resume_max_hours", "72") or 0)
+        except (TypeError, ValueError):
+            max_h = 72.0
+        if max_h > 0:
+            try:
+                _upd = datetime.datetime.fromisoformat(str(st.get("updated_at") or ""))
+                _age_h = (datetime.datetime.now() - _upd).total_seconds() / 3600.0
+            except Exception:
+                _age_h = 0.0
+            if _age_h > max_h:
+                self.log("[温补断点] 断点是 %.1f 小时前的（阈值 %.0f h），不自动续测；"
+                         "点【温补设置】→【开始温补】可手动继续" % (_age_h, max_h))
+                return
+        try:
+            cfg_now = self._read_cfg()
+            _tc = st.get("tc") or {}
+            _match = (temp_comp_fingerprint(_tc) == st.get("cfg_key")
+                      and resume_fingerprint(cfg_now) == st.get("rf_key"))
+        except Exception:
+            _match = False
+        if not _match:
+            self.log("[温补断点] 发现断点（%s，%d/%d），但当前温补参数/配置不一致，"
+                     "未自动续测" % (st.get("stamp") or "?", _done, _total))
+            self._show_auto_notice(
+                "发现温补断点（参数不一致）",
+                "上次温补测到 %d/%d 个组合，但当前温补参数或频段配置与断点不同。\n\n"
+                "为避免两套口径混在一份温补文件里，本次未自动续测。\n"
+                "点【温补设置】→【开始温补】会提示从头测并丢弃旧断点。"
+                % (_done, _total))
+            return
+        self._offer_tc_resume(st)
+
+    def _offer_tc_resume(self, st):
+        """启动发现温补断点 → 弹窗明确选择继续续测 / 从头重新测 / 稍后再说。"""
+        _tc = st.get("tc") or {}
+        _pts = _tc.get("points") or []
+        _done, _total = int(st.get("done") or 0), int(st.get("total") or 0)
+        _base = ("检测到上次未完成的温补：\n\n"
+                 "运行：%s\n进度：%d / %d 个组合（%d%%）\n"
+                 "温度点：%d 点（%g→%g℃）｜目标功率：%g dBm\n"
+                 "温箱：%s｜频段：%s\n断点时间：%s\n"
+                 % (st.get("stamp") or "?", _done, _total,
+                    int(round(100.0 * _done / max(1, _total))),
+                    len(_pts), _pts[0] if _pts else 0, _pts[-1] if _pts else 0,
+                    _tc.get("target_dbm") or 0,
+                    _tc.get("chamber_model") or "-",
+                    ",".join(_tc.get("checked_keys") or []) or "-",
+                    st.get("updated_at") or "?"))
+        try:
+            win = tk.Toplevel(self)
+            win.title("发现未完成的温补")
+            win.transient(self)
+            win.resizable(False, False)
+            tk.Label(win, text=_base + "\n请选择接下来的操作（不会自动开始）：",
+                     justify="left", padx=18, pady=12).pack()
+            bar = ttk.Frame(win)
+            bar.pack(pady=(0, 12))
+
+            def _close():
+                try:
+                    win.grab_release()
+                except Exception:
+                    pass
+                try:
+                    win.destroy()
+                except Exception:
+                    pass
+
+            def _resume_now():
+                _close()
+                self._finish_tc_resume_offer(st)
+
+            def _start_over():
+                _close()
+                self._start_tc_resume_over(st)
+
+            def _later():
+                _close()
+                self.log("[温补断点] 已选择稍后再说：断点保留（%d/%d），"
+                         "点【温补设置】→【开始温补】可继续" % (_done, _total))
+                self._set_status("发现未完成的温补（%d/%d），断点已保留 —— "
+                                 "点【温补设置】→【开始温补】继续" % (_done, _total))
+
+            ttk.Button(bar, text="继续续测", width=12,
+                       command=_resume_now).pack(side="left", padx=6)
+            ttk.Button(bar, text="从头重新测", width=12,
+                       command=_start_over).pack(side="left", padx=6)
+            ttk.Button(bar, text="稍后再说", width=10,
+                       command=_later).pack(side="left", padx=6)
+            win.protocol("WM_DELETE_WINDOW", _later)
+            win.bind("<Return>", lambda _e: _resume_now())
+            win.bind("<Escape>", lambda _e: _later())
+            self._center_dialog(win)
+            try:
+                win.grab_set()
+            except Exception:
+                pass
+            win.focus_set()
+        except Exception as exc:
+            self.log("[温补断点] 弹窗创建失败（%s）；断点保留，"
+                     "点【温补设置】→【开始温补】可手动继续" % exc)
+
+    def _finish_tc_resume_offer(self, st):
+        """温补弹窗点【继续续测】：二次校验参数后初始化并接着跑。"""
+        if self.busy:
+            self.log("[温补断点] 当前有操作进行中，跳过续测（断点保留）")
+            return
+        try:
+            cfg_now = self._read_cfg()
+            _tc = st.get("tc") or {}
+            if (temp_comp_fingerprint(_tc) != st.get("cfg_key")
+                    or resume_fingerprint(cfg_now) != st.get("rf_key")):
+                self._show_auto_notice(
+                    "已跳过温补续测",
+                    "温补参数或频段配置刚被改过，与断点不一致，本次不接着测。\n"
+                    "断点已保留：点【温补设置】→【开始温补】可继续。")
+                return
+        except Exception as exc:
+            self.log("[温补断点] 续测校验失败（%s），跳过续测" % exc)
+            return
+        cfg_now["rat"] = "LTE"
+        set_rat("LTE")
+        self._start_tc_job(cfg_now, _tc, resume_st=st)
+
+    def _start_tc_resume_over(self, st):
+        """温补弹窗点【从头重新测】：丢弃断点，用断点原参数从头跑。"""
+        clear_checkpoint()
+        self.log("[温补断点] 用户选择从头重新测：旧断点已丢弃")
+        if self.busy:
+            return
+        _tc = dict(st.get("tc") or {})
+        if not _tc:
+            return
+        try:
+            cfg_now = self._read_cfg()
+        except Exception:
+            return
+        cfg_now["rat"] = "LTE"
+        set_rat("LTE")
+        self._start_tc_job(cfg_now, _tc)
 
     def _offer_resume(self, st):
         """启动发现断点 → 弹窗等用户明确选择，**不再倒计时自动开跑**。
@@ -25433,11 +28668,7 @@ class App(tk.Tk):
             win.protocol("WM_DELETE_WINDOW", _later)
             win.bind("<Return>", lambda _e: _resume_now())
             win.bind("<Escape>", lambda _e: _later())
-            win.update_idletasks()
-            cx = self.winfo_rootx() + self.winfo_width() // 2
-            cy = self.winfo_rooty() + self.winfo_height() // 2
-            win.geometry("+%d+%d" % (max(0, cx - win.winfo_reqwidth() // 2),
-                                     max(0, cy - win.winfo_reqheight() // 2)))
+            self._center_dialog(win)
             # 模态：必须明确选一项，避免误点主界面按钮后在"没初始化"状态开跑
             try:
                 win.grab_set()
@@ -25569,12 +28800,8 @@ class App(tk.Tk):
             tk.Button(win, text="确定", width=8,
                       command=lambda: _close_tk_window(win)).pack(pady=(0, 12))
             # 相对主窗口正居中：弹框中心 = 主窗口中心（上下左右均对齐）
-            win.update_idletasks()
-            pw, ph = win.winfo_reqwidth(), win.winfo_reqheight()
-            cx = self.winfo_rootx() + self.winfo_width() // 2
-            cy = self.winfo_rooty() + self.winfo_height() // 2
-            win.geometry("+%d+%d" % (max(0, cx - pw // 2), max(0, cy - ph // 2)))
             win.deiconify()
+            self._center_dialog(win)
             win.after(ms, lambda: _close_tk_window(win))
         except Exception:
             # 任何 GUI 异常都只写日志，绝不阻塞测量流程
@@ -25683,6 +28910,25 @@ class App(tk.Tk):
                     # 初始化约 15s，早期只有"初始化中..."一动不动，用户以为卡住。
                     self._set_status(str(payload or ""))
                     continue
+                if kind == "tc_status":
+                    # 温补实时状态（过程消息，不改 busy/按钮状态）
+                    self._tc_live_progress(payload)
+                    continue
+                if kind == "tc_row":
+                    # 温补逐点实测数据（过程消息，不改 busy/按钮状态）
+                    self._tc_live_append(payload)
+                    continue
+                if kind == "tc_result_show":
+                    # 温补开始：复用原 LTE「测试结果」表，列切为温补 CSV 列并清空
+                    self._tc_result_enter_mode(payload, clear=True)
+                    continue
+                if kind == "tc_result_row":
+                    # 温补逐条记录（与 result CSV 同源），实时填入原「测试结果」表
+                    try:
+                        self._tc_result_append(*payload)
+                    except Exception:
+                        pass
+                    continue
                 if kind == "row":
                     # 测量结果实时逐行显示（过程消息，不解除 busy）
                     # payload = (wide_vals, fail_flags) —— fail_flags 是 bool 列表
@@ -25718,7 +28964,7 @@ class App(tk.Tk):
                     hits = payload[3] or []
                     try:
                         cur = self.at_port_var.get().strip()
-                        vals = list(dict.fromkeys(list(names)))
+                        vals = list(dict.fromkeys(list(names) + ([cur] if cur else [])))
                         self.at_port_cb.config(values=vals)
                         _hit_desc = dict((d, s) for d, s, s2 in hits) if hits else {}
                         _chg_reason = ""
@@ -25747,14 +28993,52 @@ class App(tk.Tk):
                         elif suggest and not cur:
                             self.at_port_var.set(suggest)     # 首次运行/配置为空
                         elif not suggest and cur:
-                            self.log("[AT] 启动自动检测：%s 及其它口均无 AT 回显，"
-                                     "初始化时若发不出 AT 请检查模组 USB 与串口线"
-                                     % cur)
+                            if cur.upper() not in {n.upper() for n in names}:
+                                self.log("[AT] 配置口 %s 不在当前枚举列表中"
+                                         "（AT 模组未插/未上电/驱动异常）" % cur)
+                            else:
+                                self.log("[AT] 启动自动检测：%s 及其它口均无 AT 回显，"
+                                         "初始化时若发不出 AT 请检查模组 USB 与串口线"
+                                         % cur)
                         elif cur.lower() == "auto":
                             self.at_port_var.set("")          # 旧配置残留值
                         self._at_port_detected = self.at_port_var.get().strip()
                         if self.at_port_var.get().strip() != cur:
                             self._save_at_port_only()         # 自动选定后立即落盘
+                    except Exception:
+                        pass
+                    continue
+                if kind == "ch_ports":
+                    # payload = (枚举口名, 命中首选口, 是否手动扫描, 扫描前串口值, 是否LAN,
+                    #            探测明细)
+                    # 与 AT 不同：温箱保留全部枚举口（未开物理开关也会无响应），
+                    # 只把命中口排最前，manual 有命中 / 首次无配置时自动选中并落盘；
+                    # 波特率严格用配置值，绝不自动切换/回填。
+                    try:
+                        names, suggest, manual = (payload[0], payload[1],
+                                                  bool(payload[2]))
+                        is_lan = bool(payload[4])
+                        hits = payload[5] if len(payload) > 5 else []
+                        entry = getattr(self, "chamber_port_entry", None)
+                        # 命中的温箱口排最前，其余保持枚举顺序（全部保留，
+                        # 含已连接被跳过的口）
+                        ordered = ([h[0] for h in hits] if hits else []) + list(names)
+                        vals = list(dict.fromkeys(ordered))
+                        if entry is not None:
+                            entry.config(values=vals)
+                        if not is_lan:
+                            now = str(self.chamber_port_var.get()).strip()
+                            if suggest and manual:
+                                self.chamber_port_var.set(suggest)
+                                self._save_chamber_port_only()
+                            elif suggest and (not now or now.upper() not in
+                                              {v.upper() for v in vals}):
+                                # 启动扫描且配置口已不在枚举列表（COM 号变了/未插）
+                                self.chamber_port_var.set(suggest)
+                                self._save_chamber_port_only()
+                            elif suggest and not now:
+                                self.chamber_port_var.set(suggest)
+                                self._save_chamber_port_only()
                     except Exception:
                         pass
                     continue
@@ -25766,6 +29050,13 @@ class App(tk.Tk):
                             self.at_port_var.set(port)
                             self._at_port_detected = port
                             self._save_at_port_only()
+                            # 温补正在进行时同步活动任务的 AT 口，避免读
+                            # TemperatureTable 仍打旧口（初始化期间换口常见）
+                            if self._tc_active is not None and \
+                                    self._tc_active.get("at_port") != port:
+                                self.log("[温补] AT 口已同步为 %s（读 TemperatureTable 生效）"
+                                         % port)
+                                self._tc_active["at_port"] = port
                     except Exception:
                         pass
                     continue
@@ -25806,6 +29097,10 @@ class App(tk.Tk):
                     self.initialized = True
                     self._set_status(payload)
                     self.log("[初始化] " + payload)
+                    if getattr(self, "_temp_comp_autostart", False):
+                        # 温补模块：初始化完成后自动进入温补工作线程
+                        self.after(400, self._launch_temp_comp_worker)
+                        continue
                     # 自动消失，无需人工点击确认（时间由 init_popup_ms 配置）
                     self._show_auto_notice("初始化完成", payload)
                     # 断点续测：初始化完成即自动接着测，不再要求用户点【开始测量】。
@@ -25826,6 +29121,12 @@ class App(tk.Tk):
                     try:
                         _t, _txt = payload
                         self._show_auto_notice(_t, _txt)
+                    except Exception:
+                        pass
+                elif kind == "chamber_temp":
+                    # 读温度回填到读写共用框（主线程安全设置）
+                    try:
+                        self.chamber_setpoint_var.set("%.1f" % float(payload))
                     except Exception:
                         pass
                 elif kind == "measure_failed":
@@ -25909,31 +29210,48 @@ class App(tk.Tk):
     # 左列 Canvas(纵向同步) / 主 Canvas(双向，挂滚动条)。
     RESULT_PREFIX_COLS = 3
 
-    def _build_result_grid(self, cfg):
-        """构建四象限结果表：首行与左三列在双向滚动时保持不变。"""
-        # 切制式时传进来的 cfg 还没有 bands（界面勾选在 band_vars 里），
-        # 这里补齐，否则刚切到 GSM 会看到一列 PCL 都没有，开测后才突然出现。
-        _cfg_for_pcls = dict(cfg)
-        if is_gsm_rat() and not _cfg_for_pcls.get("bands"):
-            _cfg_for_pcls["bands"] = [b for b, v in
-                                      getattr(self, "band_vars", {}).items()
-                                      if bool(v.get())]
-            _cfg_for_pcls.setdefault("gsm_pcl_ranges",
-                                     getattr(self, "gsm_pcl_ranges", None) or {})
-        _gsm_pcls = (gsm_pcl_tags_for_cfg(_cfg_for_pcls)[0]
-                     if is_gsm_rat() else None)
-        if is_gsm_rat():
-            set_gsm_pcl_context(gsm_pcl_tags_for_cfg(_cfg_for_pcls))
-        headers = wide_headers(cfg.get("metrics"),
-                               cfg.get("sens_power_mode", "high"),
-                               bool(cfg.get("psu_enable", True)),
-                               power_modes=configured_power_modes(cfg),
-                               gsm_pcls=_gsm_pcls)
+    def _build_result_grid(self, cfg, tc_mode=False):
+        """构建四象限结果表：首行与左三列在双向滚动时保持不变。
+
+        tc_mode=True 时复用同一张表显示温补 result（原 LTE 固定前 4 列后追加
+        6 列温补参数），不新增结果框、不改窗口结构，log 仍在测试结果最下方。
+        """
+        self._tc_result_mode = bool(tc_mode)
+        cfg = cfg or {}
+        if tc_mode:
+            # 原 LTE 结果表固定前 4 列(Band/BW/Channel/Frequency)完全不动，
+            # 只在后面追加温补参数列，不替换原固定列。
+            _base = wide_headers(cfg.get("metrics"),
+                                 cfg.get("sens_power_mode", "high"),
+                                 bool(cfg.get("psu_enable", True)),
+                                 power_modes=configured_power_modes(cfg))
+            headers = _base[:4] + list(TC_APPEND_COLS)
+            self._prefix_n = 4
+            prefix_n = 4
+        else:
+            # 切制式时传进来的 cfg 还没有 bands（界面勾选在 band_vars 里），
+            # 这里补齐，否则刚切到 GSM 会看到一列 PCL 都没有，开测后才突然出现。
+            _cfg_for_pcls = dict(cfg)
+            if is_gsm_rat() and not _cfg_for_pcls.get("bands"):
+                _cfg_for_pcls["bands"] = [b for b, v in
+                                          getattr(self, "band_vars", {}).items()
+                                          if bool(v.get())]
+                _cfg_for_pcls.setdefault("gsm_pcl_ranges",
+                                         getattr(self, "gsm_pcl_ranges", None) or {})
+            _gsm_pcls = (gsm_pcl_tags_for_cfg(_cfg_for_pcls)[0]
+                         if is_gsm_rat() else None)
+            if is_gsm_rat():
+                set_gsm_pcl_context(gsm_pcl_tags_for_cfg(_cfg_for_pcls))
+            headers = wide_headers(cfg.get("metrics"),
+                                   cfg.get("sens_power_mode", "high"),
+                                   bool(cfg.get("psu_enable", True)),
+                                   power_modes=configured_power_modes(cfg),
+                                   gsm_pcls=_gsm_pcls)
+            # 组合固定区统一 4 列：Band/BW/Channel/Frequency。
+            # GSM 的 PCL 已并入指标列后缀（Power@PCL5 等），不再单独占列。
+            self._prefix_n = 4
+            prefix_n = self._prefix_n
         self.wide_col_count = len(headers)
-        # 组合固定区统一 4 列：Band/BW/Channel/Frequency。
-        # GSM 的 PCL 已并入指标列后缀（Power@PCL5 等），不再单独占列。
-        self._prefix_n = 4
-        prefix_n = self._prefix_n
         # 表头固定按 2 行显示（header_display 产出「名称\n标注 (单位)」）。列宽必须
         # 容得下两行里较长的那一行，否则 Tk 会把该行再折一次 → 表头变 3 行
         # （"UL/DL Frequency" 这类长名称就会踩到）。这里用实际字体逐列量宽，
@@ -26366,8 +29684,8 @@ class App(tk.Tk):
         self.after_idle(self._scroll_res_to_top)
 
     def _rebuild_result_columns(self, cfg):
-        """按本次勾选指标 + 灵敏度功率档重建结果表列。"""
-        self._build_result_grid(cfg)
+        """按本次勾选指标 + 灵敏度功率档重建结果表列（恢复射频模式）。"""
+        self._build_result_grid(cfg, tc_mode=False)
 
     def _show_result(self, result):
         self.last_result = result
@@ -26451,6 +29769,8 @@ class App(tk.Tk):
             return
         if not st or int(st.get("done") or 0) <= 0:
             return
+        if str(st.get("kind") or "") == "temp_comp":
+            return   # 温补断点已有 partial CSV/txt，不套常规 xlsx 恢复报告
         # 已有不比断点旧的恢复报告就不重复生成（每次启动都重建太浪费）
         try:
             _pfx = rat_file_prefix((st.get("cfg_slim") or {}).get("rat"))
@@ -26492,7 +29812,10 @@ class App(tk.Tk):
                     pass
             try:
                 _st = read_checkpoint()
-                if _st:
+                if _st and str(_st.get("kind") or "") == "temp_comp":
+                    self.log("[温补断点] 温补中关闭工具：已完成 %d/%d 的断点已保存，"
+                             "下次启动可续测" % (_st["done"], _st["total"]))
+                elif _st:
                     self.log("[断点] 测量中关闭工具：已完成 %d/%d 的断点已保存，"
                              "下次启动会自动接着测" % (_st["done"], _st["total"]))
                 else:
@@ -26521,7 +29844,37 @@ _VAR_MAP = {
 }
 
 
+def _acquire_single_instance():
+    """Windows 命名互斥体：禁止重复启动多个实例互抢 COM 口。返回 mutex 句柄或 None。"""
+    if os.name != "nt":
+        return None
+    try:
+        import ctypes
+        k = ctypes.WinDLL("kernel32", use_last_error=True)
+        k.CreateMutexW.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_wchar_p]
+        k.CreateMutexW.restype = ctypes.c_void_p
+        ctypes.set_last_error(0)
+        h = k.CreateMutexW(None, True, "Local\\CMW500_MultiRAT_Tool_SingleInstance")
+        if not h:
+            return None
+        if ctypes.get_last_error() == 183:   # ERROR_ALREADY_EXISTS
+            k.CloseHandle(h)
+            return None
+        return h      # 进程退出时由 OS 自动释放
+    except Exception:
+        return None
+
+
 def main():
+    if os.name == "nt" and _acquire_single_instance() is None:
+        try:
+            import tkinter.messagebox as _mb
+            _mb.showwarning("已运行",
+                            "CMW500 多制式工具已在运行，请勿重复启动。\n"
+                            "多个实例会同时打开同一 COM 口，导致 AT/温箱识别失败。")
+        except Exception:
+            pass
+        return
     app = App()
 
     def _recover_on_exit():
