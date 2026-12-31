@@ -30,6 +30,7 @@ upload_settings.json
 logs/
 result/
 state/
+TempComp/
 
 # 单 LTE 工具已停止维护：源码/exe/打包脚本/旧配置/旧断点归档，不上传
 legacy_lte/

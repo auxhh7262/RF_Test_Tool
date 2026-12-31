@@ -3584,6 +3584,15 @@ PSU_MEAS_TIMEOUT_S = 2.0
 RESULT_DIR = os.path.join(APP_DIR, "result")
 CONFIG_PATH = os.path.join(APP_DIR, "config.json")
 LOG_DIR = os.path.join(APP_DIR, "logs")
+# 温补专用目录（2026-12-31）：温补 TXT/CSV/LOG 统一放这里且同名
+# （TempComp_<stamp>.txt/.csv/.log），不与普通测量的 result/、logs/ 混用。
+TEMP_COMP_DIR = os.path.join(APP_DIR, "TempComp")
+
+
+def tc_output_paths(stamp):
+    """温补三件套路径：TempComp/TempComp_<stamp>.txt/.csv/.log（同目录同名）。"""
+    base = os.path.join(TEMP_COMP_DIR, "TempComp_%s" % stamp)
+    return {"txt": base + ".txt", "csv": base + ".csv", "log": base + ".log"}
 # 断点续测：state\checkpoint.json 保存「最近一次未跑完的测量」，每测完一个
 # 组合原子写一次；工具启动时若发现它且配置一致，就倒计时自动接着测。
 STATE_DIR = os.path.join(APP_DIR, "state")
@@ -19518,6 +19527,16 @@ def run_selftest():
     assert "TempErr_H_freq1 = {220,160,110}" in _pb3 and \
         "TempErr_H_freq1 = {127,68,18}" not in _pb3, _pb3
     assert hasattr(App, "_temp_comp_merge_files")
+    # 温补文件独立目录 TempComp/：TXT/CSV/LOG 同名，不与 result//logs/ 重合
+    _tc_paths = tc_output_paths("20261231_120000")
+    assert os.path.basename(TEMP_COMP_DIR) == "TempComp" \
+        and os.path.dirname(TEMP_COMP_DIR) == APP_DIR, TEMP_COMP_DIR
+    assert TEMP_COMP_DIR not in (RESULT_DIR, LOG_DIR)
+    assert _tc_paths["txt"].endswith("TempComp_20261231_120000.txt") \
+        and _tc_paths["csv"].endswith("TempComp_20261231_120000.csv") \
+        and _tc_paths["log"].endswith("TempComp_20261231_120000.log"), _tc_paths
+    assert len({os.path.dirname(v) for v in _tc_paths.values()}) == 1 \
+        and len({os.path.splitext(v)[0] for v in _tc_paths.values()}) == 1
     _mg_ui_src = _selftest_src(App._build_ui)
     assert not _mg_ui_src or "数据合并" in _mg_ui_src
     # 耗时统计：log + 温补 CSV 有，温补 txt 不写
@@ -21571,43 +21590,42 @@ class App(tk.Tk):
             padding=(8, 4))
         tc_panel.pack(fill="x", padx=6, pady=(6, 2))
         self.temp_comp_panel = tc_panel
-        _tc_entry = lambda var, w=8: ttk.Entry(tc_panel, textvariable=var, width=w)
-        ttk.Label(tc_panel, text="低温(℃):").grid(row=0, column=0, sticky="w", padx=(2, 4), pady=2)
-        _tc_entry(self.tc_low_var, 7).grid(row=0, column=1, sticky="w")
-        ttk.Label(tc_panel, text="高温(℃):").grid(row=0, column=2, sticky="w", padx=(10, 4))
-        _tc_entry(self.tc_high_var, 7).grid(row=0, column=3, sticky="w")
-        ttk.Label(tc_panel, text="步进(℃):").grid(row=0, column=4, sticky="w", padx=(10, 4))
-        _tc_entry(self.tc_step_var, 5).grid(row=0, column=5, sticky="w")
-        ttk.Label(tc_panel, text="温度点:").grid(row=0, column=6, sticky="w", padx=(10, 4))
-        ttk.Label(tc_panel, textvariable=self.tc_preview_var,
-                  foreground="#2e7d32").grid(row=0, column=7, sticky="w")
-        ttk.Label(tc_panel, text="到位保温等待(s):").grid(row=1, column=0, sticky="w", padx=(2, 4), pady=2)
-        _tc_entry(self.tc_settle_var, 8).grid(row=1, column=1, sticky="w")
+        # 参数输入框统一宽度（读温AT指令 at*rftemp=1 需 10 字符）；模板路径框单独撑满
+        _TC_ENTRY_W = 10
+        _tc_entry = lambda var: ttk.Entry(tc_panel, textvariable=var,
+                                          width=_TC_ENTRY_W)
+        _tc_label = lambda text, r, c: ttk.Label(tc_panel, text=text).grid(
+            row=r, column=c, sticky="w",
+            padx=(2 if c == 0 else 10, 4), pady=2)
+        # 第 0 行：温度范围/步进 + 到位判定阈值（5 组）
+        _tc_label("低温(℃):", 0, 0)
+        _tc_entry(self.tc_low_var).grid(row=0, column=1, sticky="w")
+        _tc_label("高温(℃):", 0, 2)
+        _tc_entry(self.tc_high_var).grid(row=0, column=3, sticky="w")
+        _tc_label("步进(℃):", 0, 4)
+        _tc_entry(self.tc_step_var).grid(row=0, column=5, sticky="w")
+        _tc_label("到位容差(℃):", 0, 6)
+        _tc_entry(self.tc_tol_var).grid(row=0, column=7, sticky="w")
+        _tc_label("到位超时(s):", 0, 8)
+        _tc_entry(self.tc_reach_timeout_var).grid(row=0, column=9, sticky="w")
+        # 第 1 行：等待/功率/AT 指令 + 温补信道（4 组 + 单选）
+        _tc_label("到位保温等待(s):", 1, 0)
+        _tc_entry(self.tc_settle_var).grid(row=1, column=1, sticky="w")
         _attach_tip(tc_panel,
                     "温度到位保温等待：达到设定温度后开始保温，期间每 2s 读温监控过冲；\n"
                     "若曾冲出±容限，须在保温结束前回落到容限内才有效，无过冲则总耗时不变")
-        ttk.Label(tc_panel, text="切频段等待(s):").grid(row=1, column=2, sticky="w", padx=(10, 4))
-        _tc_entry(self.tc_band_settle_var, 8).grid(row=1, column=3, sticky="w")
-        ttk.Label(tc_panel, text="到位容差(℃):").grid(row=1, column=4, sticky="w", padx=(10, 4))
-        _tc_entry(self.tc_tol_var, 6).grid(row=1, column=5, sticky="w")
-        ttk.Label(tc_panel, text="到位超时(s):").grid(row=1, column=6, sticky="w", padx=(10, 4))
-        _tc_entry(self.tc_reach_timeout_var, 8).grid(row=1, column=7, sticky="w")
-        ttk.Label(tc_panel, text="目标功率(dBm):").grid(row=2, column=0, sticky="w", padx=(2, 4), pady=2)
-        _tc_target_entry = _tc_entry(self.tc_target_dbm_var, 6)
-        _tc_target_entry.grid(row=2, column=1, sticky="w")
+        _tc_label("切频段等待(s):", 1, 2)
+        _tc_entry(self.tc_band_settle_var).grid(row=1, column=3, sticky="w")
+        _tc_label("目标功率(dBm):", 1, 4)
+        _tc_target_entry = _tc_entry(self.tc_target_dbm_var)
+        _tc_target_entry.grid(row=1, column=5, sticky="w")
         _attach_tip(_tc_target_entry,
                     "full RB 目标功率：PPT page7 校准 TB 目标 23dBm(part RB) → full RB 为 22dBm；\n"
                     "TempErr = (目标功率 - 实测 full RB 功率) × 100")
-        ttk.Label(tc_panel, text="读温AT指令:").grid(row=2, column=2, sticky="w", padx=(10, 4))
-        _tc_entry(self.tc_at_cmd_var, 14).grid(row=2, column=3, sticky="w")
-        ttk.Label(tc_panel, text="温补模板:").grid(row=2, column=4, sticky="w", padx=(10, 4))
-        ttk.Entry(tc_panel, textvariable=self.tc_template_var,
-                  width=26).grid(row=2, column=5, sticky="w")
-        ttk.Button(tc_panel, text="选择模板", width=12, style="Bar.TButton",
-                   command=self._choose_temp_comp_template).grid(
-            row=2, column=6, sticky="w", padx=(6, 2))
+        _tc_label("读温AT指令:", 1, 6)
+        _tc_entry(self.tc_at_cmd_var).grid(row=1, column=7, sticky="w")
         _tc_ch_label = ttk.Label(tc_panel, text="温补信道:")
-        _tc_ch_label.grid(row=3, column=0, sticky="w", padx=(2, 4), pady=2)
+        _tc_ch_label.grid(row=1, column=8, sticky="w", padx=(10, 4), pady=2)
         _attach_tip(_tc_ch_label,
                     "仅中信道（默认）：每个频段只测中信道 max power 全 RB；\n"
                     "  · Crane/1602 模板写 TempErr_H=M=L 同值；\n"
@@ -21615,16 +21633,32 @@ class App(tk.Tk):
                     "高/中/低三信道：每个频段测低/中/高三信道；\n"
                     "  · ASR8603 模板按 freq1(低)/freq2(中)/freq3(高) 分别填入（部分平台口径）；\n"
                     "  · Crane/1602 模板无频率维度，仍取中信道值填 H=M=L。")
-        ttk.Radiobutton(tc_panel, text="仅中信道",
+        _tc_ch_row = ttk.Frame(tc_panel)
+        _tc_ch_row.grid(row=1, column=9, sticky="w")
+        ttk.Radiobutton(_tc_ch_row, text="仅中信道",
                         variable=self.tc_channel_mode_var, value="mid",
-                        command=self._update_tc_preview).grid(
-            row=3, column=1, sticky="w")
-        ttk.Radiobutton(tc_panel, text="高/中/低三信道",
+                        command=self._update_tc_preview).pack(side="left")
+        ttk.Radiobutton(_tc_ch_row, text="高/中/低三信道",
                         variable=self.tc_channel_mode_var, value="hlm",
-                        command=self._update_tc_preview).grid(
-            row=3, column=2, sticky="w", columnspan=2)
+                        command=self._update_tc_preview).pack(side="left", padx=(6, 0))
+        # 第 2 行：温度点预览 + 温补模板（模板框撑满剩余宽度显示完整路径，
+        # 「选择模板」贴右缘与下方【选择文件】/【合并】列对齐；第 9 列 weight=1
+        # 吸收弹框多余宽度，使模板子框架右缘与下方按钮列齐平）
+        _tc_label("温度点:", 2, 0)
+        ttk.Label(tc_panel, textvariable=self.tc_preview_var,
+                  foreground="#2e7d32").grid(row=2, column=1, columnspan=4, sticky="w")
+        tc_panel.columnconfigure(9, weight=1)
+        _tmpl_row = ttk.Frame(tc_panel)
+        _tmpl_row.grid(row=2, column=5, columnspan=5, sticky="ew", padx=(10, 0))
+        _tmpl_row.columnconfigure(1, weight=1)
+        ttk.Label(_tmpl_row, text="温补模板:").grid(row=0, column=0, sticky="w", padx=(0, 4))
+        ttk.Entry(_tmpl_row, textvariable=self.tc_template_var,
+                  width=64).grid(row=0, column=1, sticky="ew")
+        ttk.Button(_tmpl_row, text="选择模板", width=12, style="Bar.TButton",
+                   command=self._choose_temp_comp_template).grid(
+            row=0, column=2, sticky="e", padx=(6, 0))
         ttk.Label(tc_panel, textvariable=self.tc_channel_hint_var,
-                  foreground="#777777").grid(row=4, column=0, columnspan=8, sticky="w", pady=(2, 0))
+                  foreground="#777777").grid(row=3, column=0, columnspan=10, sticky="w", pady=(2, 0))
         for _v in (self.tc_high_var, self.tc_low_var, self.tc_step_var,
                    self.tc_channel_mode_var):
             _v.trace_add("write", lambda *_a: self._update_tc_preview())
@@ -21652,7 +21686,7 @@ class App(tk.Tk):
                               textvariable=self._tc_merge_vars[_mk],
                               width=56, state="readonly")
             _ment.grid(row=_mi, column=1, sticky="ew", padx=(4, 6), pady=2)
-            ttk.Button(merge_panel, text="选择文件", width=10,
+            ttk.Button(merge_panel, text="选择文件", width=12,
                        style="Bar.TButton",
                        command=lambda k=_mk: self._choose_tc_merge_file(k)).grid(
                 row=_mi, column=2, sticky="w", pady=2)
@@ -21669,7 +21703,7 @@ class App(tk.Tk):
             foreground="#1565c0", wraplength=560, justify="left")
         self._tc_merge_result_label.pack(side="left", fill="x", expand=True)
         self._tc_merge_btn = ttk.Button(
-            _merge_row, text="合并", width=10, style="Bar.TButton",
+            _merge_row, text="合并", width=12, style="Bar.TButton",
             command=self._temp_comp_merge_files)
         self._tc_merge_btn.pack(side="right")
         _attach_tip(self._tc_merge_btn,
@@ -24348,10 +24382,10 @@ class App(tk.Tk):
 
     @staticmethod
     def _tc_result_latest_csv():
-        """按修改时间找 result/（及 logs/ 兜底）里最新的 TempComp_*.csv。"""
+        """按修改时间找温补目录（及旧 result//logs/ 兜底）里最新的 TempComp_*.csv。"""
         import glob as _glob
         cands = []
-        for d in (RESULT_DIR, LOG_DIR):
+        for d in (TEMP_COMP_DIR, RESULT_DIR, LOG_DIR):
             try:
                 cands.extend(_glob.glob(os.path.join(d, "TempComp_*.csv")))
             except Exception:
@@ -24378,12 +24412,13 @@ class App(tk.Tk):
             pass
 
     def _tc_result_import_latest(self, csv_path=None):
-        """读取 result 目录最新的 TempComp_*.csv 填入原「测试结果」表。"""
+        """读取温补目录（TempComp/，旧 result//logs/ 兜底）最新的 TempComp_*.csv 填入「测试结果」表。"""
         import csv as _csv
         path = csv_path or self._tc_result_latest_csv()
         if not path or not os.path.exists(path):
             messagebox.showinfo("温补结果",
-                                "未在 result 目录找到 TempComp_*.csv 温补记录。")
+                                "未在温补目录（%s）找到 TempComp_*.csv 温补记录。"
+                                % TEMP_COMP_DIR)
             return
         try:
             with open(path, "r", encoding="utf-8-sig", newline="") as f:
@@ -25386,9 +25421,13 @@ class App(tk.Tk):
             "chamber_addr": str(self.chamber_addr_var.get() or "").strip(),
         }
         stamp = datetime.datetime.now().strftime("%Y%m%d_%H%M%S")
+        _base, _n = stamp, 1
+        while any(os.path.exists(p) for p in tc_output_paths(stamp).values()):
+            _n += 1
+            stamp = "%s_%02d" % (_base, _n)
         tc["stamp"] = stamp
-        tc["out_txt"] = os.path.join(RESULT_DIR, "TempComp_%s.txt" % stamp)
-        tc["out_csv"] = os.path.join(RESULT_DIR, "TempComp_%s.csv" % stamp)
+        _tc_paths = tc_output_paths(stamp)
+        tc["out_txt"], tc["out_csv"] = _tc_paths["txt"], _tc_paths["csv"]
         cfg["rat"] = "LTE"
         set_rat("LTE")
         # 温补断点续测：同一套 state/checkpoint.json，按 kind="temp_comp" 区分。
@@ -25429,6 +25468,26 @@ class App(tk.Tk):
         self._tc_closed_partial = False
         self._tc_resume_st = resume_st
         self._tc_ckpt_written = 0
+        # 温补本轮独立日志：与结果 TXT/CSV 同目录（TempComp/）、同名（TempComp_<stamp>.*），
+        # 不再写 logs/<制式>_*.log；续测沿用断点 stamp，保证三件套同名并覆盖同一组文件
+        try:
+            os.makedirs(TEMP_COMP_DIR, exist_ok=True)
+            _stamp = (str(tc.get("stamp") or "")
+                      or datetime.datetime.now().strftime("%Y%m%d_%H%M%S"))
+            tc["stamp"] = _stamp
+            _paths = tc_output_paths(_stamp)
+            tc["out_txt"], tc["out_csv"] = _paths["txt"], _paths["csv"]
+            if getattr(self, "run_log", None):
+                self.run_log.restart(_paths["log"])
+            else:
+                self.run_log = RunLogger(path=_paths["log"])
+            self.log("[温补] 本轮文件目录: %s（TempComp_<stamp>.txt/.csv/.log 同名）"
+                     % TEMP_COMP_DIR)
+        except Exception as _exc:
+            try:
+                self.log("[温补] ⚠️ 温补目录/日志准备失败（沿用当前日志）：%s" % _exc)
+            except Exception:
+                pass
         _tag = "温补续测" if resume_st else "温补"
         self.log("[%s] %s：%d 个温度点(%g→%g℃) × %d 个频段 × %s，"
                  "共 %d 组合，保温 %.0fs，切频段等待 %.0fs，目标功率 %g dBm，AT口 %s"
